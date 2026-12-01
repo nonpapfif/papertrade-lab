@@ -155,7 +155,7 @@ def codex_command(
         f"(allow process-exec (literal {json.dumps(str(binary))}))",
     ]
     for path in settings.protected_paths:
-        literal = json.dumps(str(path.resolve()))
+        literal = json.dumps(str(path), ensure_ascii=False)
         profile.append(f"(deny file-read* file-write* (subpath {literal}))")
     command = [
         str(sandbox),

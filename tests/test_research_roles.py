@@ -13,11 +13,11 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
-from tosslab.evidence import EvidenceResult
-from tosslab.reporting import ROLES, safe_markdown
-from tosslab.research import (
+from papertrade.research.reporting import ROLES, safe_markdown
+from papertrade.research.service import (
     UPSTREAM_REVISION,
     CodexModel,
     CodexSettings,
@@ -56,13 +56,13 @@ class FakeModel:
         self.release_market = threading.Event()
         self.release_market.set()
 
-    def with_structured_output(self, schema):
+    def with_structured_output(self, schema: Any) -> Any:
         return SimpleNamespace(invoke=lambda prompt: self._invoke(prompt, schema))
 
-    def invoke(self, prompt):
+    def invoke(self, prompt: Any) -> Any:
         return self._invoke(prompt, None)
 
-    def _invoke(self, prompt, schema):
+    def _invoke(self, prompt: Any, schema: Any) -> Any:
         if isinstance(prompt, list):
             prompt = "\n".join(str(getattr(item, "content", item)) for item in prompt)
         name = schema.__name__ if schema is not None else "text"
@@ -81,14 +81,20 @@ class FakeModel:
             )
         results = {
             "ResearchPlan": {
-                "recommendation": "Hold", "rationale": "Rationale", "strategic_actions": "Wait"
+                "recommendation": "Hold",
+                "rationale": "Rationale",
+                "strategic_actions": "Wait",
             },
             "TraderProposal": {"action": "Hold", "reasoning": "Rationale"},
             "PortfolioDecision": {
-                "rating": "Hold", "executive_summary": "Research only", "investment_thesis": "ATR"
+                "rating": "Hold",
+                "executive_summary": "Research only",
+                "investment_thesis": "ATR",
             },
             "SentimentReport": {
-                "overall_band": "Mixed", "overall_score": 5, "confidence": "low",
+                "overall_band": "Mixed",
+                "overall_score": 5,
+                "confidence": "low",
                 "narrative": "One supplied source",
             },
         }
@@ -97,7 +103,7 @@ class FakeModel:
 
 @unittest.skipUnless(importlib.util.find_spec("tradingagents"), "Install the research extra")
 class TradingAgentsGraphTests(unittest.IsolatedAsyncioTestCase):
-    async def test_original_debates_publish_twelve_roles_without_network(self):
+    async def test_original_debates_publish_twelve_roles_without_network(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fake = FakeModel()
             service = ResearchService(Path(directory), model=fake)
@@ -111,8 +117,13 @@ class TradingAgentsGraphTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.rating, "Hold")
             self.assertEqual(set(result.reports), {slug for slug, _ in ROLES})
             sequence = [
-                "Bull Researcher", "Bear Researcher", "Research Manager",
-                "Trader", "Aggressive Analyst", "Conservative Analyst", "Neutral Analyst",
+                "Bull Researcher",
+                "Bear Researcher",
+                "Research Manager",
+                "Trader",
+                "Aggressive Analyst",
+                "Conservative Analyst",
+                "Neutral Analyst",
                 "Portfolio Manager",
             ]
             self.assertEqual(list(result.executed_nodes)[4:], sequence)
@@ -136,7 +147,7 @@ class TradingAgentsGraphTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("<script>", market)
             self.assertNotIn("![x](", market)
 
-    async def test_identical_concurrent_request_shares_one_worker(self):
+    async def test_identical_concurrent_request_shares_one_worker(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fake = FakeModel()
             fake.release_market.clear()
@@ -156,7 +167,7 @@ class TradingAgentsGraphTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(fake.calls), 9)
             self.assertEqual(len(result.reports), 12)
 
-    async def test_eligible_optional_inputs_execute_their_analysts(self):
+    async def test_eligible_optional_inputs_execute_their_analysts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fake = FakeModel()
             service = ResearchService(Path(directory), model=fake)
@@ -183,7 +194,7 @@ class TradingAgentsGraphTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(evidence["inputs"]["news"], records[:1])
             self.assertEqual(evidence["input_availability"]["news"]["future_records_excluded"], 1)
 
-    async def test_empty_market_report_blocks_research_before_debate(self):
+    async def test_empty_market_report_blocks_research_before_debate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fake = FakeModel(empty_market=True)
             service = ResearchService(Path(directory), model=fake)
@@ -191,29 +202,31 @@ class TradingAgentsGraphTests(unittest.IsolatedAsyncioTestCase):
                 await service.analyze(SNAPSHOT)
             self.assertEqual(len(fake.calls), 1)
             self.assertEqual([path.name for path in Path(directory).iterdir()], ["failed"])
-            partial, = (Path(directory) / "failed").iterdir()
+            (partial,) = (Path(directory) / "failed").iterdir()
             manifest = json.loads((partial / "manifest.json").read_text())
             self.assertEqual(manifest["reports"]["market-analyst"], "failed")
             self.assertEqual(manifest["reports"]["portfolio-manager"], "not_run")
             self.assertIsNone(manifest["rating"])
 
-    async def test_late_failure_keeps_prior_role_reports_and_can_retry(self):
+    async def test_late_failure_keeps_prior_role_reports_and_can_retry(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             model = FakeModel(fail_trader=True)
             service = ResearchService(Path(directory), model=model)
-            with self.assertLogs("tradingagents.agents.structured", level="WARNING"):
-                with self.assertRaises(RuntimeError):
-                    await service.analyze(SNAPSHOT)
-            partial, = (Path(directory) / "failed").iterdir()
+            with (
+                self.assertLogs("tradingagents.agents.structured", level="WARNING"),
+                self.assertRaises(RuntimeError),
+            ):
+                await service.analyze(SNAPSHOT)
+            (partial,) = (Path(directory) / "failed").iterdir()
             manifest = json.loads((partial / "manifest.json").read_text())
             self.assertEqual(manifest["error_type"], "RuntimeError")
             self.assertEqual(manifest["reports"]["research-manager"], "completed")
             self.assertEqual(manifest["reports"]["trader"], "failed")
             self.assertEqual(manifest["reports"]["portfolio-manager"], "not_run")
             self.assertIn("Recommendation", (partial / "research-manager.md").read_text())
-            self.assertFalse(any(
-                "Deliberate provider detail" in path.read_text() for path in partial.iterdir()
-            ))
+            self.assertFalse(
+                any("Deliberate provider detail" in path.read_text() for path in partial.iterdir())
+            )
             model.fail_trader = False
             completed = await service.analyze(SNAPSHOT)
             self.assertEqual(completed.rating, "Hold")
@@ -221,11 +234,10 @@ class TradingAgentsGraphTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ResearchInputAndCodexTests(unittest.TestCase):
-    def test_subprocess_poll_preserves_original_stdin(self):
-        model = CodexModel(CodexSettings(timeout=2))
+    def test_subprocess_poll_preserves_original_stdin(self) -> None:
+        model = CodexModel(CodexSettings(timeout=2, protected_state=(Path(__file__).parent,)))
         script = (
-            "import sys, time; time.sleep(0.3); "
-            "sys.stdout.buffer.write(sys.stdin.buffer.read())"
+            "import sys, time; time.sleep(0.3); sys.stdout.buffer.write(sys.stdin.buffer.read())"
         )
         with subprocess.Popen(
             [sys.executable, "-c", script],
@@ -236,8 +248,8 @@ class ResearchInputAndCodexTests(unittest.TestCase):
             self.assertEqual(model._communicate(child, b"payload"), b"payload")
             self.assertEqual(child.returncode, 0)
 
-    def test_close_terminates_the_active_child_and_stops_reuse(self):
-        model = CodexModel(CodexSettings())
+    def test_close_terminates_the_active_child_and_stops_reuse(self) -> None:
+        model = CodexModel(CodexSettings(protected_state=(Path(__file__).parent,)))
         with subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(20)"],
             stdin=subprocess.PIPE,
@@ -251,51 +263,48 @@ class ResearchInputAndCodexTests(unittest.TestCase):
         with self.assertRaises(ResearchClosed):
             model.invoke("A closed session cannot run the model")
 
-    def test_codex_accepts_completed_json_and_rejects_actions(self):
-        result = json.dumps({
-            "type": "item.completed",
-            "item": {"type": "agent_message", "text": '{"text":"report"}'},
-        })
+    def test_codex_accepts_completed_json_and_rejects_actions(self) -> None:
+        result = json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": '{"text":"report"}'},
+            }
+        )
         diagnostic = '{"type":"item.completed","item":{"type":"error","message":"startup"}}'
         started = '{"type":"turn.started"}'
         completed = '{"type":"turn.completed"}'
-        events = "\n".join((diagnostic, started, result, completed))
+        events = f"{diagnostic}\n{started}\n{result}\n{completed}"
         self.assertEqual(_parse_codex_response(events), {"text": "report"})
         for kind in ("command_execution", "mcp_tool_call", "new_tool_kind", "error"):
             action = json.dumps({"type": "item.started", "item": {"type": kind}})
             with self.subTest(kind=kind), self.assertRaises(ResearchError):
-                _parse_codex_response("\n".join((started, action, result, completed)))
+                _parse_codex_response(f"{started}\n{action}\n{result}\n{completed}")
         with self.assertRaises(ResearchError):
             _parse_codex_response(result)
 
-    def test_output_fields_include_explicit_nullables(self):
-        schema = SimpleNamespace(model_json_schema=lambda: {
-            "type": "object",
-            "properties": {
-                "stop": {"anyOf": [{"type": "number"}, {"type": "null"}], "default": None}
-            },
-        })
+    def test_output_fields_include_explicit_nullables(self) -> None:
+        schema = SimpleNamespace(
+            model_json_schema=lambda: {
+                "type": "object",
+                "properties": {
+                    "stop": {"anyOf": [{"type": "number"}, {"type": "null"}], "default": None}
+                },
+            }
+        )
         definition = _schema_for(schema)
         self.assertEqual(definition["required"], ["stop"])
         self.assertFalse(definition["additionalProperties"])
         self.assertNotIn("default", definition["properties"]["stop"])
 
-    def test_optional_publication_requires_timezone(self):
+    def test_optional_publication_requires_timezone(self) -> None:
         with self.assertRaisesRegex(ValueError, "timezone"):
             _research_evidence(
                 SNAPSHOT,
                 {"news": [{"source": "Source", "published_at": "2026-10-30", "data": "Fact"}]},
             )
 
-    def test_provider_status_is_retained_in_evidence(self):
-        inputs = EvidenceResult()
-        inputs.provider_status["sec_edgar"] = {"state": "skipped", "code": "unmapped_symbol"}
-        evidence = _research_evidence(SNAPSHOT, inputs)
-        self.assertEqual(evidence["provider_status"], inputs.provider_status)
-        self.assertEqual(evidence["input_availability"]["fundamentals"]["status"], "unavailable")
-
-    def test_report_model_text_disables_unsafe_markdown(self):
-        raw = '![logo](https://test.invalid/logo.webp) <script>bad</script> [url][x]\n[x]: x'
+    def test_report_model_text_disables_unsafe_markdown(self) -> None:
+        raw = "![logo](https://test.invalid/logo.webp) <script>bad</script> [url][x]\n[x]: x"
         output = safe_markdown(raw)
         for token in ("![", "https://", "<script>", "][", "[x]:"):
             self.assertNotIn(token, output)

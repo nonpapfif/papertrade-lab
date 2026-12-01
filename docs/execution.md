@@ -76,14 +76,12 @@ Reproduce retired one-off runners from their executed commits in Git.
 | Post-close loss review and next plan | `tools.strategy_review_handoff` | Dated predecessor and verified next market calendar. Inspect review, next plan, and lifecycle. [Guide](docker-strategy-cycle.md) |
 | Docker market cycle | `tools.docker_strategy_cycle` | Compose market service with a sealed predecessor and dedicated output. Check its lifecycle, dated session, and handoff. [Guide](docker-strategy-cycle.md) |
 | Paired loss review | `tools.strategy_review_cycle` | Audited loss evidence, market and future day. Check the frozen plan and linked decision. [Guide](strategy-review-cycle.md) |
-| Shared-feed research | `tools.research_session` | Run with market and date or replay a saved session. Check `comparison.json` and replay evidence. [Guide](research-session.md) |
 | Finite layered validation | `tools.run_async_live_validation` | Market/profile and finite duration. Check `status.json`, observations and comparison quality. [Guide](async-live-validation.md) |
 | Schedule finite validation | `tools.schedule_async_live_validation` | A dated window and source identity. Check scheduler and worker status and sealed journal when configured. [Guide](async-live-validation.md) |
 | Shared-slot operation | `tools.slot_control` | `--output /path/to/schedule list` reads the slot spool and prints command status. |
 | Detached job launcher | `tools.autotest_jobs` | Internal `--child /path/to/job` uses an existing job specification and saves `exit.json`. Inspect existing jobs through their status files. |
 | KR loss replay | `tools.replay_kr_layered_loss` | Sealed capture and frozen source. Check reconciled baseline and rule alternatives. [Guide](kr-loss-replay-20261109.md) |
 | Layered stream replay | `tools.replay_layered_stream` | Recorded market stream. Inspect per-account results and recorded limitations. [Guide](async-live-validation.md) |
-| TossTradingLab selection comparison | `tools.compare_research_selection` | Capture, freeze, FX history and completed research selection. Compare isolated output accounts. [Guide](research-selection-comparison.md) |
 | Session capacity measurement | `tools.paper_capacity` | Sealed observed journal and measured workload. Check report and source identity. |
 | Market-day download | `tools.download_market_day` | A date. `--status` checks an existing output's `market.sqlite3` and completion status. [Guide](market-day-download.md) |
 | Reverse monthly download | `tools.download_market_month` | A month and seed. `--status` shows per-day progress from the collection output. [Guide](month-download.md) |
@@ -178,3 +176,5 @@ within a single running source version. Resume uses journal identity and recorde
 
 Daily and monthly market-data collection remain available. Future bar research will require
 chronological splits and the shared cost rules.
+
+Historical research sessions and selection replays require the commit recorded by their run. Keep the original state, ledgers and reports. The retained stock-selection library has no supported launch command. See [the research core contract](research-core.md).
