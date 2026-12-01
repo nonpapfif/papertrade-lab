@@ -375,6 +375,7 @@ class SessionAccounts:
                 row["account"][
                     f"bid_liquidation_equity_estimate_{self.market.currency.lower()}"
                 ] = None
+                row["account"].pop("closing_liquidation_range", None)
                 if self.market is US:
                     row["account"]["after_tax_bid_liquidation_estimate_usd"] = None
         complete = stream_state == "complete" and cutoff >= self.close_epoch

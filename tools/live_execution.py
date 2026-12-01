@@ -686,6 +686,80 @@ class ExecutionBook(Book):
                     entry_cost_basis_krw=self.entry_cost_krw[symbol] if entry else entry_basis,
                 )
 
+    def closing_range(self, point: float | None) -> dict[str, Any] | None:
+        if (
+            self.context.market != KR or self.context.mode != "quotes"
+            or self.training_proxy or self.context.probing
+        ):
+            return None
+        frame = self.context.frame
+        books = frame.get("orderbooks", {})
+        low = self.cash
+        high: float | None = self.cash
+        details = {}
+        invalid = None
+        for symbol, position in self.positions.items():
+            count = int(position.quantity)
+            if count <= 0 or count != position.quantity:
+                return {"low": None, "high": None, "reason": "unsupported_position"}
+            snapshot = books.get(symbol, books.get(str(symbol)))
+            matched = 0
+            gross = 0.0
+            fills = []
+            best = upper = None
+            reason = None
+            try:
+                if snapshot is None:
+                    raise ValueError("quote_missing")
+                if not isinstance(snapshot, dict):
+                    raise TypeError("quote_invalid")
+                received = frame.get("confirmation_received_at", {}).get(symbol)
+                state, bids = self._depth(symbol, "SELL", snapshot, frame["at"], received)
+                _, asks = self._depth(symbol, "BUY", snapshot, frame["at"], received)
+                if not bids:
+                    raise ValueError("quote_empty_bids")
+                if asks and max(bids) > min(asks):
+                    raise ValueError("quote_crossed")
+                best = max(bids)
+                for price in sorted(bids, reverse=True):
+                    available = state[1].get(price, (bids[price], bids[price]))[1]
+                    take = min(count - matched, available)
+                    if take:
+                        fills.append({"price": price, "quantity": take})
+                    gross += price * take
+                    matched += take
+                    if matched == count:
+                        break
+                best_gross = best * count
+                upper = best_gross - self.fees(best_gross, count, "SELL")[self.total_fee_key]
+            except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                reason = str(exc)
+            # Use the same average fill price and fee basis as the complete estimate.
+            lower = (
+                matched * (gross / matched) - self.fees(gross, matched, "SELL")[self.total_fee_key]
+                if matched else 0.0
+            )
+            if upper is not None and lower > upper:
+                invalid = "net_proceeds_inverted"
+            low += lower
+            high = high + upper if high is not None and upper is not None else None
+            details[str(symbol)] = {
+                "quantity": count, "matched": matched, "unfilled": count - matched,
+                "low": lower, "high": upper, "best_bid": best, "reason": reason,
+                "matched_bids": fills,
+                "source": snapshot.get("timestamp") if isinstance(snapshot, dict) else None,
+            }
+        if point is not None and high is not None and not low <= point <= high:
+            invalid = "point_outside_range"
+        return {
+            "low": low if invalid is None else None, "high": high if invalid is None else None,
+            "positions": details, "point_eligible": point is not None and high is not None,
+            "ineligible_quote": any(
+                d["reason"] not in (None, "quote_empty_bids") for d in details.values()
+            ),
+            "reason": invalid,
+        }
+
     def summary(self, prices: dict[int, float], times: dict[int, str], at: str) -> dict[str, Any]:
         result = super().summary(prices, times, at)
         schedule = self.context.schedule
@@ -762,6 +836,8 @@ class ExecutionBook(Book):
                 },
             }
         )
+        if self.context.market == KR:
+            result["closing_liquidation_range"] = self.closing_range(bid_equity)
         if us_tax:
             result.update(
                 estimated_annual_realized_krw=annual if tax_known else None,
@@ -962,6 +1038,7 @@ class LiveWeekEngine(WeekEngine):
                     else None
                 )
                 if len(hypothesis["daily"]) > 1:
+                    summary.pop("closing_liquidation_range", None)
                     summary["bid_liquidation_equity_estimate_usd"] = None
                     summary["bid_liquidation_coverage"] = None
                     summary["bid_liquidation_as_of"] = None
