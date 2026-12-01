@@ -67,6 +67,7 @@ and slot command handling. The full regression command is `python3.12 -m unittes
 | [Current scope and backlog](docs/autotrade-implementation-plan.md) | Milestones, stop criteria and conditional future work |
 | [Asynchronous layered execution](docs/async-layered-paper.md) | Rule-based decisions, cash reservation, and delayed paper fills |
 | [Finite live-data validation](docs/async-live-validation.md) | Market-data integration and observed execution evidence |
+| [Bar-history probe](docs/bar-history-probe.md) | Approval-gated historical availability check |
 | [Market-day download](docs/market-day-download.md) | Coverage, pacing, checkpoints, raw data, and errors |
 | [Reverse monthly collection](docs/month-download.md) | Shared-rate parallel downloads, descending dates, and independent holidays |
 | [Error audit](ERROR_AUDIT.md) | Technical recovery history and diagnostic commands |
