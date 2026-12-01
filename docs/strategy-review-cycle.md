@@ -29,7 +29,13 @@ funded experiment with an explicit link to the prior decision.
 
 `plan.json` records the setup. `decision.json` links the plan to the verified report and records
 net results and the next action. An interrupted or unmarkable comparison calls for evidence
-repair. A positive first result calls for another unseen session. Underperformance calls for
-reviewing the trades and revising the candidate. A single session cannot authorize promotion.
+repair. Both accounts use returns after costs against their starting equity. Open KR
+positions use the estimated bid liquidation equity. US uses the reported net liquidation P&L.
+Missing liquidation marks block the comparison. The review reports the candidate's absolute
+return first and its percentage-point gap to the incumbent second. With no completed candidate
+round trip, the pair stays on hold for human review. A zero or negative candidate return
+requires revision. Only a profitable candidate with a completed round trip qualifies for
+a frozen retest on an unseen session, even when the incumbent earned more. One session
+cannot establish an edge or promote a strategy.
 After repair or a retest decision, use `--previous-decision /absolute/decision.json` to link the
 next pair to the original evidence and preserve the same starting capital.
