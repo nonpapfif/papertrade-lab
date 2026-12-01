@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import importlib.util
 import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -14,18 +15,25 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from papertrade.api import ApiError, MarketClient
+from papertrade.core import Settings
+from papertrade.store import Store
+from tools.adaptive_journal import AdaptiveJournal
 from tools.market_data_adapter import MarketDataAdapter
 from tools.market_data_gateway import DataResult, MarketDataGateway
 from tools.market_data_repository import DataRequest, MarketDataRepository
 from tools.market_stream import receive_market_stream
+from tools.paper_market import KR
 from tools.run_async_live_validation import (
+    CampaignCutoff,
     Runtime,
     campaign,
     completed_candle_before,
     fetch_rest_book,
+    journal_identity,
     recover_held_quotes,
     wait_for_rest_cooldown,
 )
+from tools.schedule_async_live_validation import retryable_exit
 
 START = datetime(2026, 11, 10, 15, 0, 15, tzinfo=UTC)
 
@@ -303,6 +311,178 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((output / "runtime-audit.sqlite3").is_file())
 
 
+    async def test_held_repair_respects_shared_price_cooldown_through_cutoff(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = Settings(root, {"limits": {"minimum_request_interval": 0.08}})
+            store = Store(root / "fixture.sqlite3")
+            self.addCleanup(store.close)
+            store.db.close()
+            store.db = sqlite3.connect(store.path, isolation_level=None, check_same_thread=False)
+            client = MarketClient(settings, store=store)
+            retry_at = client._rate_result("MARKET_DATA", {"Retry-After": "60"}, True)
+
+            async def parked(*args: object, **kwargs: object) -> None:
+                await asyncio.Future()
+
+            with (
+                patch("tools.run_async_live_validation.receive_market_stream", parked),
+                patch("tools.run_async_live_validation.Settings.load", return_value=settings),
+                patch("tools.run_async_live_validation.CachedTokenClient", return_value=client),
+                patch("tools.run_async_live_validation.read_spec", return_value=b"{}"),
+                patch.object(client, "access_token", return_value="fixture") as token,
+                patch.object(client, "listed", return_value=[{"symbol": "005930"}]),
+                patch.object(client, "calendar", return_value={}),
+                patch.object(client.opener, "open", side_effect=AssertionError) as http,
+                patch.object(client, "prices", wraps=client.prices) as prices,
+                patch.object(client, "book", wraps=client.book) as book,
+                patch.object(Runtime, "protected",
+                             side_effect=lambda: {"005930"} if prices.called else set()),
+            ):
+                output = root / "run"
+                await campaign(output, 2, 100000, market=KR, profile="broker-constrained")
+            prices.assert_called_once()
+            book.assert_called_once_with("005930")
+            token.assert_called_once()
+            http.assert_not_called()
+            self.assertEqual(store.db.execute(
+                "SELECT next_at FROM rate_limits WHERE name='MARKET_DATA'"
+            ).fetchone()[0], retry_at)
+            status = json.loads((output / "status.json").read_text())
+            comparison = json.loads((output / "comparison.json").read_text())
+            self.assertEqual(status["state"], "incomplete")
+            self.assertEqual(status["price_sweeps"], comparison["price_sweeps"])
+            self.assertFalse(comparison["complete"])
+            metrics = status["price_sweeps"]
+            self.assertEqual(metrics["successful"], 0)
+            self.assertTrue(metrics["replacement_pending"])
+            self.assertEqual(metrics["last_sweep_outcome"], "cutoff")
+            self.assertEqual(metrics["delays"], 1)
+            self.assertGreater(metrics["wait_seconds"], 1)
+            lines = (output / "events.jsonl").read_text().splitlines()
+            events = [json.loads(line) for line in lines]
+            failures = [row for row in events if row["kind"] == "rest_symbol_failure"]
+            self.assertEqual([(row["code"], row["retry_at"]) for row in failures],
+                             [("cooldown", retry_at)])
+
+    async def test_campaign_cutoff_after_prior_sweep(self) -> None:
+        settings = SimpleNamespace(data={"limits": {}})
+        symbols = [f"{n:06}" for n in range(201)]
+        self.client.settings = settings
+        self.client.access_token.return_value = "fixture"
+        self.client.listed.return_value = [{"symbol": symbol} for symbol in symbols]
+        self.client.calendar.return_value = {}
+
+        async def request_second_scan(*args: object, resync: asyncio.Event,
+                                      **kwargs: object) -> None:
+            resync.set()
+            await asyncio.Future()
+
+        def rows(batch: list[str]) -> list[dict]:
+            return [{"symbol": s, "currency": "KRW", "timestamp": START.isoformat(),
+                     "lastPrice": "1"} for s in batch]
+
+        for retry in (False, True):
+            with (
+                self.subTest(retry=retry),
+                tempfile.TemporaryDirectory() as directory,
+                patch("tools.run_async_live_validation.Settings.load", return_value=settings),
+                patch("tools.run_async_live_validation.read_spec", return_value=b"{}"),
+                patch("tools.run_async_live_validation.DeadlineMarketClient",
+                      return_value=self.client),
+                patch("tools.run_async_live_validation.receive_market_stream", request_second_scan),
+            ):
+                sequence: list = [rows(symbols[:200]), rows(symbols[200:]), rows(symbols[:200])]
+                if retry:
+                    sequence.extend([ApiError("fixture", code="cooldown"), rows(symbols[200:])])
+                sequence.append(CampaignCutoff())
+                def read_batch(_symbols: list[str], replies: list = sequence) -> list[dict]:
+                    reply = replies.pop(0)
+                    if isinstance(reply, ApiError):
+                        reply.retry_at = datetime.now(UTC).timestamp() + 0.05
+                    if isinstance(reply, BaseException):
+                        raise reply
+                    return reply
+
+                self.client.prices.side_effect = read_batch
+                output = Path(directory) / "run"
+                await campaign(output, 2, 100000, market=KR, profile="broker-constrained",
+                               adaptive=True, end_epoch=datetime.now(UTC).timestamp() + 1.5)
+                status = json.loads((output / "status.json").read_text())
+                comparison = json.loads((output / "comparison.json").read_text())
+                self.assertEqual(sequence, [])
+                self.assertEqual(status["price_sweeps"]["successful"], 1)
+                self.assertEqual(status["price_sweeps"]["last_sweep_outcome"], "cutoff")
+                self.assertEqual(status["price_sweeps"]["replacement_pending"], retry)
+                self.assertEqual(status["state"], "incomplete" if retry else "complete")
+                self.assertEqual(comparison["complete"], not retry)
+
+    async def test_kr_price_publication_keeps_batch_receipts(self) -> None:
+        settings = SimpleNamespace(data={"limits": {}})
+        symbols = [f"{n:06}" for n in range(201)]
+        self.client.settings = settings
+        self.client.access_token.return_value = "fixture"
+        self.client.listed.return_value = [{"symbol": symbol} for symbol in symbols]
+        self.client.calendar.return_value = {}
+        self.client.prices.side_effect = lambda batch: [
+            {"symbol": symbol, "currency": "KRW", "timestamp": START.isoformat(), "lastPrice": "1"}
+            for symbol in batch
+        ]
+        published = asyncio.Event()
+        commit = Runtime._commit
+
+        def committed(runtime: Runtime, entry: dict) -> None:
+            commit(runtime, entry)
+            if entry["kind"] == "selection":
+                published.set()
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("tools.run_async_live_validation.Settings.load", return_value=settings),
+            patch("tools.run_async_live_validation.DeadlineMarketClient", return_value=self.client),
+            patch("tools.run_async_live_validation.read_spec", return_value=b"{}"),
+            patch.object(Runtime, "_commit", committed),
+            patch("tools.market_stream.connect_market_stream", side_effect=AssertionError),
+        ):
+            output = Path(directory) / "run"
+            path = Path(directory) / "journal.sqlite3"
+            cutoff = datetime.now(UTC).timestamp() + 30
+            run = asyncio.create_task(campaign(
+                output, 30, 100000, market=KR, profile="broker-constrained",
+                adaptive=True, journal_path=path, end_epoch=cutoff,
+            ))
+            try:
+                await asyncio.wait_for(published.wait(), 3)
+            finally:
+                run.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await run
+            with gzip.open(output / "market.jsonl.gz", "rt") as stream:
+                events = [json.loads(line) for line in stream]
+            batch_rows = [row for row in events if row.get("kind") == "prices"]
+            sweep, = [row for row in events if row.get("kind") == "rest_prices"]
+            self.assertEqual([len(row["rows"]) for row in batch_rows], [200, 1])
+            receipts = {item["symbol"]: item["received_at"] for item in sweep["observations"]}
+            for row in batch_rows:
+                self.assertEqual(row["received_at"], sweep["received_at"])
+                self.assertEqual(row["observation_receipts"],
+                                 {s: receipts[s] for s in row["symbols"]})
+                self.assertLess(max(row["observation_receipts"].values()), row["received_at"])
+                self.assertLess(events.index(row), events.index(sweep))
+            self.assertLess(receipts[symbols[0]], receipts[symbols[-1]])
+            with AdaptiveJournal.open(path, journal_identity(100000, cutoff, KR),
+                                      resume=True) as journal:
+                entries = list(journal.events())
+                selection, = [entry for entry in entries if entry["kind"] == "selection"]
+                self.assertGreaterEqual(selection["received"], sweep["received_at"])
+                replay = Runtime(100000, Mock(), profile="broker-constrained", adaptive=True,
+                                 market=KR, end_epoch=cutoff, concurrent_accounts=True)
+                try:
+                    await replay.restore(journal)
+                    self.assertEqual(replay.sequence, entries[-1]["sequence"])
+                finally:
+                    await replay.close()
+
     async def test_rejected_stream_frames_are_recorded_without_payload(self) -> None:
         settings = SimpleNamespace(data={"limits": {}})
         self.client.settings = settings
@@ -342,23 +522,40 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
         accepted = json.dumps({
             "type": "message", "topic": "orderbook:us:A", "data": self.book(START),
         })
-        fixtures = (
+        fixtures: list[tuple[tuple[str | bytes, ...], tuple[tuple[str | bytes, str], ...], bool]] = [
             ((malformed,), ((malformed, "invalid_json"),), False),
             (('["secret-fixture"]',), (('["secret-fixture"]', "non_object"),), False),
-            (('{"type": "secret-fixture"}',),
-             (('{"type": "secret-fixture"}', "unknown_type"),), False),
+            ((acknowledgement, '{"type": "secret-fixture"}', accepted, malformed),
+             (('{"type": "secret-fixture"}', "unknown_type"), (malformed, "invalid_json")), True),
             ((invalid_ack,), ((invalid_ack, "invalid_subscription"),), False),
             ((mismatched_ack,), ((mismatched_ack, "subscription_mismatch"),), False),
             ((acknowledgement, unsubscribed, accepted, malformed),
              ((unsubscribed, "unexpected_topic"), (malformed, "invalid_json")), True),
             ((acknowledgement, bad_book, accepted, malformed),
              ((bad_book, "invalid_orderbook_data"), (malformed, "invalid_json")), True),
-        )
+        ]
+        for offered, expected_code in (
+            ("auth-revoked", "auth-revoked"), ("no-codes", "provider_error"),
+            ("secret-fixture", "provider_error"),
+        ):
+            wire_error = json.dumps({
+                "type": "error", "id": "secret-fixture",
+                "error": {"code": offered, "message": "fixture-token"},
+            })
+            fixtures.append(((wire_error,), ((wire_error, expected_code),), False))
+            if offered == "auth-revoked":
+                fixtures.append(((acknowledgement, wire_error), ((wire_error, expected_code),),
+                                 False))
+        malformed_error = '{"type":"error","error":{"code":"server-shutdown"}}'
+        fixtures.append(((malformed_error,), ((malformed_error, "provider_error"),), False))
+        rejection = '{"type":"subscriptions","rejected":["secret-fixture"]}'
+        fixtures.append(((rejection,), ((rejection, "provider_error"),), False))
         for frames, rejected, valid_book_expected in fixtures:
             with (
                 self.subTest(code=rejected[0][1]),
                 tempfile.TemporaryDirectory() as directory,
                 patch.dict("sys.modules", modules),
+                patch("tools.market_stream.connect_market_stream", connect),
                 patch("tools.run_async_live_validation.Settings.load", return_value=settings),
                 patch("tools.run_async_live_validation.CachedTokenClient", return_value=self.client),
                 patch("tools.run_async_live_validation.read_spec", return_value=b"{}"),
@@ -382,7 +579,12 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ping, "PING")
                 status = json.loads((output / "status.json").read_text())
                 self.assertEqual(status["connections"], 1)
-                self.assertEqual(len(status["acks"]), int(valid_book_expected))
+                self.assertEqual(len(status["acks"]), int(acknowledgement in frames))
+                if rejected[0][1] in ("auth-revoked", "provider_error"):
+                    self.assertEqual(status["api_code"], rejected[0][1])
+                    self.assertFalse(retryable_exit({"returncode": 1}, status))
+                    if rejected[0][1] == "auth-revoked":
+                        self.assertIsNone(status["api_status"])
                 self.assertEqual(
                     status.get("market_messages", 0),
                     int(valid_book_expected) + int(rejected[0][1] == "invalid_orderbook_data"),
@@ -404,6 +606,12 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         "sha256": hashlib.sha256(data).hexdigest(),
                         "code": code,
                     })
+                    if code in ("provider_error", "auth-revoked") and wire != rejection:
+                        detail = json.loads(wire)["error"]
+                        safe_code = detail.get("code") if "message" in detail else None
+                        expected[-1]["provider_code"] = (
+                            safe_code if safe_code in ("auth-revoked", "no-codes") else "other"
+                        )
                 self.assertEqual(observed, expected)
                 published = [row for row in rows if "published_sequence" in row]
                 self.assertEqual(len(published), int(valid_book_expected))
@@ -434,7 +642,7 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 }[operation]
                 local_operation.side_effect = error
                 with (
-                    patch("websockets.asyncio.client.connect", return_value=connection) as connect,
+                    patch("tools.market_stream.connect_market_stream", return_value=connection) as connect,
                     self.assertRaises(OSError) as raised,
                 ):
                     await asyncio.wait_for(

@@ -45,7 +45,10 @@ def error_details(error: BaseException, token: str) -> dict[str, Any]:
         details.update(
             api_status=error.status,
             api_code=error.code
-            if error.code in ("cooldown", "transport_error", "invalid_response", "authentication_failed")
+            if error.code in (
+                "cooldown", "transport_error", "invalid_response", "authentication_failed",
+                "auth-revoked", "provider_error",
+            )
             else "other",
             api_retry_at=error.retry_at,
         )
@@ -127,7 +130,11 @@ def subscription_topics(market: str, symbols: list[str]) -> set[str]:
 def connect_market_stream(url: str, token: str) -> contextlib.AbstractAsyncContextManager[Any]:
     from websockets.asyncio.client import connect
 
-    return connect(
+    class NoRedirect(connect):
+        def process_redirect(self, exc: Exception) -> Exception:
+            return exc
+
+    return NoRedirect(
         url,
         additional_headers={"Authorization": "Bearer " + token},
         proxy=None,
