@@ -1,6 +1,6 @@
 # Downloading a market day
 
-`tools/download_market_day.py` reuses the existing `MarketClient` authentication and allowlist.
+`tools/download_market_day.py` uses the existing market-data allowlist and read-only token cache.
 It has no account, order, or AI calls. Its process and database are separate from continuous trading.
 
 ```zsh
@@ -14,7 +14,7 @@ A dataset file lock prevents duplicate workers. SIGTERM and Ctrl-C preserve chec
 
 ## REST transport
 
-All MarketClient REST requests, including OAuth, connect directly over verified HTTPS.
+Market-data requests connect directly over verified HTTPS.
 Environment and system proxy settings are ignored. Hosts that require a proxy will fail to
 connect. The client accepts up to 64 MiB (67,108,864 bytes) of response body on the wire and
 up to the same size after decoding all gzip members together. This is a memory-safety limit.
@@ -22,7 +22,12 @@ Historical audits do not record response sizes or establish a provider limit.
 
 An oversized successful response yields a non-retryable `invalid_response` without returning
 partial data. For an oversized HTTP error the client retains the status and uses `http_error`.
-The existing token refresh, rate-limit and backoff rules still apply.
+Collection requires an existing matching token with more than 120 seconds remaining. Startup
+checks it before creating output. Each GET checks it after the rate-limit wait and rechecks its
+expiry at admission immediately before transport. An admitted request may finish if the token
+is later revoked. The first 401 or 403 stops authentication. The downloader never issues,
+refreshes, invalidates or writes a token. Status needs no token. Rate limits and backoff remain
+local to the existing collection scope.
 
 ## Coverage
 

@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any, ClassVar
 from unittest.mock import Mock, PropertyMock, patch
 
-from papertrade.api import ApiError, MarketClient, private_json
+from papertrade.api import MarketClient, private_json
 from papertrade.core import Settings
-from tools.download_market_day import Blocked
+from tools.download_client import DownloadAuthError
 from tools.download_market_month import GatedClient, RateGate
 
 
@@ -67,7 +67,7 @@ class TokenRefreshTests(unittest.TestCase):
 
         client = GatedClient(self.settings, gate, audit)
         opener = Mock()
-        client.opener = opener
+        client.open_transport = opener.open
         return client, gate, records, opener
 
     @staticmethod
@@ -122,7 +122,7 @@ class TokenRefreshTests(unittest.TestCase):
             self.assertEqual(client.get("/api/v1/candles", symbol="TEST"), {"candles": []})
         self.assertEqual(opener.open.call_count, 1)
 
-    def test_inflight_old_token_recovers_from_cache_without_deleting_replacement(self) -> None:
+    def test_inflight_old_token_stops_without_deleting_replacement(self) -> None:
         self.cache("old")
         client, gate, records, opener = self.client()
         seen = []
@@ -136,30 +136,24 @@ class TokenRefreshTests(unittest.TestCase):
             return Response(b'{"result":{"candles":[]}}')
 
         opener.open.side_effect = opened
-        self.assertEqual(client.get("/api/v1/candles", symbol="TEST"), {"candles": []})
-        self.assertEqual(seen, ["Bearer old", "Bearer new"])
-        self.assertEqual([r["status"] for r in records], [401, 200])
-        self.assertIsNone(gate.blocked)
+        with self.assertRaises(DownloadAuthError):
+            client.get("/api/v1/candles", symbol="TEST")
+        self.assertEqual(seen, ["Bearer old"])
+        self.assertEqual([r["status"] for r in records], [401])
+        self.assertIsNotNone(gate.blocked)
         cached = json.loads((self.directory / "TOSS_ACCESS_TOKEN.json").read_text())
         self.assertEqual(cached["access_token"], "new")
 
-    def test_failed_authentication_retry_blocks_every_worker(self) -> None:
+    def test_first_authentication_refusal_blocks_every_worker(self) -> None:
         client, gate, records, opener = self.client()
-        opener.open.side_effect = [
-            self.rejected("token-revoked"),
-            self.rejected("token-revoked"),
-        ]
-        with (
-            patch.object(client, "access_token", return_value="fixture"),
-            patch.object(client, "_invalidate_token"),
-            self.assertRaises(ApiError) as failure,
-        ):
+        self.cache("fixture")
+        opener.open.side_effect = self.rejected("token-revoked")
+        with self.assertRaises(DownloadAuthError):
             client.get("/api/v1/candles", symbol="TEST")
-        self.assertEqual(failure.exception.status, 401)
-        self.assertEqual([r["attempt"] for r in records], [1, 2])
-        self.assertEqual(opener.open.call_count, 2)
+        self.assertEqual([r["attempt"] for r in records], [1])
+        self.assertEqual(opener.open.call_count, 1)
         for group in ("MARKET_DATA_CHART", "AUTH", "MARKET_INFO"):
-            with self.assertRaises(Blocked):
+            with self.assertRaises(DownloadAuthError):
                 gate.reserve(group)
 
     def test_other_access_rejections_still_stop_without_extra_http_requests(self) -> None:
@@ -167,11 +161,8 @@ class TokenRefreshTests(unittest.TestCase):
             with self.subTest(code=code):
                 client, gate, _, opener = self.client()
                 opener.open.side_effect = self.rejected(code, status)
-                with (
-                    patch.object(client, "access_token", return_value="fixture"),
-                    patch.object(client, "_invalidate_token"),
-                    self.assertRaises((ApiError, Blocked)),
-                ):
+                self.cache("fixture")
+                with self.assertRaises(DownloadAuthError):
                     client.get("/api/v1/candles", symbol="TEST")
                 self.assertEqual(opener.open.call_count, 1)
                 self.assertIsNotNone(gate.blocked)
