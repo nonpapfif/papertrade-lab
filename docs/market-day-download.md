@@ -12,6 +12,18 @@ The default directory is `state/datasets/2026-10-30/`. Keep actual data outside 
 Rerun the same command to skip completed symbols and pages and resume the checkpoint.
 A dataset file lock prevents duplicate workers. SIGTERM and Ctrl-C preserve checkpoints.
 
+## REST transport
+
+All MarketClient REST requests, including OAuth, connect directly over verified HTTPS.
+Environment and system proxy settings are ignored. Hosts that require a proxy will fail to
+connect. The client accepts up to 64 MiB (67,108,864 bytes) of response body on the wire and
+up to the same size after decoding all gzip members together. This is a memory-safety limit.
+Historical audits do not record response sizes or establish a provider limit.
+
+An oversized successful response yields a non-retryable `invalid_response` without returning
+partial data. For an oversized HTTP error the client retains the status and uses `http_error`.
+The existing token refresh, rate-limit and backoff rules still apply.
+
 ## Coverage
 
 - Query KOSPI, KOSDAQ, KR_ETC, NYSE, NASDAQ, AMEX, and US_ETC.
