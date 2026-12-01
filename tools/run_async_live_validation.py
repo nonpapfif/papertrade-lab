@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
 
-from papertrade.api import SYMBOL, ApiError, MarketClient
+from papertrade.api import SYMBOL, ApiError, MarketClient, retryable_feed_failure
 from papertrade.clock import utc_iso as now
 from papertrade.core import SafetyError, Settings
 from papertrade.jsonio import journal_json as encode
@@ -47,7 +47,7 @@ from tools.layered_paper import (
 from tools.live_execution import DEFAULT_FEES, EXECUTION_LIQUIDITY_VERSION, KR_FEES
 from tools.live_feed import MAX_AGE_SECONDS, LiveFeed
 from tools.market_data_adapter import MarketDataAdapter
-from tools.market_data_gateway import MarketDataGateway
+from tools.market_data_gateway import DataResult, MarketDataGateway
 from tools.market_data_repository import DataRecord, DataRequest, MarketDataRepository
 from tools.market_stream import receive_market_stream
 from tools.paper_campaign.recovery import require_approved_restart
@@ -1578,7 +1578,9 @@ def write_comparison(
         and comparison.get("inputs_aligned", True)
         and (policy_trace_valid if runtime.adaptive else configuration_unchanged)
     )
-    state = stats.get("state") if stats.get("state") in ("complete", "failed") else "interrupted"
+    state = stats.get("state")
+    if state not in ("complete", "incomplete", "failed"):
+        state = "interrupted"
     result = {
         **stats,
         **comparison,
@@ -1595,14 +1597,92 @@ def write_comparison(
         "freeze_matches": freeze_matches,
         **({"policy_trace_valid": policy_trace_valid} if runtime.adaptive else {}),
         "observation_status": "observed_short_sample"
-        if all(runtime.book_delivered.values())
-        else "inconclusive",
+        if all(runtime.book_delivered.values()) and stats.get("checks", {}).get(
+            "price_sweep_coverage", True,
+        ) else "inconclusive",
         "input_files_sha256": hashes,
         "freeze": manifest.get("comparison"),
         "symbol_ids": runtime.ids,
     }
     private_json(output / "comparison.json", result)
     return result
+
+
+async def collect_price_batches(
+    gateway: MarketDataGateway,
+    market: str,
+    universe: list[str],
+    deadline: float,
+    recover_held: Callable[[], Awaitable[None]],
+    record: Callable[..., None],
+    evidence: dict[str, Any],
+) -> list[tuple[list[str], DataResult]] | None:
+    evidence.update(last_sweep_outcome="running", replacement_pending=False)
+    try:
+        batches: dict[int, DataResult] = {}
+        offsets = range(0, len(universe), 200)
+        pending = list(reversed(offsets))
+        while pending:
+            offset = pending.pop()
+            await recover_held()
+            if time.monotonic() >= deadline:
+                evidence["last_sweep_outcome"] = "cutoff"
+                return None
+            result = await gateway.prices(market, universe[offset : offset + 200])
+            delays = []
+            for failure in result.failures:
+                if failure.code == "invalid_payload":
+                    continue
+                if retryable_feed_failure(failure.status, failure.code):
+                    delays.append(failure)
+                else:
+                    raise failure.as_error()
+            if not delays:
+                if time.monotonic() >= deadline:
+                    evidence["last_sweep_outcome"] = "cutoff"
+                    return None
+                batches[offset] = result
+                continue
+            wall = time.time()
+            valid = [f for f in delays if f.retry_at is not None and math.isfinite(f.retry_at)
+                     and f.retry_at > wall]
+            failure = max(valid, key=lambda f: f.retry_at or 0) if valid else delays[0]
+            delay = (failure.retry_at or wall) - wall if valid else 0.0
+            if len(valid) < len(delays):
+                delay = max(delay, HELD_QUOTE_RETRY_SECONDS)
+            began = time.monotonic()
+            until = min(deadline, began + delay)
+            evidence["replacement_pending"] = True
+            evidence["delays"] += 1
+            record("price_sweep_delay", offset=offset, status=failure.status, code=failure.code,
+                   retry_at=failure.retry_at if valid else None, delay_seconds=delay)
+            try:
+                while (remaining := until - time.monotonic()) > 0:
+                    await asyncio.sleep(min(1.0, remaining))
+                    if time.monotonic() < deadline:
+                        await recover_held()
+            finally:
+                evidence["wait_seconds"] += time.monotonic() - began
+            if time.monotonic() >= deadline:
+                evidence["last_sweep_outcome"] = "cutoff"
+                return None
+            # Retry the failed batch first. Ranking needs fresh observations for all other batches.
+            batches.clear()
+            pending = [other for other in reversed(offsets) if other != offset]
+            pending.append(offset)
+    except CampaignCutoff:
+        evidence["last_sweep_outcome"] = "cutoff"
+        raise
+    except asyncio.CancelledError:
+        evidence["last_sweep_outcome"] = "cutoff" if time.monotonic() >= deadline else "cancelled"
+        raise
+    except Exception:
+        evidence["last_sweep_outcome"] = "failed"
+        raise
+    evidence.update(last_sweep_outcome="finished", replacement_pending=False)
+    if any(batch.records for batch in batches.values()):
+        evidence["successful"] += 1
+    return [(universe[offset : offset + 200], batches[offset]) for offset in offsets]
 
 
 async def wait_for_rest_cooldown(
@@ -1956,6 +2036,10 @@ async def _campaign(
         **({"market": market.code, "currency": market.currency} if constrained else {}),
         "duration_seconds": duration,
         "rest_cycles": [],
+        "price_sweeps": {
+            "delays": 0, "wait_seconds": 0.0, "successful": 0,
+            "last_sweep_outcome": "not_started", "replacement_pending": False,
+        },
         "connections": 0,
         "acks": [],
         "faults": [],
@@ -2259,26 +2343,29 @@ async def _campaign(
                 rows: list[dict[str, Any]] = []
                 price_observations: list[dict[str, Any]] = []
                 missing_prices: list[str] = []
-                for offset in range(0, len(universe), 200):
-                    await recover_held()
-                    if time.monotonic() >= deadline:
-                        return
-                    # Each scheduled scan needs a new provider observation for movement ranking.
-                    symbols = universe[offset : offset + 200]
-                    price_result = await shared_gateway.prices(market.code, symbols)
+                batches = await collect_price_batches(
+                    shared_gateway, market.code, universe, deadline, recover_held, record,
+                    stats["price_sweeps"],
+                )
+                if batches is None:
+                    return
+                received = now()
+                for symbols, price_result in batches:
                     records = [observation.payload for observation in price_result.records]
                     if market is KR:
                         record_feed(
                             "prices",
                             {
+                                "received_at": received,
                                 "symbols": symbols,
                                 "rows": records,
+                                "observation_receipts": {
+                                    row.symbol: row.received_time for row in price_result.records
+                                },
                                 "missing_symbols": price_result.missing,
                             },
                         )
                     for failure in price_result.failures:
-                        if failure.code != "invalid_payload":
-                            raise failure.as_error()
                         missing_prices.append(failure.symbol)
                     missing_prices.extend(price_result.missing)
                     rows.extend(records)
@@ -2291,7 +2378,6 @@ async def _campaign(
                                 "published_sequence": observation.published_sequence,
                             }
                         )
-                received = now()
                 raw.write(
                     json.dumps(
                         {
@@ -2510,8 +2596,12 @@ async def _campaign(
             if campaign_seeds is not None and end_epoch is not None
             else at
         )
-        stats.update(state="complete", at=report_at, ended_at=at, **runtime.status(report_at))
+        sweep = stats["price_sweeps"]
+        coverage = sweep["successful"] > 0 and not sweep["replacement_pending"]
+        stats.update(state="complete" if coverage else "incomplete",
+                     at=report_at, ended_at=at, **runtime.status(report_at))
         checks = {
+            "price_sweep_coverage": coverage,
             "stream_observed": stats.get("market_messages", 0) > 0,
             "features_observed": runtime.counts[
                 "feature" if slots is not None else "features_valid"
@@ -2587,7 +2677,7 @@ async def _campaign(
             finally:
                 with audit.cleanup("campaign_runner", "account_cleanup_failed"):
                     await runtime.close()
-            if stats.get("state") not in ("complete", "failed", "interrupted"):
+            if stats.get("state") not in ("complete", "incomplete", "failed", "interrupted"):
                 stats.update(state="interrupted", ended_at=now())
             elif stats.get("state") == "complete":
                 stats.setdefault("ended_at", stats.get("at", now()))
@@ -2614,9 +2704,10 @@ async def _campaign(
                 )
                 stats["shared_feed"] = {
                     "complete": stats["state"] == "complete" and source_unchanged,
+                    "price_sweeps": stats["price_sweeps"],
                     "source_unchanged": source_unchanged,
                 }
-                if stats["state"] == "complete":
+                if stats["state"] in ("complete", "incomplete"):
                     slots.control.snapshot(stats["shared_slots"])
                     if not source_unchanged:
                         stats.update(state="failed", result="inconclusive")

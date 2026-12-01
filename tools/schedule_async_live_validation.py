@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from papertrade.api import retryable_feed_failure
 from papertrade.jsonio import atomic_json, read_json
 from tools.adaptive_journal import read_resumed_input
 from tools.adaptive_journal import read_status as read_journal_status
@@ -37,10 +38,7 @@ def retryable_exit(result: dict[str, Any], run: dict[str, Any]) -> bool:
         return state in (None, "running")
     if result["returncode"] != 1 or state != "failed" or run.get("error_type") != "ApiError":
         return False
-    status = run.get("api_status")
-    return status in (429, 500, 502, 503, 504) or (
-        status is None and run.get("api_code") in ("transport_error", "cooldown")
-    )
+    return retryable_feed_failure(run.get("api_status"), run.get("api_code"))
 
 
 def run_schedule(
