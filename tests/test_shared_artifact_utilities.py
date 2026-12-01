@@ -22,7 +22,6 @@ from papertrade.jsonio import (
     paper_json,
     private_json,
     read_json,
-    recorded_json,
     save_canonical_json,
 )
 from tools.source_identity import file_digest, tree_digest
@@ -50,16 +49,14 @@ class SharedArtifactTests(unittest.TestCase):
         self.assertEqual(canonical_json(data).encode(), ascii_sorted)
         self.assertEqual(archive_json(data).encode(), unicode_sorted)
         self.assertEqual(compact_unicode_json(data).encode(), unicode_ordered)
-        self.assertEqual(recorded_json(data).encode(), unicode_ordered)
         self.assertEqual(journal_json(Entry(1, "caf\u00e9")), '{"a":"caf\\u00e9","z":1}')
         self.assertEqual(
             paper_json({"value": Decimal("1.20"), "at": AT}),
             '{"value":"1.20","at":"2026-11-10T15:00:15+00:00"}',
         )
         self.assertEqual(journal_json(float("nan")), "NaN")
-        for encode in (canonical_json, recorded_json):
-            with self.assertRaises(ValueError):
-                encode({"value": float("inf")})
+        with self.assertRaises(ValueError):
+            canonical_json({"value": float("inf")})
 
     def test_file_publication_formats_preserve_modes_and_newlines(self) -> None:
         value = {"z": "caf\u00e9", "a": 1}
