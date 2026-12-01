@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -19,13 +19,14 @@ from .audit import Audit
 from .clock import now_utc
 from .core import (
     SafetyError,
+    Session,
     Settings,
+    market_date,
     probable_regular,
     process_identity,
+    regular_session,
     stamp,
 )
-from .core import market_date as market_date  # noqa: PLC0414 - Public import.
-from .core import regular_session as regular_session  # noqa: PLC0414 - Public import.
 from .engine import Engine
 from .simulation import Simulation
 from .store import Store
@@ -102,6 +103,10 @@ def recover(store: Store) -> dict[str, int]:
     return {"interrupted_jobs": recovered}
 
 
+def _regular_session(engine: Engine, market: str, at: datetime) -> Session | None:
+    return regular_session(market, engine.calendar(market, market_date(market, at), at)["today"])
+
+
 def review_once(engine: Engine, owner: str) -> int:
     store = engine.store
     candidates = store.lease_jobs(owner)
@@ -111,7 +116,7 @@ def review_once(engine: Engine, owner: str) -> int:
     for item in candidates:
         try:
             at = now_utc()
-            session = engine._regular_session(item["market"], at)
+            session = _regular_session(engine, item["market"], at)
             if session and engine._entry_allowed(session, at):
                 current.append(item)
             else:
@@ -136,7 +141,7 @@ def review_once(engine: Engine, owner: str) -> int:
     try:
         decisions = engine.reviewer.review(current, now_utc())
         for market in {item["market"] for item in current}:
-            session = engine._regular_session(market, now_utc())
+            session = _regular_session(engine, market, now_utc())
             if session:
                 engine.enter_approved(
                     [item for item in current if item["market"] == market], decisions, session
@@ -161,7 +166,7 @@ def risk_once(engine: Engine) -> None:
         try:
             if not probable_regular(market, at):
                 continue
-            session = engine._regular_session(market, at)
+            session = _regular_session(engine, market, at)
             if session and session.contains(at):
                 engine.inspect_positions(market, session, at)
         except Exception as error:  # noqa: BLE001 - isolate and audit each work unit
@@ -175,7 +180,7 @@ def market_once(engine: Engine) -> None:
         if not probable_regular(market, started):
             continue
         try:
-            session = engine._regular_session(market, started)
+            session = _regular_session(engine, market, started)
             if session is None or not session.contains(started):
                 continue
             calls = engine.client.calls

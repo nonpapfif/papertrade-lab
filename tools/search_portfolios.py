@@ -28,14 +28,6 @@ if __package__ in (None, ""):
 
 from papertrade.clock import utc_iso
 from papertrade.jsonio import canonical_json as encode
-from tools.replay_market_day import (
-    close_worker,
-    probe_isolation,
-    read_worker_message,
-    sandbox_profile,
-    start_worker,
-    write_worker_message,
-)
 from tools.research_metadata import read_metadata as meta
 from tools.research_metadata import write_metadata
 from tools.source_identity import file_digest as digest
@@ -542,6 +534,8 @@ def regular(at: str, market: str, scope: dict[str, Any]) -> bool:
 
 
 def send(value: Any, target: IO[str] = sys.stdout) -> None:
+    from tools.replay_market_day import write_worker_message
+
     write_worker_message(value, target, encode)
 
 
@@ -582,6 +576,8 @@ def emit_books(
 
 
 def worker_loop(source: IO[str] = sys.stdin, target: IO[str] = sys.stdout) -> None:
+    from tools.replay_market_day import probe_isolation
+
     books: dict[str, tuple[list[Book], list[Book]]] = {}
     prices: dict[int, float] = {}
     times: dict[int, str] = {}
@@ -673,6 +669,8 @@ def worker_loop(source: IO[str] = sys.stdin, target: IO[str] = sys.stdout) -> No
 
 class Worker:
     def __init__(self, dataset: Path, output: Path) -> None:
+        from tools.replay_market_day import sandbox_profile, start_worker
+
         script = Path(__file__).resolve()
         profile = sandbox_profile(
             script, dataset, output,
@@ -685,6 +683,8 @@ class Worker:
     def exchange(
         self, request: dict[str, Any], db: sqlite3.Connection, details: bool = False
     ) -> dict[str, Any]:
+        from tools.replay_market_day import read_worker_message
+
         send(request, self.target)
         while True:
             response = read_worker_message(
@@ -716,6 +716,8 @@ class Worker:
                         )
 
     def close(self) -> None:
+        from tools.replay_market_day import close_worker
+
         close_worker(
             self.process, self.target, self.source, "Isolated portfolio worker exited unsuccessfully"
         )
@@ -983,6 +985,8 @@ def run(dataset: Path, feature_cache: Path, output: Path) -> None:
             specs = signals()
             configs = configurations(len(specs))
             configs = [{**cfg, "entry": specs[cfg["signal"]]} for cfg in configs]
+            from tools.replay_market_day import sandbox_profile
+
             manifest = {
                 "dataset": str(dataset),
                 "dataset_sha256": old_manifest["dataset_sha256"],

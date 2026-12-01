@@ -29,13 +29,6 @@ if __package__ in (None, ""):
 from papertrade.clock import utc_iso
 from papertrade.jsonio import canonical_json as encode
 from papertrade.jsonio import save_canonical_json as save
-from tools.replay_market_day import (
-    probe_isolation,
-    read_worker_message,
-    sandbox_profile,
-    start_worker,
-    write_worker_message,
-)
 from tools.research_metadata import read_metadata
 from tools.source_identity import file_digest as digest
 
@@ -209,10 +202,14 @@ def load_worker_modules() -> Any:
 
 
 def probe(paths: list[str]) -> dict[str, bool]:
+    from tools.replay_market_day import probe_isolation
+
     return probe_isolation(paths)
 
 
 def worker_loop() -> None:
+    from tools.replay_market_day import write_worker_message
+
     module = load_worker_modules()
     engine = None
     for line in sys.stdin:
@@ -252,6 +249,8 @@ def worker_loop() -> None:
 
 class IsolatedWorker:
     def __init__(self, output: Path, result: Path, forbidden: list[Path], deadline: float) -> None:
+        from tools.replay_market_day import sandbox_profile, start_worker
+
         script = Path(__file__).resolve()
         profile = sandbox_profile(
             script, forbidden[0], output,
@@ -285,6 +284,8 @@ class IsolatedWorker:
     def exchange(self, request: dict[str, Any]) -> dict[str, Any]:
         if self.expired.is_set():
             raise TimeoutError("Seven-hour experiment deadline reached")
+        from tools.replay_market_day import read_worker_message, write_worker_message
+
         write_worker_message(request, self.input, encode)
         result = read_worker_message(
             self.output, "Isolated hypothesis worker stopped; inspect worker-stderr.log"
