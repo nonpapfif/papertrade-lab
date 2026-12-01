@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .clock import now_utc
-from .core import SEOUL, SafetyError, decimal
+from .core import SEOUL, SafetyError
 from .jsonio import paper_json as encode
 
 
@@ -174,41 +174,3 @@ def read_metadata(command: list[str], environment: dict[str, str]) -> dict[str, 
                 process.kill()
                 process.wait()
             source.close()
-
-
-def select_model(
-    candidates: list[dict[str, Any]],
-    catalog: list[dict[str, Any]],
-    smoke: bool,
-    policy: str,
-    saved: dict[str, Any],
-    model: str | None = None,
-    effort: str | None = None,
-) -> dict[str, str]:
-    if model:
-        reason = "explicit_test_override"
-    elif policy == "current":
-        model = saved.get("model")
-        effort = effort or saved.get("model_reasoning_effort")
-        reason = "existing_user_configuration"
-    elif smoke:
-        model, effort, reason = "gpt-6-luna", effort or "low", "synthetic_connection_test"
-    else:
-        volatile = any(
-            decimal(row["atr"]) / decimal(row["entry_price"]) >= decimal("0.03")
-            for row in candidates
-        )
-        returns = sorted(decimal(row["relative_return"]) for row in candidates)
-        close_choices = len(returns) > 1 and returns[-1] - returns[-2] < decimal("0.002")
-        if volatile or close_choices:
-            model, effort = "gpt-6-astra", effort or "high"
-            reason = "high_volatility" if volatile else "closely_ranked_candidates"
-        else:
-            model, effort, reason = "gpt-6.1-sol", effort or "medium", "standard_candidate_review"
-    entry = next((row for row in catalog if row["model"] == model), None)
-    if entry is None:
-        raise SafetyError("Selected model is absent from the current Codex catalog")
-    effort = effort or entry["default_effort"]
-    if effort not in entry["efforts"]:
-        raise SafetyError("Selected reasoning effort is absent from the current Codex catalog")
-    return {"model": str(model), "effort": str(effort), "reason": reason}

@@ -75,8 +75,6 @@ SOURCES = (
     "papertrade/clock.py",
     "papertrade/core.py",
     "papertrade/jsonio.py",
-    "papertrade/store.py",
-    "papertrade/usage.py",
     "tools/account_executor.py",
     "tools/adaptive_journal.py",
     "tools/autotest_jobs.py",

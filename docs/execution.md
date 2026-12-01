@@ -14,7 +14,6 @@ working directory. The common data root on this Mac is `~/Projects/Finance/state
 | US paired review | Separate detached job with the same checkout and runtime and `--market US`. Uses the Day Trader checkout at `Finance/state/runtime/day-trader-3d0f4ef/` at `3d0f4ef`. | Running and waiting for the US premarket scan. The universe was saved at 01:39 KST. Neither market had a decision at inspection. |
 | Recurring KR/US campaign | `~/Library/LaunchAgents/com.elsholtzia.papertrade.recurring.plist` runs `tools.run_paper_campaign` with `caffeinate -i`. Checkout `Finance/state/runtime/recurring-paper-20261112-recovery-source/` at `7528a89`. Runtime `Finance/state/runtime/paper-recovery-venv/bin/python`. | Unloaded and disabled December 2, 2026 (KST). Campaign state files were preserved unchanged. |
 | Refactor validation supervisor | `~/Library/LaunchAgents/com.elsholtzia.papertrade.test-supervisor-refactor.plist` invokes `tools.autotest_supervisor --scope concurrent-refactor` with `caffeinate -i`. Checkout `Finance/` at inspection was `0a4f06b`. Runtime `Finance/state/runtime/us-night-venv/bin/python`. | Registered and stopped. Last recorded phase on November 10 was blocked by a model-call failure. |
-| Free-simulation market, scan, risk, review, and supervise | The [five launchd templates](../launchd/) dispatch `python3 -m papertrade --root ~/Projects/Finance worker ROLE` from `Finance/`, using `~/.local/bin/python3`. | All five labels disabled. The preserved ledger is available for inspection. |
 
 The ordinary `Finance/` checkout was on an unmerged development branch at inspection.
 The local `master` worktree is `Finance/state/runtime/paper-repair-master/`. The running
@@ -77,18 +76,6 @@ cycles under `Finance/state/validation/autotest-concurrent-refactor-20261110/`. 
 inherited input directory and earlier review records. Check independent child jobs before
 any restart. See [supervisor operation](autotest-supervisor.md).
 
-### Free-simulation workers
-
-The roles are `market` (collect data), `scan` (queue opportunities), `risk` (mark positions and
-check optional exits), `review` (respond to evidence), and `supervise` (health and backups).
-With express authorization, enable a disabled label with `launchctl enable "gui/$(id -u)/<label>"`
-and register the repository template with
-`launchctl bootstrap "gui/$(id -u)" "$HOME/Projects/Finance/launchd/<label>.plist"`.
-The templates run at load and have `KeepAlive` enabled. Check worker status with
-`python3.12 -m papertrade --root "$HOME/Projects/Finance" health` from the project root and
-inspect `state/<role>.{stdout,stderr}.log`. Keep `state/paper.sqlite3`, its SQLite
-sidecars, audit events, and backups. Do not start a second set of workers against that ledger.
-
 ## Command-line inventory
 
 All commands below use `python3.12 -m <module>` from the checkout root unless a guide
@@ -99,7 +86,6 @@ Reproduce retired one-off runners from their executed commits in Git.
 
 | Task | Entry point | Representative input and saved evidence |
 | --- | --- | --- |
-| Free ledger operations | `papertrade` | `--help` lists commands. For ledger inspection, use `--root /path/to/Finance status` with the existing state. Worker roles are above. |
 | Post-close loss review and next plan | `tools.strategy_review_handoff` | Dated predecessor and verified next market calendar. Inspect review, next plan, and lifecycle. [Guide](docker-strategy-cycle.md) |
 | Docker market cycle | `tools.docker_strategy_cycle` | Compose market service with a sealed predecessor and dedicated output. Check its lifecycle, dated session, and handoff. [Guide](docker-strategy-cycle.md) |
 | Mac Docker cutover | `tools.start_docker_strategy_cycle` | Host launch command with previous job receipts, image environment and new results root. Check the cutover receipt and Compose state. [Guide](docker-strategy-cycle.md) |
@@ -147,6 +133,21 @@ available.
   Resume through the owning runner with the same dated inputs. Treat a failed or incomplete
   session according to its recovery procedure. Confirm external volumes are mounted before
   restoring or reading their files. Credentials stay under the user's private secrets directory.
+
+### Inspect a historical free ledger
+
+Use the recorded execution commit when available. The final pre-removal revision is
+`69823e11e12efb027c2cce4f24491f3c8a960c30`. Use a private directory (mode 0700)
+and unpack that revision there with `git archive`. Copy its settings and a verified,
+consistent offline database backup into a separate private inspection root as
+`settings.toml` and `state/paper.sqlite3`. If using a snapshot with SQLite sidecars,
+copy the entire consistent snapshot as a unit. Check that the copy is independent of
+the original, including symlinks and hard links.
+
+From the unpacked revision run `python3.12 -m papertrade --root "$inspection_root" status`
+with the inspection root set to that private copy. The historical reader can write lock
+files and initialize tables. Preserve the original and its backups. This procedure has
+not been tested against a real historical ledger.
 
 ## Monitoring
 

@@ -9,7 +9,8 @@ The intended automated trading system whose final purpose is real-money trading.
 _Avoid_: Papertrade Lab as the final product
 
 **Papertrade Lab**:
-The precursor used to develop and validate Autotrade Lab through simulated trading.
+The precursor that tests strategies for profit after realistic costs. A smaller loss than the
+incumbent remains a loss.
 
 **Trading strategy**:
 An explicit set of rules used to make trading decisions and drive execution.

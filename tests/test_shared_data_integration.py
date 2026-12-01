@@ -16,7 +16,6 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from papertrade.api import ApiError, MarketClient
 from papertrade.core import Settings
-from papertrade.store import Store
 from tools.adaptive_journal import AdaptiveJournal
 from tools.market_data_adapter import MarketDataAdapter
 from tools.market_data_gateway import DataResult, MarketDataGateway
@@ -315,10 +314,13 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             settings = Settings(root, {"limits": {"minimum_request_interval": 0.08}})
-            store = Store(root / "fixture.sqlite3")
-            self.addCleanup(store.close)
-            store.db.close()
-            store.db = sqlite3.connect(store.path, isolation_level=None, check_same_thread=False)
+            db = sqlite3.connect(root / "fixture.sqlite3", check_same_thread=False)
+            self.addCleanup(db.close)
+            db.execute(
+                "CREATE TABLE rate_limits(name TEXT PRIMARY KEY, next_at REAL, interval REAL,"
+                " failures INTEGER DEFAULT 0, data TEXT)"
+            )
+            store = SimpleNamespace(db=db, transaction=lambda *, write: db, role="fixture")
             client = MarketClient(settings, store=store)
             retry_at = client._rate_result("MARKET_DATA", {"Retry-After": "60"}, True)
 
