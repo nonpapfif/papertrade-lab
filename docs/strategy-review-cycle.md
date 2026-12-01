@@ -76,8 +76,10 @@ rerun. No refusal starts one automatically.
 
 A KR verdict requires exactly one rebound-entry-cost slot. Its offset-aware start must
 precede the frozen plan end. A lineage or continued_from field disqualifies it, including
-null and empty values. Startup can add the slot before the opening. The terminal report
-time and its expected end do not replace the frozen cut.
+null and empty values. The standard scheduler waits for the planned start before submitting
+the initial add. The slot records its processing time and does not enforce a session opening.
+The verdict imposes no lower bound. The terminal report time and its expected end do not
+replace the frozen cut.
 
 New handoffs archive the exact reviewed terminal JSON as prior-result.json. Loading an
 executable plan requires its digest, the saved retest, a qualified linked review and a
