@@ -19,8 +19,8 @@ from tools.async_layered_paper import (
 from tools.layered_paper import Feature, holding_exit_reason, holding_valid
 from tools.paper_market import KR
 from tools.strategy_catalog import REBOUND_SPREAD_GUARDED
-from tools.strategy_review_cycle import decide, main as run_cycle_main
-from tools.strategy_review_handoff import _recommend
+from tools.strategy_review_cycle import decide
+from tools.strategy_review_cycle import main as run_cycle_main
 
 
 def _feature(
@@ -188,26 +188,14 @@ class TestExitReasonsAndSpreadGuards(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(account.outcomes[-1]["blocked_reason"], ENTRY_SPREAD_BLOCKED)
 
     def test_absolute_loss_guard_blocks_auto_retest_on_severe_kr_loss(self) -> None:
-        # Matches 2026-11-23 KR terminal result (-45.86% vs -25.24%, delta +20.62%).
-        cycle_res = decide(-45.86, -25.24, complete=True, traded=True)
-        self.assertEqual(cycle_res["decision"], "revise")
-        self.assertIn("auto-retest floor", cycle_res["reason"])
-
-        review = {
-            "candidate_minus_incumbent_pct": 20.62,
-            "accounts": {
-                "incumbent": {"closed": 405, "fee_inclusive_return_pct": -45.86},
-                "candidate": {"closed": 216, "fee_inclusive_return_pct": -25.24},
-            },
-            "supported_threshold_observations": [],
-        }
-        action, reason = _recommend("KR", {"incumbent": {}, "candidate": {}}, review, True)
-        self.assertEqual(action, "hold_for_new_hypothesis")
-        self.assertIn("auto-retest floor", reason)
-
-        # Mild negative candidate above floor (-0.2%) still allows retest.
-        mild = decide(-2.0, -0.2, complete=True, traded=True)
-        self.assertEqual(mild["decision"], "retest")
+        for incumbent, candidate, expected in (
+            (-46, -25, "revise"), (-10, -3, "revise"), (-1, 0, "revise"),
+            (2, 1, "retest"), (-1, 1, "retest"),
+        ):
+            with self.subTest(incumbent=incumbent, candidate=candidate):
+                result = decide(incumbent, candidate, complete=True, traded=True)
+                self.assertEqual(result["decision"], expected)
+                self.assertEqual(result["candidate_minus_incumbent_pct"], candidate - incumbent)
 
     def test_strategy_review_cycle_accepts_kr_candidate_policy_override(self) -> None:
         day = "2099-11-24"

@@ -15,27 +15,40 @@ from tools.upstream_paper_accounts import reward_risk_profiles
 class TestStrategyReviewCycle(unittest.TestCase):
     def test_us_observed_comparison_leads_to_followup(self) -> None:
         a, b = US_ACCOUNTS
-        report = {
+        report: dict[str, Any] = {
             "state": "closed",
             "comparison_quality": "observed",
             "accounts": {
                 a: {
-                    "net_pnl_usd": "-20", "seed_usd": "1000",
-                    "counts": {"exit_confirmation:filled": 3},
+                    "net_pnl_usd": "-100", "seed_usd": "1000",
+                    "positions": {}, "liquidation_equity_usd": "900",
+                    "counts": {"entry_confirmation:filled": 3, "exit_confirmation:filled": 3},
                 },
-                b: {"net_pnl_usd": "-2", "seed_usd": "1000"},
+                b: {
+                    "net_pnl_usd": "0", "seed_usd": "1000", "liquidation_equity_usd": "1000",
+                    "positions": {}, "counts": {},
+                },
             },
         }
         result = evaluate("US", report, True)
-        self.assertEqual(result["decision"], "retest")
-        self.assertAlmostEqual(result["candidate_minus_incumbent_pct"], 1.8)
+        self.assertEqual(result["decision"], "hold_for_new_hypothesis")
+        self.assertAlmostEqual(result["candidate_minus_incumbent_pct"], 10.0)
+        candidate = report["accounts"][b]
+        candidate.update(
+            counts={"entry_confirmation:filled": 2, "exit_confirmation:filled": 1},
+            positions={"ABC": {"quantity": 1, "executable_mark_usd": "10"}},
+            net_pnl_usd="10", liquidation_equity_usd="1010",
+        )
+        self.assertEqual(evaluate("US", report, True)["decision"], "retest")
+        candidate["liquidation_equity_usd"] = None
+        self.assertEqual(evaluate("US", report, True)["decision"], "repair_evidence")
         report["state"] = "closed_incomplete"
         self.assertEqual(evaluate("US", report, True)["decision"], "repair_evidence")
 
     def test_us_followup_evaluates_the_frozen_threshold_pair(self) -> None:
         profiles = tuple(reward_risk_profiles(1.0, 1.5))
         self.assertEqual(profiles, (US_ACCOUNTS[0], "source_min_reward_risk_1.5"))
-        report = {
+        report: dict[str, Any] = {
             "state": "closed", "comparison_quality": "observed",
             "accounts": {
                 profiles[0]: {"net_pnl_usd": "-8", "seed_usd": "1000"},
@@ -116,14 +129,20 @@ class TestStrategyReviewCycle(unittest.TestCase):
         def account(pnl: float) -> dict[str, Any]:
             return {"input_sha256": "same", "paper": {"account": {
                 "comparison_eligible": True, "initial_equity": 1_000_000, "return_pct": pnl,
-                "closed": 2,
+                "closed": 2, "open_positions": 1,
+                "bid_liquidation_equity_estimate_krw": 999_000,
             }}}
 
         pair = {"incumbent": account(1.0), "candidate": account(0.5)}
-        report = {
-            "shared_feed": {"complete": True},
+        report: dict[str, Any] = {
+            "state": "complete", "shared_feed": {"complete": True},
             "shared_slots": [{"slot_id": SLOT, "comparison": {"accounts": pair}}],
         }
         self.assertEqual(evaluate("KR", report, True)["decision"], "revise")
+        raw = pair["candidate"]["paper"]["account"]
+        raw["bid_liquidation_equity_estimate_krw"] = None
+        self.assertEqual(evaluate("KR", report, True)["decision"], "repair_evidence")
+        raw["bid_liquidation_equity_estimate_krw"] = 1_001_000
+        self.assertEqual(evaluate("KR", report, True)["decision"], "retest")
         pair["candidate"]["input_sha256"] = "different"
         self.assertEqual(evaluate("KR", report, True)["decision"], "repair_evidence")

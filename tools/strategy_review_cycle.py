@@ -25,7 +25,7 @@ from tools.paper_campaign.schedule_paths import run_status_path
 from tools.paper_market import KR, US, PaperMarket
 from tools.source_identity import command, file_digest, tree_digest
 from tools.strategy_catalog import ENTRY_OPTIONS, REBOUND_NET_TARGET
-from tools.strategy_review_handoff import MAX_RETEST_LOSS_PCT, SLOT, load_next_plan, write_handoff
+from tools.strategy_review_handoff import SLOT, decide, load_next_plan, net_return, write_handoff
 from tools.upstream_paper_accounts import REWARD_RISK_PROFILES, reward_risk_profiles
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -102,42 +102,6 @@ def review_loss(market: str, evidence: Path) -> dict[str, Any]:
         "stop": sizing["stop"],
         "trade_net_pnl": exit_fill["realized_usd"],
         "account_net_pnl": accounts["net_pnl_usd"],
-    }
-
-
-def decide(
-    incumbent: float | None, candidate: float | None, *, complete: bool, traded: bool
-) -> dict[str, Any]:
-    if not complete or None in (incumbent, candidate):
-        return {"decision": "repair_evidence", "reason": "Incomplete or unmarkable comparison"}
-    assert incumbent is not None and candidate is not None
-    if not math.isfinite(incumbent) or not math.isfinite(candidate):
-        raise ValueError("Comparison must have finite returns")
-    delta = candidate - incumbent
-    if not traded or delta == 0:
-        return {
-            "decision": "retest",
-            "reason": "No observed improvement or deterioration to evaluate",
-            "candidate_minus_incumbent_pct": delta,
-        }
-    if delta > 0 and candidate <= -MAX_RETEST_LOSS_PCT:
-        return {
-            "decision": "revise",
-            "reason": (
-                f"Candidate outperformed incumbent by {delta:.2f} pct, "
-                f"but closed at {candidate:.2f}% (below the -{MAX_RETEST_LOSS_PCT:.1f}% "
-                "auto-retest floor); revise before scheduling another session"
-            ),
-            "candidate_minus_incumbent_pct": delta,
-        }
-    return {
-        "decision": "retest" if delta > 0 else "revise",
-        "reason": (
-            "Positive first sample; compare the frozen candidate on another unseen session"
-            if delta > 0 else
-            "Candidate underperformed; review the individual trades before scheduling it again"
-        ),
-        "candidate_minus_incumbent_pct": delta,
     }
 
 
@@ -225,13 +189,12 @@ def evaluate(
         accounts = compact_rows(report, "KRW").get(SLOT, {})
         a, b = (accounts.get(key, {}) for key in ("incumbent", "candidate"))
         complete = (
-            ok and report.get("shared_feed", {}).get("complete") is True
+            ok and report.get("state") == "complete" and report.get("shared_feed", {}).get("complete") is True
             and bool(shared_input) and shared_input == pair.get("candidate", {}).get("input_sha256")
             and a.get("initial_equity") == b.get("initial_equity")
             and all(row.get("comparison_eligible") is True for row in (a, b))
         )
-        key = "fee_inclusive_return_pct"
-        traded = any(row.get("closed", 0) > 0 for row in (a, b))
+        traded = b.get("closed", 0) > 0
     else:
         accounts = report.get("accounts", {})
         a, b = (accounts.get(key, {}) for key in us_accounts)
@@ -240,13 +203,22 @@ def evaluate(
             and report.get("comparison_quality") == "observed"
             and a.get("seed_usd") == b.get("seed_usd")
         )
-        for row in (a, b):
-            if row.get("net_pnl_usd") is not None:
-                row["return_pct"] = float(row["net_pnl_usd"]) / float(row["seed_usd"]) * 100
-        key = "return_pct"
-        traded = any(row.get("counts", {}).get("exit_confirmation:filled", 0) for row in (a, b))
+        # Each filled entry creates one position. Partial exits leave it open.
+        positions = b.get("positions")
+        counts = b.get("counts", {})
+        traded = (
+            isinstance(positions, dict)
+            and counts.get("exit_confirmation:filled", 0) > 0
+            and counts.get("entry_confirmation:filled", 0) > len(positions)
+        )
+    a, b = dict(a), dict(b)
+    for row in (a, b):
+        row["net_return_pct"] = net_return(market, row)
+        if market == "US":
+            row["return_pct"] = row["net_return_pct"]
     return {
-        **decide(a.get(key), b.get(key), complete=complete, traded=traded),
+        **decide(a["net_return_pct"], b["net_return_pct"], complete=complete, traded=traded),
+        "return_basis": "Estimated liquidation after costs",
         "incumbent": a,
         "candidate": b,
     }
@@ -324,7 +296,12 @@ def main(argv: list[str] | None = None) -> int:
         previous = read_json(args.previous_decision)
         if (
             previous["market"] != args.market or previous["day"] >= args.day.isoformat()
-            or previous["decision"] not in {"retest", "repair_evidence"}
+            or not (
+                previous["decision"] == "repair_evidence"
+                or previous["decision"] == "retest"
+                and previous.get("return_basis") == "Estimated liquidation after costs"
+                and (previous.get("candidate_net_return_pct") or 0) > 0
+            )
         ):
             parser.error("Previous decision does not allow another comparison of this candidate")
         prior_path = args.previous_decision.with_name("plan.json")
@@ -387,8 +364,8 @@ def main(argv: list[str] | None = None) -> int:
             "day_trader_source": str(source) if source is not None else None,
             "source_commit": command(["git", "rev-parse", "HEAD"], ROOT),
             "source_digest": tree_digest(ROOT),
-            "decision_rule": "Missing evidence: repair. Nonnegative delta: retest. "
-            "Negative qualified delta: review and revise. A single session cannot promote.",
+            "decision_rule": "Only positive net liquidation returns with a completed candidate "
+            "round trip qualify for an unseen retest. A single session cannot promote.",
         }
         if next_plan_link is not None:
             plan["next_plan"] = next_plan_link
