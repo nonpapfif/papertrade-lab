@@ -644,6 +644,41 @@ class ProbeTests(unittest.TestCase):
         seal.write_bytes(probe.canonical(data))
         self.assertEqual(self.cli(["--verify", str(self.out)])[0], 4)
 
+    def test_seal_binds_last_record_for_both_outcomes(self) -> None:
+        for fault, expected in ((None, 0), (404, 2)):
+            with self.subTest(fault=fault):
+                self.fault = fault
+                self.assertEqual(self.cli(self.args)[0], expected)
+                seal_path = self.out / "seal.json"
+                seal = json.loads(seal_path.read_bytes())
+                last = self.out / f"{seal['count']:03d}.json"
+                record = json.loads(last.read_bytes())
+                record["metadata"]["headers"]["X-RateLimit-Limit"] = "777"
+                changed = probe.canonical(record)
+                last.write_bytes(changed)
+                verify = ["--verify", str(self.out)]
+                self.assertEqual(self.cli(verify), (4, {"outcome": "invalid"}))
+                # This control changes only the binding. The record passes its own checks.
+                seal["ordered_records"][-1] = probe.digest(changed)
+                seal_path.write_bytes(probe.canonical(seal))
+                self.assertEqual(self.cli(verify)[0], expected)
+                shutil.rmtree(self.out)
+                self.requests.clear()
+
+    def test_ordered_digests_with_correct_record_count(self) -> None:
+        self.assertEqual(self.cli(self.args)[0], 0)
+        path = self.out / "seal.json"
+        seal = json.loads(path.read_bytes())
+        digests = seal["ordered_records"]
+        for name, changed in (
+            ("omitted", digests[1:]),
+            ("replaced", [digests[1], *digests[1:]]),
+            ("reordered", [digests[1], digests[0], *digests[2:]]),
+        ):
+            with self.subTest(change=name):
+                path.write_bytes(probe.canonical({**seal, "ordered_records": changed}))
+                self.assertEqual(self.cli(["--verify", str(self.out)]), (4, {"outcome": "invalid"}))
+
     def test_real_source_preflight_rejects_mismatch_dirty_and_changed_blob(self) -> None:
         for head, status, blob in (
             ("b" * 40, b"", b""),
