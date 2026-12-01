@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toss-trading-lab"
+version = "0.1.0"
+description = "Toss Securities market research and paper trading for KR and US stocks"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+tosslab = "tosslab.cli:main"
+
+[project.optional-dependencies]
+research = [
+    "tradingagents @ git+https://github.com/TauricResearch/TradingAgents.git@9fa1196fffbcfd9de5146d2dd2869df84ab99838",
+]
+stream = ["websockets>=15,<18"]
+
+[tool.setuptools]
+packages = ["tosslab"]
+package-dir = {tosslab = "."}
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.mypy]
+python_version = "3.12"
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = [
+    "tradingagents.agents.schemas",
+    "tradingagents.dataflows.config",
+    "tradingagents.graph",
+    "tradingagents.graph.conditional_logic",
+    "tradingagents.graph.propagation",
+]
+ignore_missing_imports = true
