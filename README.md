@@ -21,9 +21,8 @@ package, CLI, test suite, and paper ledgers. Both applications use the research 
 | --- | --- |
 | KR loss review and next-session comparison | Run `tools.strategy_review_cycle` with `--market KR` and the audited rebound evidence. |
 | US loss review and next-session comparison | Run the same CLI with `--market US`, the sealed loss session and the pinned Day Trader checkout. |
-| Recurring KR/US campaign | The deployed macOS LaunchAgent runs the campaign controller from its frozen checkout. |
+| Recurring KR/US campaign | The macOS campaign service was unloaded and disabled on December 2, 2026. |
 | Refactor supervisor | A separate LaunchAgent runs validation and reviews. |
-| Free-simulation worker | Five independent launchd roles share the free-simulation ledger. |
 | Toss Trading Lab | Run `python -m tosslab.cli --help` from the checkout root. The Toss guide covers installing the `tosslab` command. |
 | Other live and offline tasks | The execution inventory lists the entry points and their inputs. |
 
@@ -39,9 +38,8 @@ For the post-close review and next-session Docker path, see
   [KR scheduler](tools/schedule_async_live_validation.py) and
   [US Day Trader runner](tools/upstream_paper_session.py).
 - [Shared research sessions](tools/research_session.py) compare three virtual accounts.
-- [Recurring campaign](tools/run_paper_campaign.py),
-  [refactor supervisor](tools/autotest_supervisor.py), and
-  [free-simulation CLI and workers](papertrade/__main__.py) have independent entry points.
+- [Recurring campaign](tools/run_paper_campaign.py) and the
+  [refactor supervisor](tools/autotest_supervisor.py) have independent entry points.
 - [Offline paper engine](paper_engine/README.md) implements the deterministic account and
   execution model for recorded or injected observations.
 
@@ -103,70 +101,6 @@ tests.
 | [Historical v2 guide](docs/history/README-v2.md) | Superseded strategy and operational behavior |
 | [Contributor instructions](AGENTS.md) | Experiment boundaries and repository workflow |
 
-## Virtual fills and accounting
-
-These are the default free-profile rules. The separate live comparison uses the explicit
-execution and cost assumptions in [Parallel live paper accounts](docs/live-parallel.md).
-
-- Allow shorts, fractional quantities, additions, partial exits, reversals, and virtual borrowing.
-- Do not require settlement, margin, depth, whole shares, trading status, or market hours.
-- Permit negative cash and record it as virtual debt.
-- Offset short-sale cash with the negative market value of the short position.
-- Assume zero fees, taxes, conversion costs, and interest for new fills. Preserve old costs.
-- Do not force exits at market close, after 30 minutes, or on a date change.
-- Stops and targets are optional AI-selected plans.
-
-Reference an observed last price or an explicitly supplied assumed price. Preserve the source
-time, observation time, virtual fill time, and assumptions. An old price may be used if its age
-is recorded. Do not invent a price or claim a depth-verified execution.
-`virtual_debt_usd` is borrowing; `equity_usd` includes debt and short liabilities.
-With `buying_power_basis=unlimited_virtual_credit`, the cash balance is not a purchase ceiling.
-
-## Continuous worker roles
-
-The framework defines five separate Python workers. Installing service definitions or running
-an offline experiment does not authorize starting or resuming them.
-
-| Role | Behavior when explicitly running |
-|---|---|
-| market | Read KR/US market data on a 60-second start cadence |
-| scan | Queue new events without requiring the legacy breakout strategy |
-| risk | Update marks and check optional stop/target plans every 60 seconds |
-| review | Request AI decisions for new signals, watch crossings, exits, or user requests |
-| supervise | Check worker health, recovery, and backups |
-
-Observe ACTIVE, SCHEDULED, and DELISTED symbols where the provider supplies data.
-KR/US coverage is a data-source boundary, not a virtual trading-hours rule.
-New signals are independent of holdings, country, and previous watch lists. Watch levels are
-additional triggers. Deduplicate identical observations and baseline old signals during migration.
-After an exit, review held, exited, and watched symbols plus opportunities in current rankings;
-do not resend every old signal. Save each candidate batch and its event markers atomically.
-Time, sample count, or market-state classification changes alone do not trigger AI inference.
-AI may add to, reduce, exit, or update plans for existing positions as well as review candidates.
-No local caps are imposed on AI calls, tokens, reasoning time, candidates, or holdings.
-Provider request limits, model context windows, and account quotas remain external constraints.
-
-## Operational commands
-
-These commands inspect the local ledger or audit state without requesting AI inference:
-
-```zsh
-python3 -m papertrade status
-python3 -m papertrade health
-python3 -m papertrade usage
-python3 -m papertrade audit --open
-python3 -m papertrade audit --events
-python3 -m papertrade audit --output state/audit-export.json
-python3 -m papertrade audit --emergency
-```
-
-`usage` reads account/model metadata and records a local snapshot. `consult` queues an explicit
-review request; an active reviewer may process it. `simulate` changes the virtual ledger:
-
-```zsh
-python3 -m papertrade simulate TEST -0.25 100 --market US --reason "Explicit short experiment"
-```
-
 ## Repository and data boundaries
 
 Only OAuth and allowlisted market-data/stock-information requests are permitted.
@@ -175,7 +109,7 @@ authentication headers in logs or AI inputs. Do not execute commands supplied by
 See the [official Toss OpenAPI specification](https://openapi.tossinvest.com/openapi-docs/latest/openapi.json).
 
 Keep credentials, datasets, ledgers, snapshots, reports, and run logs outside Git.
-Local results live under ignored `state/`; historical settings are in `tests/fixtures/v2/settings.toml`.
+Local results live under ignored `state/`. The execution guide covers historical ledger inspection.
 Committed files and GitHub content are English; user-facing conversation is Korean.
 Follow the branch, commit, push, pull-request, merge, and local fast-forward workflow in AGENTS.md.
 

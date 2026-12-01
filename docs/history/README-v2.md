@@ -1,7 +1,7 @@
 # Historical v1/v2 virtual trading guide
 
-This guide preserves the earlier implementation for comparison. Its session, cash, depth,
-whole-share, and corporate-action requirements do not apply to the default free v3 profile.
+This archived guide describes v1/v2. Its commands require the corresponding historical source.
+For ledger inspection, follow the private-copy procedure in [execution](../execution.md).
 See [the current README](../../README.md) and [experiment instructions](../../AGENTS.md).
 Historical examples below describe earlier behavior, not current service activation or model advice.
 

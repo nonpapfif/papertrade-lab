@@ -81,7 +81,7 @@ Read docs/autotrade-implementation-plan.md. Only its active M1-M4 milestone is i
 Existing router versus fixed trend is an integration test, not a strategy recommendation.
 Only fictional ledgers. Never call real broker account/order/history/amend/cancel APIs.
 Never issue/refresh an OAuth token, read credentials, or restart the paused monthly collector.
-This layered comparison uses whole shares, fees and conditional fills; the free profile is separate.
+This layered comparison uses whole shares, fees and conditional fills.
 Preserve old ledgers and losses. Market-data-only live runs are launched by Python, not by you.
 Do not call another AI, run a background agent, sleep/poll, or perform GitHub publication.
 Do not read auth files, .config/secrets, .config/gh, .ssh, or unrelated user files.

@@ -196,6 +196,19 @@ class ConstrainedUsTests(unittest.IsolatedAsyncioTestCase):
             assert result is not None
             self.assertTrue(result["source_unchanged"])
             self.assertTrue(result["freeze_matches"])
+            for changed_sources in (
+                {**source_files, "retired.py": "previous"},
+                {key: value for key, value in source_files.items() if key != SOURCES[0]},
+            ):
+                (output / "manifest.json").write_text(json.dumps({
+                    **manifest, "source_sha256": changed_sources,
+                }))
+                with patch("tools.run_async_live_validation.ROOT", output):
+                    changed_set = write_comparison(output, {"state": "complete"}, runtime)
+                assert changed_set is not None
+                self.assertFalse(changed_set["source_unchanged"])
+                self.assertFalse(changed_set["complete"])
+            (output / "manifest.json").write_text(json.dumps(manifest))
             runtime.account.policy = "breakout"
             with patch("tools.run_async_live_validation.ROOT", output):
                 changed_config = write_comparison(output, {"state": "complete"}, runtime)
