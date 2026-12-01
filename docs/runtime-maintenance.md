@@ -30,7 +30,6 @@ orchestrator to invoke that review. Type-only references are not execution depen
 | UTC wall time | `papertrade/clock.py` | Aware datetime and ISO text are separate interfaces |
 | JSON encoding and file replacement | `papertrade/jsonio.py` | Explicit byte profiles; fsync and private-file rules preserved |
 | Repository and input identities | `tools/source_identity.py` | Paths, bytes, executable bits and symlink targets |
-| Historical SQLite metadata | `tools/research_metadata.py` | Caller encoding and missing-value policy |
 | Supported strategy configurations | `tools/strategy_catalog.py` | Existing options and ordering |
 | Recorded capacity admission | `tools/capacity_admission.py` | Existing validity and latency requirements |
 | Runtime diagnostics and health | `tools/runtime_audit.py` | Sanitized incidents, explicit recovery and independent monitoring |

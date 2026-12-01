@@ -305,8 +305,8 @@ confirmation source than its decision receipt, which is at least as late as the 
 source. Thus a conflicting or repeated source cannot execute a new position after eviction.
 If either side still has depletion, closing or releasing an intent retains it.
 
-LiveWeekEngine, CombinedHedge and LayeredPaper can execute directly against a frame. Frame
-time alone does not guarantee increasing source time. Those callers retain both side timestamps
+LayeredPaper can execute directly against a frame. Frame time alone does not guarantee
+increasing source time. It retains both side timestamps
 and fingerprints for previously tracked flat symbols, even when neither side has depletion.
 Untouched symbols never allocate this history.
 

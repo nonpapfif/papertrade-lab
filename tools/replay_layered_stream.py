@@ -37,9 +37,16 @@ SOURCES = (
     "tools/async_layered_paper.py",
     "tools/replay_layered_stream.py",
     "tools/live_execution.py",
-    "tools/search_portfolios.py",
-    "papertrade/core.py",
+    "tools/paper_market.py",
+    "tools/probe_toss_websocket.py",
+    "tools/strategy_catalog.py",
+    "tools/toss_order_contract.py",
+    "papertrade/__init__.py",
     "papertrade/api.py",
+    "papertrade/audit.py",
+    "papertrade/clock.py",
+    "papertrade/core.py",
+    "papertrade/jsonio.py",
 )
 
 

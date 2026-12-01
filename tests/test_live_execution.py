@@ -14,35 +14,17 @@ from tools.live_execution import (
     KR_FEES,
     ExecutionBook,
     ExecutionContext,
-    LiveWeekEngine,
     transaction_fees,
     us_limit_price,
 )
 from tools.paper_market import KR, US
-from tools.run_live_parallel import live_design
-from tools.run_week_experiment import long_policies
-from tools.search_portfolios import configurations, signals
 
-DAY = "2026-11-02"
+CONFIG = {"id": 0, "leverage": 1, "cooldown": 0, "sizing": "equal"}
 START = datetime(2026, 11, 2, 14, 30, tzinfo=UTC)
 
 
 def stamp(minute: int) -> str:
     return (START + timedelta(minutes=minute)).isoformat()
-
-
-def scope() -> dict[str, Any]:
-    return {
-        "US": {
-            "start": stamp(0),
-            "end": stamp(60),
-            "sessions": [
-                {"start": stamp(0), "end": stamp(0)},
-                {"start": stamp(0), "end": stamp(0)},
-                {"start": stamp(0), "end": stamp(60)},
-            ],
-        }
-    }
 
 
 def frame(minute: int = 0, price: float = 10) -> dict[str, Any]:
@@ -73,23 +55,16 @@ def orderbook(
     }
 
 
-def engine(mode: str = "quotes", **config_changes: Any) -> LiveWeekEngine:
-    config = {**configurations(1)[0], **config_changes}
-    result = LiveWeekEngine([config], signals()[:1], [{"id": "learn", "mode": "daily"}], mode=mode)
-    result.day_start(DAY, scope())
-    return result
-
-
-def book(mode: str = "quotes", capital: float = 100) -> ExecutionBook:
-    context = ExecutionContext(mode, dict(DEFAULT_FEES), frame())
+def book(capital: float = 100) -> ExecutionBook:
+    context = ExecutionContext("quotes", dict(DEFAULT_FEES), frame())
     return ExecutionBook(
-        configurations(1)[0], "US", "actual", True, context=context, initial_equity=capital
+        CONFIG.copy(), "US", "actual", True, context=context, initial_equity=capital
     )
 
 
 class LiveExecutionTests(unittest.TestCase):
     def test_provider_fx_validity_controls_krw_reporting_only(self) -> None:
-        target = book("last")
+        target = book()
         target.context.frame = frame(5)
         self.assertEqual(target._current_fx(), 1500)
         for valid_from, valid_until, rate in (
@@ -108,31 +83,10 @@ class LiveExecutionTests(unittest.TestCase):
         target.context.frame = {**frame(5), "fx_valid_until": stamp(5)}
         self.assertEqual(target._current_fx(), 1500)
         target.context.frame = {**frame(5), "fx_valid_from": stamp(6)}
+        target.context.frame["orderbooks"][0] = orderbook(5)
         target.fill(0, 1, 10, stamp(5), 1, "entry")
         self.assertEqual(target.positions[0].quantity, 1)
         self.assertIsNone(target.trades[-1]["observed_fx_krw_per_usd"])
-
-    def test_full_live_cohort_reconciles_with_confirmed_partial_exits(self) -> None:
-        configs, specs, policies = live_design()
-        target = LiveWeekEngine(
-            configs,
-            specs,
-            policies,
-            mode="quotes",
-            fee_schedule={"confirmation_delay_seconds": 1, "allow_partial_exits": 1},
-        )
-        target.day_start(DAY, scope())
-        for minute, bid, volume in ((0, 10, 100), (5, 9, 2), (10, 9, 100)):
-            sample = book()
-            self.confirmed(sample, minute, bid=bid, initial_bid=bid, volume=volume)
-            incoming = sample.context.frame
-            incoming["marks"] = {0: [10, incoming["at"]]}
-            incoming["ranks"] = [[[], [[0, 1, 0.01]]] for _ in specs]
-            target.step(incoming)
-            result = target.report()
-            self.assertEqual(len(result["hypotheses"]), 59)
-            self.assertTrue(all(row["summary"]["cash"] >= 0 for row in result["hypotheses"]))
-        self.assertTrue(any(row["summary"]["partial_orders"] for row in result["hypotheses"]))
 
     def test_legacy_checkpoint_refuses_missing_consumption(self) -> None:
         target = book()
@@ -147,7 +101,7 @@ class LiveExecutionTests(unittest.TestCase):
                     "quotes", {**fees, "allow_partial_exits": 1}, market=market
                 )
                 target = ExecutionBook(
-                    configurations(1)[0], market.code, "actual", True, context=context,
+                    CONFIG.copy(), market.code, "actual", True, context=context,
                     initial_equity=200_000,
                 )
                 for minute in range(11):
@@ -321,19 +275,19 @@ class LiveExecutionTests(unittest.TestCase):
         target = book()
         target.context.frame["orderbooks"] = {0: orderbook(volume=10)}
         target.entry_requested[0] = 7
-        before = copy.deepcopy(target.__getstate__())
+        before = copy.deepcopy(target)
         with (
             patch.object(target, "fees", side_effect=ValueError("injected fee failure")),
             self.assertRaisesRegex(ValueError, "injected fee failure"),
         ):
             target.fill(0, 5, 10, stamp(0), 0, "entry")
-        self.assertEqual(target.__getstate__(), before)
+        self.assertEqual(target.__getstate__(), before.__getstate__())
 
     def test_executed_side_retains_market_specific_row_acceptance(self) -> None:
         for market, fees in ((KR, KR_FEES), (US, DEFAULT_FEES)):
             for side in ("BUY", "SELL"):
                 context = ExecutionContext("quotes", fees.copy(), market=market)
-                target = ExecutionBook(configurations(1)[0], market.code, "actual", context=context)
+                target = ExecutionBook(CONFIG.copy(), market.code, "actual", context=context)
                 own, other = ("asks", "bids") if side == "BUY" else ("bids", "asks")
                 valid = [{"price": 1000, "volume": 3}]
                 for case, rows, opposite, expected in (
@@ -533,16 +487,33 @@ class LiveExecutionTests(unittest.TestCase):
         self.assertEqual(target.cash, before)
 
     def test_last_fill_keeps_provider_signal_and_execution_times_separate(self) -> None:
-        target = book("last")
+        target = book()
+        source = (START - timedelta(seconds=20)).isoformat()
+        fill_at = (START + timedelta(seconds=30)).isoformat()
         target.context.frame.update(
-            source_times={0: stamp(-1)},
-            signal_at=stamp(0),
-            price_observed_at=stamp(0),
+            at=fill_at, orderbooks={0: {**orderbook(), "timestamp": source}}, signal_at=stamp(0)
         )
-        target.fill(0, 1, 10, stamp(1), 1, "entry")
-        self.assertEqual(target.trades[0]["source_at"], stamp(-1))
+        target.fill(0, 1, 10, fill_at, 1, "entry")
+        self.assertEqual(target.trades[0]["source_at"], source)
         self.assertEqual(target.trades[0]["signal_at"], stamp(0))
-        self.assertEqual(target.trades[0]["fill_at"], stamp(1))
+        self.assertEqual(target.trades[0]["fill_at"], fill_at)
+
+    def test_buy_quote_age_limit_at_execution(self) -> None:
+        for extra_us in (0, 1):
+            with self.subTest(extra_us=extra_us):
+                target = book()
+                source = (START - timedelta(seconds=60, microseconds=extra_us)).isoformat()
+                target.context.frame["orderbooks"] = {0: {**orderbook(), "timestamp": source}}
+                if extra_us == 0:
+                    target.fill(0, 1, 10, stamp(0), 1, "entry")
+                    self.assertEqual(target.trades[-1]["source_at"], source)
+                else:
+                    before = copy.deepcopy(target)
+                    with self.assertRaisesRegex(RuntimeError, "executable depth"):
+                        target.fill(0, 1, 10, stamp(0), 1, "entry")
+                    self.assertEqual(target.quote_failure_counts, {"quote_stale": 1})
+                    before.quote_failure_counts["quote_stale"] = 1
+                    self.assertEqual(target.__getstate__(), before.__getstate__())
 
     def test_fee_threshold_sec_estimate_and_zero_taf_schedule(self) -> None:
         self.assertEqual(transaction_fees(10, 1, "BUY", DEFAULT_FEES)["total_usd"], 0)
@@ -555,6 +526,8 @@ class LiveExecutionTests(unittest.TestCase):
     def test_whole_quantity_includes_commission_without_negative_cash(self) -> None:
         target = book()
         target.context.frame["orderbooks"][0] = orderbook()
+        with self.assertRaisesRegex(ValueError, "exceeds available cash"):
+            target.fill(0, 10, 10, stamp(0), 1, "entry")
         orders = target.whole_orders([[0, 1, 1]], {0: 10}, 1, 100, 100)
         self.assertEqual(orders, [([0, 1, 1], 9)])
         target.fill(0, 9, 10, stamp(0), 1, "entry")
@@ -580,42 +553,38 @@ class LiveExecutionTests(unittest.TestCase):
         self.assertEqual(target.trades[-1]["source_at"], stamp(5))
         self.assertEqual(summary["debt"], 0)
 
-    def test_missing_stale_future_and_foreign_books_never_execute_actual_entries(self) -> None:
-        for failure in ("missing", "stale", "future", "currency"):
-            with self.subTest(failure=failure):
-                target = engine()
-                incoming = frame()
-                if failure != "missing":
-                    snapshot = orderbook()
-                    if failure == "stale":
-                        snapshot["timestamp"] = (START - timedelta(seconds=61)).isoformat()
-                    elif failure == "future":
-                        snapshot["timestamp"] = (START + timedelta(seconds=1)).isoformat()
-                    else:
-                        snapshot["currency"] = "KRW"
-                    incoming["orderbooks"][0] = snapshot
-                target.step(incoming)
-                actual = target.states[0]["book"]
-                self.assertFalse(actual.positions)
-                self.assertEqual(actual.cash, 100)
-                self.assertFalse(actual.trades)
-                self.assertTrue(actual.quote_failure_counts)
-                self.assertEqual(target.shadows[0].positions[0].quantity, 9)
+    def test_invalid_entry_quote_preserves_account_and_records_failure(self) -> None:
+        for reason, snapshot in (
+            ("quote_missing", None),
+            ("quote_stale", {**orderbook(), "timestamp": (START - timedelta(seconds=61)).isoformat()}),
+            ("quote_future", {**orderbook(), "timestamp": (START + timedelta(seconds=1)).isoformat()}),
+            ("quote_currency", {**orderbook(), "currency": "KRW"}),
+        ):
+            with self.subTest(reason=reason):
+                target = book()
+                if snapshot is not None:
+                    target.context.frame["orderbooks"] = {0: snapshot}
+                self.assertEqual(target._buy_quantity(0, 100, 10), 0)
+                self.assertEqual(target.cash, 100)
+                self.assertFalse(target.positions)
+                self.assertFalse(target.trades)
+                self.assertEqual(target.quote_failure_counts, {reason: 1})
 
-    def test_preflight_collects_quotes_without_mutating_real_accounts(self) -> None:
-        target = engine(hold=0)
-        incoming = frame()
-        self.assertEqual(target.quote_requests(incoming), {0})
-        self.assertEqual(target.states[0]["book"].cash, 100)
-        self.assertFalse(target.states[0]["book"].trades)
-        self.assertEqual(target.day_steps, 0)
-        incoming["orderbooks"][0] = orderbook()
-        self.assertFalse(target.quote_requests(incoming))
-        target.step(incoming)
-        next_frame = frame(5)
-        self.assertEqual(target.required_symbols(next_frame), {0})
-        next_frame["orderbook_failures"] = {0: "Provider unavailable"}
-        self.assertFalse(target.quote_requests(next_frame))
+    def test_fresh_bid_prices_an_exit_with_an_older_last_mark(self) -> None:
+        target = book()
+        target.context.frame["orderbooks"] = {0: orderbook()}
+        target.fill(0, 9, 10, stamp(0), 0, "entry")
+        target.context.frame = {
+            **frame(5), "source_times": {0: stamp(0)},
+            "orderbooks": {0: orderbook(5, ask=11, bid=9)},
+        }
+        target.fill(0, -9, 10.5, stamp(5), 1, "holding_period")
+        self.assertFalse(target.positions)
+        self.assertEqual(target.closed, 1)
+        self.assertEqual(target.trades[-1]["price"], 9)
+        self.assertEqual(target.trades[-1]["source_at"], stamp(5))
+        self.assertEqual(target.trades[-1]["reason"], "holding_period")
+        self.assertTrue(all(row["cash"] >= 0 for row in target.trades))
 
     def test_insufficient_depth_never_fabricates_partial_exit(self) -> None:
         target = book()
@@ -628,42 +597,6 @@ class LiveExecutionTests(unittest.TestCase):
         self.assertEqual(target.cash, before)
         self.assertEqual(target.closed, 0)
         self.assertEqual(target.quote_failure_counts["insufficient_depth"], 1)
-
-    def test_fresh_bid_can_exit_a_holding_when_the_last_trade_is_stale(self) -> None:
-        target = engine()
-        incoming = frame()
-        incoming["orderbooks"][0] = orderbook()
-        target.step(incoming)
-        stale_last = frame(5)
-        stale_last.update(
-            quotes={},
-            marks={0: [10, stamp(0)]},
-            ranks=[[[], []]],
-            long_features=[],
-            orderbooks={0: orderbook(5, ask=10, bid=9)},
-        )
-        target.step(stale_last)
-        actual = target.states[0]["book"]
-        self.assertFalse(actual.positions)
-        self.assertEqual(actual.closed, 1)
-        self.assertEqual(actual.trades[-1]["price"], 9)
-        self.assertEqual(actual.trades[-1]["source_at"], stamp(5))
-        self.assertEqual(actual.trades[-1]["reason"], "holding_period")
-
-    def test_quote_mode_stop_uses_executable_bid_instead_of_a_higher_last_trade(self) -> None:
-        target = engine(hold=0, stop=0.05)
-        incoming = frame()
-        incoming["orderbooks"][0] = orderbook()
-        target.step(incoming)
-        next_frame = frame(5, price=10.5)
-        next_frame["orderbooks"][0] = orderbook(5, ask=11, bid=9)
-        target.step(next_frame)
-        actual = target.states[0]["book"]
-        exits = [trade for trade in actual.trades if trade["realized_pnl"] is not None]
-        self.assertEqual(len(exits), 1)
-        self.assertEqual(exits[0]["reason"], "stop_at_observed_check")
-        self.assertEqual(exits[0]["price"], 9)
-        self.assertTrue(all(trade["cash"] >= 0 for trade in actual.trades))
 
     def test_same_account_consumes_depth_but_other_virtual_accounts_are_independent(self) -> None:
         first, second = book(), book()
@@ -680,48 +613,49 @@ class LiveExecutionTests(unittest.TestCase):
         self.assertEqual(second.positions[0].quantity, 5)
 
     def test_annual_tax_is_reported_without_debiting_trading_cash(self) -> None:
-        target = book("last")
+        target = book(capital=101)
         target.context.schedule["annual_realized_before_run_krw"] = 3_000_000
+        target.context.frame["orderbooks"][0] = orderbook()
         target.fill(0, 10, 10, stamp(0), 1, "entry")
-        target.context.frame = frame(5, price=20)
+        target.context.frame = {**frame(5), "orderbooks": {0: orderbook(5, ask=20, bid=20)}}
+        projected = target.summary({0: 20}, {0: stamp(5)}, stamp(5))
+        annual = 3_000_000 + ((200 - 0.21) * 1500 - (100 + 0.10) * 1500)
+        reserve = (annual - 2_500_000) * 0.22
+        self.assertEqual(projected["estimated_capital_tax_reserve_if_liquidated_krw"], reserve)
         target.fill(0, -10, 20, stamp(5), 2, "holding_period")
         summary = target.summary({0: 20}, {0: stamp(5)}, stamp(5))
-        self.assertEqual(target.cash, 200)
-        self.assertEqual(summary["estimated_annual_realized_krw"], 3_150_000)
-        self.assertEqual(summary["estimated_capital_tax_reserve_krw"], 143_000)
+        cash = 101 - 100 - 0.10 + 200 - 0.21
+        self.assertEqual(target.cash, cash)
+        self.assertEqual(summary["estimated_annual_realized_krw"], annual)
+        self.assertEqual(summary["estimated_capital_tax_reserve_krw"], reserve)
         self.assertEqual(summary["capital_tax_cash_deducted_usd"], 0)
-        self.assertAlmostEqual(summary["after_tax_mark_equity_estimate_usd"], 200 - 143_000 / 1500)
+        self.assertAlmostEqual(summary["after_tax_mark_equity_estimate_usd"], cash - reserve / 1500)
 
     def test_tax_tracks_entry_and_exit_fx_on_principal_and_preserves_prior_losses(self) -> None:
-        target = book("last")
+        target = book(capital=101)
+        target.context.frame["orderbooks"][0] = orderbook()
         target.fill(0, 10, 10, stamp(0), 1, "entry")
-        target.context.frame = {**frame(5), "fx": 1600}
+        target.context.frame = {**frame(5), "fx": 1600, "orderbooks": {0: orderbook(5)}}
         target.fill(0, -10, 10, stamp(5), 2, "holding_period")
-        self.assertEqual(target.realized, 0)
-        self.assertEqual(target.context.tax_realized_krw["actual"], 10_000)
+        self.assertEqual(target.realized, -0.10 - 0.11)
+        self.assertEqual(target.context.tax_realized_krw["actual"], (100 - 0.11) * 1600 - 150150)
         self.assertEqual(target.trades[0]["observed_fx_krw_per_usd"], 1500)
-        self.assertEqual(target.trades[-1]["entry_cost_basis_krw"], 150_000)
-        result = LiveWeekEngine(
-            [configurations(1)[0]],
-            signals()[:1],
-            [{"id": "fixed", "mode": "static"}],
-            mode="last",
-            fee_schedule={"annual_realized_before_run_krw": -1_000_000},
-        )
-        result.day_start(DAY, scope())
-        result.step(frame())
-        summary = result.states[0]["book"].summary({0: 10}, {0: stamp(0)}, stamp(0))
+        self.assertEqual(target.trades[-1]["entry_cost_basis_krw"], 150150)
+        other = book()
+        other.context.schedule["annual_realized_before_run_krw"] = -1_000_000
+        summary = other.summary({}, {}, stamp(0))
         self.assertEqual(summary["estimated_annual_realized_krw"], -1_000_000)
         self.assertEqual(summary["estimated_capital_tax_reserve_krw"], 0)
 
     def test_missing_entry_fx_keeps_tax_unknown_after_a_profitable_exit(self) -> None:
-        target = book("last")
+        target = book(capital=101)
         del target.context.frame["fx"]
+        target.context.frame["orderbooks"][0] = orderbook()
         target.fill(0, 10, 10, stamp(0), 1, "entry")
-        target.context.frame = frame(5, price=11)
+        target.context.frame = {**frame(5), "orderbooks": {0: orderbook(5, ask=11, bid=11)}}
         target.fill(0, -10, 11, stamp(5), 2, "holding_period")
         summary = target.summary({0: 11}, {0: stamp(5)}, stamp(5))
-        self.assertEqual(summary["equity"], 110)
+        self.assertEqual(summary["equity"], 101 - 100 - 0.10 + 110 - 0.12)
         self.assertIsNone(summary["estimated_capital_tax_reserve_krw"])
         self.assertIsNone(summary["after_tax_mark_equity_estimate_usd"])
         self.assertEqual(summary["capital_tax_cash_deducted_usd"], 0)
@@ -750,7 +684,7 @@ class LiveExecutionTests(unittest.TestCase):
             "orderbooks": {0: orderbook(5, ask=250, bid=250)},
         }
         summary = target.summary({0: 250}, {0: stamp(5)}, stamp(5))
-        net_proceeds = 9 * 250 - transaction_fees(9 * 250, 9, "SELL", DEFAULT_FEES)["total_usd"]
+        net_proceeds = 9 * 250 - (2.25 + 0.05)
         projected_annual = net_proceeds * 1500 - (9 * 10 + 0.09) * 1500
         projected_tax = (projected_annual - 2_500_000) * 0.22
         self.assertGreater(projected_tax, 0)
@@ -791,52 +725,6 @@ class LiveExecutionTests(unittest.TestCase):
                 self.assertIsNone(summary["estimated_capital_tax_reserve_if_liquidated_krw"])
                 self.assertIsNone(summary["after_tax_bid_liquidation_estimate_usd"])
                 self.assertEqual(summary["estimated_capital_tax_reserve_krw"], 0)
-
-    def test_future_path_cannot_change_prior_choices_fills_or_fees(self) -> None:
-        first, changed = engine(), engine()
-        for target, final in ((first, 100), (changed, 1)):
-            for minute, price in ((0, 10), (5, 11), (10, final)):
-                incoming = frame(minute, price)
-                incoming["orderbooks"][0] = orderbook(minute, ask=price, bid=price)
-                target.step(incoming)
-            target.day_end()
-        for key, clock in (("choices", "at"), ("trades", "fill_at")):
-            before, after = [target.report()["hypotheses"][0][key] for target in (first, changed)]
-            self.assertEqual(
-                [row for row in before if row[clock] <= stamp(5)],
-                [row for row in after if row[clock] <= stamp(5)],
-            )
-
-    def test_legacy_last_and_quote_models_remain_isolated(self) -> None:
-        specs = signals()
-        families = ("momentum", "reversal", "breakout", "mean_reversion", "transition")
-        configs = []
-        for index, family in enumerate(families):
-            signal = next(
-                i
-                for i, spec in enumerate(specs)
-                if spec["family"] == family and spec["side"] == "long" and not spec["volume"]
-            )
-            configs.append({**configurations(1)[0], "id": index, "signal": signal})
-        policies = [p for p in long_policies() if "volume_trend" not in p.get("families", [])]
-        self.assertEqual(len(policies), 59)
-        outputs = []
-        for mode in ("last", "quotes"):
-            target = LiveWeekEngine(configs, specs, copy.deepcopy(policies), mode=mode)
-            target.day_start(DAY, scope())
-            incoming = frame()
-            incoming["ranks"] = [[[], []] for _ in specs]
-            for config in configs:
-                incoming["ranks"][config["signal"]][1] = [[0, 1, 0.01]]
-            incoming["orderbooks"][0] = orderbook()
-            target.step(incoming)
-            target.day_end()
-            result = target.report()
-            self.assertEqual(len(result["hypotheses"]), 59)
-            self.assertTrue(all(row["summary"]["debt"] == 0 for row in result["hypotheses"]))
-            outputs.append(result)
-        self.assertEqual(outputs[0]["hypotheses"][0]["trades"][0]["quantity_normalized"], 10)
-        self.assertEqual(outputs[1]["hypotheses"][0]["trades"][0]["quantity_normalized"], 9)
 
 
 if __name__ == "__main__":

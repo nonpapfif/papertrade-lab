@@ -56,6 +56,21 @@ class ArchitectureTests(unittest.TestCase):
         required = {str(modules[name].relative_to(ROOT)) for name in reached}
         self.assertFalse(required - declared, sorted(required - declared))
 
+    def test_execution_imports_stay_independent_of_historical_search(self) -> None:
+        graph = import_graph(ROOT)
+        reached: set[str] = set()
+        pending = ["tools.live_execution", "tools.account_executor"]
+        while pending:
+            module = pending.pop()
+            if module not in reached:
+                reached.add(module)
+                pending.extend(graph[module])
+        retired = {
+            "tools.search_portfolios", "tools.week_hypotheses",
+            "tools.replay_market_day", "tools.research_metadata",
+        }
+        self.assertFalse(retired & reached, sorted(retired & reached))
+
     def test_parser_includes_lazy_relative_edges_and_excludes_typing_only_edges(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

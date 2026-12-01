@@ -6,10 +6,11 @@ import unittest
 from typing import Any
 
 from tools.live_execution import KR_FEES, ExecutionBook, ExecutionContext
+from tools.live_execution import Position as KRPosition
 from tools.paper_market import KR
-from tools.search_portfolios import Position as KRPosition
-from tools.search_portfolios import configurations
 from tools.strategy_review_cycle import decide
+
+KR_CONFIG = {"id": 0, "leverage": 1, "cooldown": 0, "sizing": "equal"}
 
 
 class ClosingRangeTests(unittest.TestCase):
@@ -20,7 +21,7 @@ class ClosingRangeTests(unittest.TestCase):
         for _ in range(100):
             context = ExecutionContext("quotes", dict(KR_FEES), market=KR)
             account = ExecutionBook(
-                configurations(1)[0], "KR", "actual", context=context, initial_equity=100_000
+                KR_CONFIG.copy(), "KR", "actual", context=context, initial_equity=100_000
             )
             account.positions[1] = KRPosition(rng.randint(1, 15), 1000, 0)
             snapshot = {
@@ -57,7 +58,7 @@ class ClosingRangeTests(unittest.TestCase):
     def test_kr_multiple_positions_only_use_available_depth(self) -> None:
         at = "2026-11-23T06:20:00+00:00"
         context = ExecutionContext("quotes", dict(KR_FEES), market=KR)
-        account = ExecutionBook(configurations(1)[0], "KR", "actual", context=context)
+        account = ExecutionBook(KR_CONFIG.copy(), "KR", "actual", context=context)
         account.positions = {1: KRPosition(5, 1000, 0), 2: KRPosition(1, 999, 0)}
         quote = {
             "timestamp": at,
@@ -101,7 +102,7 @@ class ClosingRangeTests(unittest.TestCase):
 
     def test_kr_unavailable_bid_does_not_supply_an_upper_price(self) -> None:
         account = ExecutionBook(
-            configurations(1)[0],
+            KR_CONFIG.copy(),
             "KR",
             "actual",
             context=ExecutionContext("quotes", dict(KR_FEES), market=KR),
