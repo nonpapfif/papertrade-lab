@@ -7,8 +7,8 @@ import unittest
 from datetime import UTC, datetime, timedelta
 
 from tools.combined_hedge import CombinedHedge
-from tools.live_execution import LiveWeekEngine
 from tools.search_portfolios import configurations, signals
+from tools.week_hypotheses import LiveWeekEngine
 
 
 def reference() -> LiveWeekEngine:

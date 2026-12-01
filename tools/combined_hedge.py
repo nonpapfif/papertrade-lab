@@ -8,7 +8,8 @@ import statistics
 from datetime import datetime, timedelta
 from typing import Any
 
-from tools.live_execution import ExecutionBook, ExecutionContext, LiveWeekEngine
+from tools.live_execution import ExecutionBook, ExecutionContext
+from tools.week_hypotheses import LiveWeekEngine
 
 
 class CombinedHedge:
