@@ -249,7 +249,11 @@ class AsyncLayerTests(unittest.IsolatedAsyncioTestCase):
             snapshots.append((initial, reserved))
             await a.submit(event(0, 2, volume=future_volume, price=future_price))
             self.assertEqual(a.intents, initial)
-            self.assertEqual(a.book.order_attempts[-1]["requested_quantity"], 19)
+            if future_volume:
+                self.assertEqual(a.book.order_attempts[-1]["requested_quantity"], 19)
+            else:
+                self.assertEqual(a.book.order_attempts, [])
+                self.assertEqual(a.reserved_cash, reserved)
             self.assertGreaterEqual(a.book.cash, 0)
         self.assertTrue(all(s == snapshots[0] for s in snapshots))
 
@@ -321,8 +325,8 @@ class AsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         a = await self.account()
         e = event()
         e["book"]["asks"][0]["price"] = "nan"
-        with self.assertRaises(ValueError):
-            await a.submit(e)
+        await a.submit(e)
+        self.assertEqual(a.book.quote_failure_counts["quote_invalid"], 1)
         await a.submit(event(at=1))
         self.assertEqual(len(a.pending), 1)
 
@@ -383,14 +387,14 @@ class AsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         await a.submit(e)
         self.assertEqual(a.intents, [])
 
-    async def test_changed_book_with_same_source_timestamp_is_not_discarded(self) -> None:
+    async def test_changed_book_with_same_source_timestamp_cannot_create_an_intent(self) -> None:
         a = await self.account()
         await a.submit(event(eligible=False))
         changed = event(at=0.1, price=9.9)
         changed["book"]["timestamp"] = stamp(0)
         await a.submit(changed)
-        self.assertEqual(len(a.intents), 1)
-        self.assertEqual(a.intents[0].limit, 9.9)
+        self.assertFalse(a.intents)
+        self.assertEqual(a.book.quote_failure_counts["quote_conflict"], 1)
 
     async def test_new_exit_feature_is_processed_with_duplicate_quote(self) -> None:
         a = await self.account()

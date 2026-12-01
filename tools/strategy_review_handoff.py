@@ -207,8 +207,10 @@ def _kr_review(
     else:
         description = "The terminal midpoint mark is recorded separately"
     limitations = [
-        f"{description} from the decision return. Bid liquidation equity is an estimate. "
-        "The comparison records paper fills."
+        (
+            f"{description} from the decision return. Bid liquidation equity is an estimate. "
+            "The comparison records paper fills."
+        )
     ]
     for name, metrics in accounts.items():
         row = details[name]

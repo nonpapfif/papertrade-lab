@@ -56,7 +56,12 @@ The integrated regular-session calendar gates the source, publication and decisi
 before the closing auction starts. Provider candles use their end timestamps. Zero-volume
 carried-price bars remain observations. The continuous window excludes the later closing
 bar, which may be revised through 16:00 for non-NXT stocks. Zero-volume depth placeholders
-provide no liquidity. An integrated crossed book is recorded as ambiguous and invalidates
+provide no liquidity. Empty arrays occurred on one side in the recorded KR stream and REST
+books. The engine also accepts exact KR zero-price, zero-volume padding for compatibility.
+No such row appeared in the 1,428,087 books examined from November 5, 9 and 12. That sample
+contained 9,491 bids-only and 75 asks-only observations. It does not establish provider
+behavior in other sessions, markets or auctions. Other zero-volume prices must pass the level
+check. In US books a zero price is invalid even when volume is zero. An integrated crossed book is recorded as ambiguous and invalidates
 the previous usable depth until a new actionable observation arrives.
 
 Paper fills use whole shares, the ordinary-stock tick grid and later observed depth. The
@@ -160,3 +165,17 @@ status. The handoff identifies the current attempt and approved source, and link
 worker status, exit record, and launch claim relative to the schedule directory. A missing exit
 reference can mean the attempt was never launched or its exit could not be verified. Earlier
 attempts remain in the restart history. This record can be used for a later scoped diagnosis.
+
+
+### Numeric representation of book rows
+
+The saved AsyncAPI operation `receiveOrderbook` references
+`#/channels/realtime-orderbook/messages/orderbookStream`. Both side arrays require a price and
+volume on every row. Each is a decimal string with a maximum length of 30. The REST orderbook
+schema also specifies decimal strings.
+
+The classifier accepts strings, integers and floats and checks their finite binary64 values.
+Booleans are invalid. Signed zero counts as zero. A nonzero decimal can underflow to zero, and
+an off-tick price can round onto a valid tick. The classifier cannot distinguish such inputs
+from other representations of the same decoded value. An underflowing quantity contributes
+zero shares, but another row in the accepted book can still fund an execution.

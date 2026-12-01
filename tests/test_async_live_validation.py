@@ -404,28 +404,21 @@ class ComparisonTests(RuntimeTests):
         at = self.at.isoformat()
         return Feature(self.runtime.identifier(symbol), 10, at, at, 0.01, r15, prior_high, 9, 0.8)
 
-    async def test_crossed_book_is_rejected_before_both_accounts_and_next_book_continues(
+    async def test_crossed_book_invalidates_both_accounts_and_next_book_continues(
         self,
     ) -> None:
         runtime = self.runtime
         crossed = self.book(self.at, 0.1885)
         crossed["bids"][0]["price"] = "0.1886"
         await self.publish_at(0, "book", ("CENN", crossed))
-        self.assertNotIn("CENN", runtime.books)
-        self.assertEqual(list(runtime.book_delivered.values()), [0, 0])
-        self.assertTrue(all(not account.prices for account in runtime.accounts.values()))
-        self.assertIn(
-            {
-                "kind": "book_rejected",
-                "reason": "crossed_orderbook",
-                "sequence": 1,
-                "symbol": "CENN",
-                "source_at": crossed["timestamp"],
-            },
-            self.events,
-        )
-        await self.publish_at(1, "book", ("ONDS", self.book(self.at + timedelta(seconds=1))))
+        self.assertIn("CENN", runtime.unactionable_books)
         self.assertEqual(list(runtime.book_delivered.values()), [1, 1])
+        for account in runtime.accounts.values():
+            self.assertFalse(account.prices)
+            self.assertFalse(account._books)
+            self.assertEqual(account.book.quote_failure_counts["quote_crossed"], 1)
+        await self.publish_at(1, "book", ("ONDS", self.book(self.at + timedelta(seconds=1))))
+        self.assertEqual(list(runtime.book_delivered.values()), [2, 2])
         self.assertTrue(runtime.status()["comparison"]["inputs_aligned"])
 
     async def test_same_observations_use_independent_accounts_and_clock(self) -> None:

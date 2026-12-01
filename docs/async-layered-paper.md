@@ -47,8 +47,9 @@ fees, mark price and source time, mark age in seconds, market value, and unreali
 `remaining_entry_fees_usd` is attribution evidence and must not be deducted again.
 Position market values plus cash reconcile to mark equity. Position unrealized P&L sums to
 account unrealized P&L. Partial sales report only the remaining quantity and entry cost.
-Async marks use the observed book midpoint, including old marks with their original source
-times and current ages. They do not imply liquidation or a fresh executable quote.
+A held position records its mark basis. Two-sided quotes use the midpoint. A fresh KR
+bids-only quote uses the best bid. Without a usable bid, an existing mark keeps its source
+time and ages. A mark alone cannot establish executable liquidation value.
 
 ## Validation
 
@@ -69,5 +70,25 @@ Additional adversarial coverage rejects features from another symbol or with non
 queueing. Unexpected worker failures propagate to the corresponding caller without leaving an
 unresolved acknowledgement. Cancelling an acknowledgement wait does not cancel or duplicate an
 already accepted paper intent. Holding quote staleness uses elapsed seconds and the configured
-quote-age threshold, including equivalent timestamps in different timezones. Async account marks
-are explicitly labelled as book midpoints rather than last trades.
+quote-age threshold, including equivalent timestamps in different timezones. A fill time must represent the same timezone-aware instant as its execution frame.
+
+### Receipt delay in recorded confirmations
+
+The documented delay starts at the intent decision and ends when a later quote is received.
+The shared Runtime passes processing time as the account event's received_at. It records
+publication time separately and omits source_received_at, so the account checks processing
+time. Queueing can therefore permit an earlier receipt to confirm. Version 2 retains that
+behavior.
+
+In the kr-1123 journal, candidate SELL sequence 412305 filled 42 shares. The quote arrived
+0.999638 seconds after the decision and was processed after 1.000104 seconds. Two candidate
+fills crossed the one-second threshold only by processing time: a three-share buy for
+KRW 35,520 and this sale for KRW 83,034. Each account also had one affected unfilled
+confirmation. The incumbent had no affected fills. All 1,338 incumbent and 754 candidate
+recorded confirmation outcomes matched an intent and book. None of the matched fills had
+a pre-decision receipt. A blocked confirmation can leave no outcome row. The journal also
+contained 188 incumbent and 64 candidate expiries.
+
+Those counts apply only to kr-1123. Deferring a fill could change later account state.
+The recorded verdict remains revise. The recorded result does not establish compliance
+with the documented receipt delay.

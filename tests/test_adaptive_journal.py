@@ -339,7 +339,7 @@ class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
     def test_liquidity_version_on_resume(self) -> None:
         current = journal_identity(100, DEADLINE)
         key = "execution_liquidity_version"
-        for version in (None, -1, current[key]):
+        for version in (None, 1, -1, current[key]):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as folder:
                 path = Path(folder) / "journal.db"
                 identity = current.copy()

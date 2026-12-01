@@ -405,9 +405,9 @@ class AsyncLayeredPaper(LayeredPaper):
             limit, default = self.max_exit_spread_bps, DEFAULT_MAX_EXIT_SPREAD_BPS
         if limit is None and strategy == REBOUND_SPREAD_GUARDED:
             limit = default
-        if side == "SELL" and spread is None and self.context.market == KR:
-            if classify_book(KR, book)[0] == "quote_bids_only":
-                return {}
+        if (side == "SELL" and spread is None and self.context.market == KR
+                and classify_book(KR, book)[0] == "quote_bids_only"):
+            return {}
         if limit is not None and (spread is None or spread > limit):
             return {"blocked_reason": reason, "spread_bps": spread, key: limit}
         return {}
