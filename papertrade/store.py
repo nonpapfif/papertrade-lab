@@ -174,6 +174,21 @@ class Store:
     def positions(self) -> list[dict[str, Any]]:
         return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM positions")]
 
+    def _position_row(self, symbol: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT data FROM positions WHERE symbol=?", (symbol,)).fetchone()
+
+    def _update_position(self, symbol: str, data: str) -> None:
+        self.db.execute("UPDATE positions SET data=? WHERE symbol=?", (data, symbol))
+
+    def _has_trade(self, event_key: str) -> bool:
+        row = self.db.execute("SELECT 1 FROM trades WHERE event_key=?", (event_key,)).fetchone()
+        return row is not None
+
+    def _record_trade(self, event_key: str, trade: dict[str, Any]) -> None:
+        self.db.execute(
+            "INSERT INTO trades(event_key,data) VALUES (?,?)", (event_key, encode(trade))
+        )
+
     def settled_cash(self, at: datetime) -> Decimal:
         rows = self.db.execute("SELECT amount,available_at FROM cash").fetchall()
         return sum(
@@ -209,9 +224,9 @@ class Store:
             raise SafetyError("Simulation arithmetic requires finite quantity and positive prices")
         at = now_utc()
         with self.transaction(write=True):
-            if self.db.execute("SELECT 1 FROM trades WHERE event_key=?", (event_key,)).fetchone():
+            if self._has_trade(event_key):
                 return
-            row = self.db.execute("SELECT data FROM positions WHERE symbol=?", (symbol,)).fetchone()
+            row = self._position_row(symbol)
             previous = json.loads(row[0]) if row else {}
             if expected_revision is not None and previous.get("revision") != expected_revision:
                 self.event(
@@ -275,9 +290,7 @@ class Store:
                 "INSERT INTO cash(amount,available_at,source) VALUES (?,?,?)",
                 (str(-delta * value), at.isoformat(), "simulation:" + event_key),
             )
-            self.db.execute(
-                "INSERT INTO trades(event_key,data) VALUES (?,?)", (event_key, encode(trade))
-            )
+            self._record_trade(event_key, trade)
             if quantity:
                 position = {
                     **previous,
@@ -328,7 +341,7 @@ class Store:
             self._mark(symbol, value_usd, at)
 
     def _mark(self, symbol: str, value_usd: Decimal, at: datetime) -> None:
-        row = self.db.execute("SELECT data FROM positions WHERE symbol=?", (symbol,)).fetchone()
+        row = self._position_row(symbol)
         if row:
             position = json.loads(row[0])
             previous_mark = position["mark_usd"]
@@ -341,9 +354,7 @@ class Store:
             position["min_observed_mark_usd"] = str(
                 min(value_usd, decimal(position.get("min_observed_mark_usd", previous_mark)))
             )
-            self.db.execute(
-                "UPDATE positions SET data=? WHERE symbol=?", (encode(position), symbol)
-            )
+            self._update_position(symbol, encode(position))
 
     def buy(self, position: dict[str, Any], cost: Decimal, event_key: str, at: datetime) -> None:
         if (
@@ -367,9 +378,7 @@ class Store:
                 self.db.execute("UPDATE cash SET amount=? WHERE id=?", (str(amount - used), row[0]))
                 remaining -= used
             trade = dict(position, side="BUY", cost_usd=str(cost), filled_at=at.isoformat())
-            self.db.execute(
-                "INSERT INTO trades(event_key,data) VALUES (?,?)", (event_key, encode(trade))
-            )
+            self._record_trade(event_key, trade)
             self.db.execute(
                 "INSERT INTO positions VALUES (?,?)", (position["symbol"], encode(position))
             )
@@ -397,7 +406,7 @@ class Store:
             raise SafetyError("Paper sale values must be positive")
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            row = self.db.execute("SELECT data FROM positions WHERE symbol=?", (symbol,)).fetchone()
+            row = self._position_row(symbol)
             if not row:
                 raise SafetyError("Cannot sell a paper position that is not owned")
             position = json.loads(row[0])
@@ -410,9 +419,7 @@ class Store:
                 reason=reason,
                 realized_pnl_usd=str(proceeds - decimal(position["cost_usd"])),
             )
-            self.db.execute(
-                "INSERT INTO trades(event_key,data) VALUES (?,?)", (event_key, encode(trade))
-            )
+            self._record_trade(event_key, trade)
             self.db.execute(
                 "INSERT INTO cash(amount,available_at,market,sale_date,source) VALUES (?,NULL,?,?,?)",
                 (str(proceeds), position["market"], sale_date, event_key),
@@ -520,6 +527,18 @@ class Store:
         slot = at.replace(second=0, microsecond=0).isoformat()
         self.db.execute("UPDATE ticks SET status=? WHERE slot=?", (status, slot))
 
+    @contextmanager
+    def _tick_work(self, at: datetime) -> Iterator[bool]:
+        if not self.claim_tick(at):
+            yield False
+            return
+        try:
+            yield True
+            self.finish_tick(at, "completed")
+        except BaseException:
+            self.finish_tick(at, "failed")
+            raise
+
     def heartbeat(self, role: str, owner: str, phase: str, **data: Any) -> None:
         data["process_identity"] = self.process_identity
         self.db.execute(
@@ -609,9 +628,7 @@ class Store:
                 "SELECT 1 FROM corporate_actions WHERE event_key=?", (action["event_key"],)
             ).fetchone():
                 return
-            row = self.db.execute(
-                "SELECT data FROM positions WHERE symbol=?", (action["symbol"],)
-            ).fetchone()
+            row = self._position_row(action["symbol"])
             if not row:
                 raise SafetyError("Corporate action requires an owned position")
             position = json.loads(row[0])
@@ -659,26 +676,18 @@ class Store:
                     position["action_anchor"]["factor"] = str(factor)
                 if action["kind"] == "settlement":
                     self.db.execute("DELETE FROM positions WHERE symbol=?", (action["symbol"],))
-                    self.db.execute(
-                        "INSERT INTO trades(event_key,data) VALUES (?,?)",
-                        (
-                            "action:" + action["event_key"],
-                            encode(
-                                dict(
-                                    position,
-                                    side="SETTLEMENT",
-                                    proceeds_usd=str(amount),
-                                    realized_pnl_usd=str(amount - decimal(position["cost_usd"])),
-                                    source=action["source"],
-                                )
-                            ),
+                    self._record_trade(
+                        "action:" + action["event_key"],
+                        dict(
+                            position,
+                            side="SETTLEMENT",
+                            proceeds_usd=str(amount),
+                            realized_pnl_usd=str(amount - decimal(position["cost_usd"])),
+                            source=action["source"],
                         ),
                     )
             if action["kind"] != "settlement":
-                self.db.execute(
-                    "UPDATE positions SET data=? WHERE symbol=?",
-                    (encode(position), action["symbol"]),
-                )
+                self._update_position(action["symbol"], encode(position))
             self.db.execute(
                 "INSERT INTO corporate_actions VALUES (?,?,?,?,?,?)",
                 tuple(
