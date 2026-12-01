@@ -469,7 +469,9 @@ class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
                         await inputs(clean, 0, through)
                         self.assertEqual(clean.checkpoint(), recovered.checkpoint())
                         for name, account in clean.accounts.items():
-                            self.assertEqual(account.book.liquidity, recovered.accounts[name].book.liquidity)
+                            self.assertEqual(
+                                account.book.liquidity, recovered.accounts[name].book.liquidity
+                            )
                         a, b = recovered.accounts.values()
                         if through == 4:
                             self.assertEqual(a.pending, b.pending)

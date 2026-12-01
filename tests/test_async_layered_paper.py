@@ -50,6 +50,26 @@ class AsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(a.close)
         return a
 
+    async def test_release_after_partial_fill_keeps_depletion(self) -> None:
+        account = await self.account()
+        await account.submit(event(volume=100))
+        await account.submit(event(at=2, volume=1))
+        self.assertFalse(account.pending)
+        self.assertEqual(account.outcomes[-1]["status"], "partial")
+        await account.submit(event(at=3, volume=1, feature=None))
+        self.assertEqual(account.book.liquidity[0]["BUY"][1][10], (1, 0))
+
+    async def test_release_after_no_fill_can_discard_full_availability(self) -> None:
+        account = await self.account()
+        await account.submit(event(volume=5))
+        await account.submit(event(at=2, volume=5, price=11))
+        self.assertEqual(account.outcomes[-1]["status"], "unfilled")
+        self.assertNotIn(0, account.book.liquidity)
+        await account.submit(event(at=3, volume=5))
+        await account.submit(event(at=5, volume=5))
+        self.assertEqual(account.book.positions[0].quantity, 5)
+        self.assertEqual(account.book.liquidity[0]["BUY"][1][10], (5, 0))
+
     async def test_advance_drains_enqueued_work_before_expiry(self) -> None:
         account = await self.account()
         first = account.enqueue(event())
@@ -534,7 +554,7 @@ class KRAsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         passive = kr_event(6, ask=4990, bid=4985, volume=4)
         passive["feature"] = None
         await account.submit(passive)
-        self.assertEqual(account.book.liquidity[0][1]["SELL", 4985], (4, 3))
+        self.assertEqual(account.book.liquidity[0]["SELL"][1][4985], (4, 3))
         krw_account = summary["account"]
         self.assertEqual(krw_account["accounting_currency"], "KRW")
         sale_tax = 4985 * 0.002
