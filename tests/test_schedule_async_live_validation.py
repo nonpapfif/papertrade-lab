@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from io import StringIO
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -18,26 +19,22 @@ from tools.slot_control import SPOOL_NAME, SlotCommand, SlotControl
 
 
 class ScheduleTest(unittest.TestCase):
-    def test_research_schedule_freezes_protection_path_without_initial_slots(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            protection = Path(directory) / "protection.json"
-            argv = [
-                "schedule", "--market", "US", "--start-at", "2026-11-18T23:30:00+09:00",
-                "--end-at", "2026-11-19T06:00:00+09:00", "--capital", "1000",
-                "--source-digest", "a" * 64, "--output", directory, "--recover",
-                "--dynamic-slots", "--research-protection", str(protection),
-            ]
-            with (
-                patch.object(sys, "argv", argv),
-                patch.object(schedule, "command", return_value="approved"),
-                patch.object(schedule, "run_schedule", return_value=0) as run,
-            ):
-                self.assertEqual(schedule.main(), 0)
-            spec = run.call_args.args[1]
-            self.assertEqual(spec["research_protection"], str(protection.resolve()))
-            self.assertEqual(spec["argv"][-2:], ["--research-protection", str(protection.resolve())])
-            self.assertNotIn("initial_slots", spec)
-            self.assertNotIn("--campaign-seeds", spec["argv"])
+    def test_removed_flag_fails_before_creating_output(self) -> None:
+        from tools import run_async_live_validation as runner
+
+        for main in (schedule.main, runner.main):
+            with self.subTest(main=main), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with (
+                    patch.object(sys, "argv", ["run", "--output", str(root / "out"),
+                                               "--research-protection", str(root / "file")]),
+                    patch("sys.stderr", new_callable=StringIO) as err,
+                    self.assertRaises(SystemExit) as refusal,
+                ):
+                    main()
+                self.assertEqual(refusal.exception.code, 2)
+                self.assertIn("unrecognized arguments: --research-protection", err.getvalue())
+                self.assertEqual(list(root.iterdir()), [])
 
     def test_kr_schedule_freezes_market_in_worker_command(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -507,17 +504,17 @@ class RecoveryScheduleTest(unittest.TestCase):
             self.assertTrue(report["closed"])
             self.assertEqual(report["commands"][0]["disposition"], "rejected")
 
-    def test_research_transport_failures_with_zero_progress_back_off_until_cutoff(self) -> None:
+    def test_recurring_transport_failures_with_zero_progress_back_off_until_cutoff(self) -> None:
         self.spec["dynamic_slots"] = True
-        self.spec["research_protection"] = str(self.output / "protection.json")
-        self.spec["end_epoch"] = time.time() + 1000
+        self.spec["initial_slots"] = []
+        self.spec["end_epoch"] = time.time() + 34
         wall = [time.time()]
         starts: list[float] = []
         spool = self.output / SPOOL_NAME
 
         def start(job: Path, argv: list[str], _cwd: Path, *, stop_after: float) -> None:
             starts.append(wall[0])
-            self.assertLessEqual(len(starts), 9, "Recovery must respect the session cutoff")
+            self.assertLessEqual(len(starts), 3, "Recovery must respect the session cutoff")
             job.mkdir(parents=True)
             (job / "start.claim").touch()
             self.assertEqual(argv[argv.index("--slot-control") + 1], str(spool))
@@ -547,22 +544,22 @@ class RecoveryScheduleTest(unittest.TestCase):
         status = self.status()
         self.assertEqual(status["state"], "incomplete")
         self.assertEqual(status["reason"], "API cooldown extends past approved window")
-        self.assertEqual(len(starts), 9)
+        self.assertEqual(len(starts), 3)
         self.assertEqual(
             [b - a for a, b in pairwise(starts)],
-            [5, 10, 20, 40, 80, 160, 300, 300],
+            [5, 10],
         )
-        self.assertEqual(len(status["restarts"]), 9)
+        self.assertEqual(len(status["restarts"]), 3)
         self.assertTrue(all(restart["cursor"] == 0 for restart in status["restarts"]))
-        self.assertEqual(status["failure_handoff"]["attempt"], 9)
+        self.assertEqual(status["failure_handoff"]["attempt"], 4)
         self.assertEqual(
             status["failure_handoff"]["evidence"]["worker_status"],
-            "attempts/9/run/status.json",
+            None,
         )
         self.assertTrue((self.output / "run/status.json").is_file())
-        for attempt in range(2, 10):
+        for attempt in range(2, 4):
             self.assertTrue((self.output / f"attempts/{attempt}/run/status.json").is_file())
-        self.assertFalse((self.output / "attempts/10").exists())
+        self.assertFalse((self.output / "attempts/4").exists())
 
     def test_invalid_provider_retry_time_blocks_without_another_attempt(self) -> None:
         job, run = self.output / "job", self.output / "run"
@@ -584,9 +581,21 @@ class RecoveryScheduleTest(unittest.TestCase):
         self.assertEqual(self.status()["state"], "blocked")
         self.assertEqual(self.status()["reason"], "Saved API retry time is invalid")
 
-    def test_research_controller_reopens_multiple_zero_cursor_restarts(self) -> None:
+    def test_ordinary_controller_refuses_repeated_saved_cursor(self) -> None:
+        row = {"cursor": 0, "journal_hash": "fixture", "job_exit": {"returncode": 1}}
+        schedule.atomic_json(self.output / "status.json", {
+            "schedule": self.spec, "state": "restarting", "restarts": [row, row],
+        })
+        with (
+            patch.object(schedule, "start_job") as start,
+            self.assertRaisesRegex(RuntimeError, "Saved restart evidence is invalid"),
+        ):
+            schedule.run_schedule(self.output, self.spec)
+        start.assert_not_called()
+
+    def test_recurring_controller_reopens_multiple_zero_cursor_restarts(self) -> None:
         self.spec["dynamic_slots"] = True
-        self.spec["research_protection"] = str(self.output / "protection.json")
+        self.spec["initial_slots"] = []
         restarts = []
         with SlotControl.open(self.output / SPOOL_NAME, initialize=True):
             pass

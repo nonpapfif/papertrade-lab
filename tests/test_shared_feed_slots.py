@@ -1,10 +1,14 @@
 """Shared-feed lifecycle and recovery checks using synthetic provider observations."""
 
+import ast
 import asyncio
+import copy
+import inspect
 import json
 import math
 import pickle
 import tempfile
+import textwrap
 import time
 import unittest
 from dataclasses import asdict
@@ -402,59 +406,162 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(recorded_slot_end(saved), valid)
         self.assertIsNone(recorded_slot_end({"capacity": True}))
 
-    async def test_research_feed_selects_without_slots_and_protects_external_exposure(self) -> None:
-        self.slots.research_capital = 1000
-        self.assertEqual(self.slots.capital, 1000)
-        await self.feed("selection", [f"S{i}" for i in range(50)])
-        self.assertEqual(len(self.slots.desired), 50)
-        await self.feed("research_protection", ["HELD", "PENDING"])
-        self.assertEqual(self.slots.protected(), {"HELD", "PENDING"})
-        self.assertTrue({"HELD", "PENDING"} <= set(self.slots.desired))
-        self.assertEqual(len(self.slots.desired), 50)
-        await self.feed("clock", None, 1)
-        self.assertTrue({"HELD", "PENDING"} <= set(self.slots.desired))
-        fetch = AsyncMock()
-        gateway = Mock()
-        gateway.cached.return_value = {}
-        await recover_held_quotes(
-            self.slots, fetch, {}, time.monotonic() + 10, gateway=gateway,
-        )
-        self.assertCountEqual(fetch.await_args_list, [call("HELD"), call("PENDING")])
-        self.assertEqual(self.slots.status()["ai_calls"], 0)
-        with self.assertRaisesRegex(ValueError, "connection capacity"):
-            self.slots.protect_research({f"S{i}" for i in range(51)})
-        self.assertEqual(self.slots.protected(), {"HELD", "PENDING"})
-        restored = self.coordinator(self.journal)
-        restored.research_capital = 1000
-        self.addAsyncCleanup(restored.close)
-        await restored.restore()
-        self.assertEqual(restored.protected(), {"HELD", "PENDING"})
-        self.assertEqual(restored.desired, self.slots.desired)
-        await self.feed("research_protection", [])
-        self.assertEqual(self.slots.protected(), set())
-        self.assertEqual(self.slots.desired, [f"S{i}" for i in range(50)])
-
-    async def test_research_protection_replay_preserves_historical_account_watch(self) -> None:
-        self.slots.research_capital = 1000
+    async def test_replay_preserves_subscription_watch_and_committed_exposure(self) -> None:
         await self.seed()
         await self.command(add("one", 100))
-        await self.feed("research_protection", [f"X{i}" for i in range(49)])
-        self.assertIn("A", self.slots.desired)
-        self.assertNotIn("B", self.slots.desired)
+        await self.feed("selection", ["A"])
         await self.book("B", 1)
         await self.book("A", 2)
-        await self.feed("research_protection", [], 3)
-        await self.book("B", 4)
+        await self.book("A", 4)
+        await self.feed("selection", ["B"], 5)
+        await self.book("B", 6, price=2)
+        account = self.slots.slots["one"].runtime.account
+        self.assertTrue(account.book.positions)
+        self.assertGreater(account.reserved_cash, 0)
+        self.assertEqual(self.slots.protected(), {"A", "B"})
+        self.assertTrue(self.slots.protected().issubset(self.slots.desired))
         restored = self.coordinator(self.journal)
-        restored.research_capital = 1000
         self.addAsyncCleanup(restored.close)
         await restored.restore()
         self.assertEqual(restored.protected(), self.slots.protected())
         self.assertEqual(restored.desired, self.slots.desired)
-        self.assertEqual(
-            restored.slots["one"].runtime.checkpoint(),
-            self.slots.slots["one"].runtime.checkpoint(),
-        )
+        self.assertEqual(restored.slots["one"].runtime.checkpoint(),
+                         self.slots.slots["one"].runtime.checkpoint())
+
+    def test_kind_validation_precedes_shared_seed_handling(self) -> None:
+        # An unknown string skips all current seed cases, so state equality alone cannot
+        # distinguish validation before and after them.
+        source = textwrap.dedent(inspect.getsource(SharedFeedSlots._prepare_cut))
+        tree = ast.parse(source)
+        refusal = next(node for node in ast.walk(tree)
+                       if isinstance(node, ast.Constant)
+                       and node.value == "Unknown shared-slot event")
+        seed_writes = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Subscript)
+                       and isinstance(node.ctx, ast.Store) and isinstance(node.value, ast.Attribute)
+                       and node.value.attr in {"seed", "feature_seed"}]
+        self.assertLess(refusal.lineno, min(seed_writes))
+
+    async def test_unknown_shared_events_fail_without_a_committed_cut(self) -> None:
+        for kind in ("research_protection", "unknown_fixture"):
+            for state in ("empty", "inactive", "active"):
+                with self.subTest(kind=kind, state=state):
+                    await self.check_unknown_event(kind, state)
+
+    async def check_unknown_event(self, kind: str, state: str) -> None:
+        identity = journal_identity(100, (START + timedelta(hours=1)).timestamp(),
+                                    slot_control=self.spool)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                AdaptiveJournal.open(root / "journal", identity, resume=False) as journal,
+                SlotControl.open(root / "control", initialize=True) as control,
+            ):
+                def coordinator() -> SharedFeedSlots:
+                    return SharedFeedSlots(make_runtime, subscription_set, Mock(), journal, control)
+
+                async def apply(slots: SharedFeedSlots, kind: str, payload: Any) -> None:
+                    at = START.isoformat()
+                    await slots._apply({"sequence": slots.consumed + 1, "kind": kind,
+                                        "at": at, "received": at, "payload": payload}, 0)
+
+                def snapshot(slots: SharedFeedSlots) -> tuple[Any, ...]:
+                    return copy.deepcopy((
+                        slots.consumed, slots.counts, slots.seed, slots.feature_seed,
+                        slots.candidates, slots.desired, slots.protected(),
+                        [(k, slot.state, slot.runtime.checkpoint())
+                         for k, slot in slots.slots.items()],
+                    ))
+
+                live = coordinator()
+                if state != "empty":
+                    commands = [add("one", 100)]
+                    if state == "inactive":
+                        commands.append(SlotCommand("park", "park", "one"))
+                    for cmd in commands:
+                        control.submit(cmd, end_epoch=time.time() + 60)
+                        await apply(live, "slot_command", asdict(cmd))
+                await apply(live, "selection", ["A"])
+                expected = snapshot(live)
+                anchor = journal.evidence()
+                with self.assertRaisesRegex(JournalError, "^Unknown shared-slot event$"):
+                    await apply(live, kind, ["PRIVATE"])
+                self.assertEqual(journal.evidence(), anchor)
+                self.assertEqual(snapshot(live), expected)
+                with self.assertRaisesRegex(JournalError, "fresh journal replay"):
+                    await apply(live, "clock", None)
+                await live.close()
+
+                # Construct a correctly chained unknown cut that publish/consume cannot commit.
+                journal.append({"sequence": live.consumed + 1, "kind": kind,
+                                "at": START.isoformat(),
+                                "received": START.isoformat(), "payload": ["PRIVATE"],
+                                "outputs": {}, "checkpoints": {}})
+                anchor = journal.evidence()
+                restored = coordinator()
+                with self.assertRaisesRegex(JournalError, "^Unknown shared-slot event$"):
+                    await restored.restore()
+                self.assertEqual(snapshot(restored), expected)
+                self.assertEqual(journal.evidence(), anchor)
+                with self.assertRaisesRegex(JournalError, "fresh journal replay"):
+                    await apply(restored, "clock", None)
+                await restored.close()
+
+    async def test_known_shared_events_before_and_after_slot_creation(self) -> None:
+        for active in (False, True):
+            if active:
+                await self.command(add("one", 100), 1)
+            await self.seed()
+            await self.feed("fx", {"midRate": 1300}, 1)
+            await self.book("A", 1)
+            await self.feed("policy_review", None, 1)
+            await self.feed("slot_review", ["one", None], 1)
+            await self.feed("recovery_gap", None, 1)
+            await self.feed("clock", None, 1)
+        recovered = self.coordinator(self.journal)
+        self.addAsyncCleanup(recovered.close)
+        await recovered.restore()
+        self.assertEqual(recovered.consumed, self.slots.consumed)
+        self.assertEqual(recovered.slots["one"].runtime.checkpoint(),
+                         self.slots.slots["one"].runtime.checkpoint())
+
+    async def test_recurring_or_frozen_slot_refuses_targeted_review(self) -> None:
+        for recurring in (True, False):
+            with (
+                self.subTest(recurring=recurring),
+                tempfile.TemporaryDirectory() as tmp,
+                AdaptiveJournal.open(Path(tmp) / "journal", self.identity, resume=False) as j,
+            ):
+                self.slots = self.coordinator(j)
+                self.addAsyncCleanup(self.slots.close)
+                self.slots.session_seeds = {} if recurring else None
+                source = "source-" + str(recurring)
+                await self.command(add(source, 100))
+                target = source
+                if not recurring:
+                    target = "branch"
+                    await self.command(SlotCommand("branch", "branch", target, {
+                        "source_slot": source, "source_account": "candidate",
+                        "candidate": {**BASELINE, "policy": "rebound"},
+                    }))
+                before = j.evidence()
+                with self.assertRaisesRegex(JournalError, "Frozen branch received"):
+                    await self.feed("slot_review", [target, None])
+                self.assertEqual(j.evidence(), before)
+
+    async def test_protection_stays_at_committed_cut_until_acknowledgement(self) -> None:
+        await self.seed()
+        await self.command(add("one", 100))
+        original = self.journal.append_account_cut
+        protected_at_append = []
+
+        def append(entry: dict[str, Any], **kwargs: Any) -> None:
+            protected_at_append.append(self.slots.protected())
+            original(entry, **kwargs)
+
+        with patch.object(self.journal, "append_account_cut", side_effect=append):
+            await self.book("A", 1)
+        self.assertEqual(protected_at_append, [set()])
+        self.assertEqual(self.slots.protected(), {"A"})
 
     async def command(self, command: SlotCommand, offset: int = 0) -> None:
         self.controls.submit(command, end_epoch=time.time() + 60)

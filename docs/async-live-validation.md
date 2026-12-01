@@ -233,3 +233,8 @@ If a later predecessor is invalid, startup discards any earlier in-memory recons
 reports failure. Source journals remain unchanged. A new current journal may have its normal
 active header with zero events. It cannot serve as a completed predecessor. A permitted resume
 rechecks the entire configured predecessor set.
+
+Shared-slot subscription protection follows each active account's holdings and pending intents,
+including buys with reserved cash. Readers see the last committed protection set while a cut is
+in flight. Shared slots reject unknown ordered event kinds even when no slot is active.
+Historical sessions use the source commit recorded for their run.
