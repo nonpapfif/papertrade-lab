@@ -29,6 +29,8 @@ disallow_untyped_defs = true
 
 [[tool.mypy.overrides]]
 module = [
+    "langsmith.*",
+    "langchain_core.callbacks.*",
     "tradingagents.agents.schemas",
     "tradingagents.dataflows.config",
     "tradingagents.graph",

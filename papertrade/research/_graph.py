@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from contextlib import ExitStack
+from contextvars import Context
 from dataclasses import dataclass, field, replace
 from typing import Any
 from unittest.mock import patch
@@ -187,7 +188,56 @@ def collect_reports(
     return reports
 
 
+class IsolationError(ValueError):
+    """An execution boundary could not be established."""
+
+
 def run_graph(
+    model: Any,
+    evidence: dict,
+    atr_summary: str,
+    progress: GraphProgress,
+    *,
+    error_type: type[RuntimeError],
+    missing_dependency_message: str,
+) -> tuple[dict, tuple[str, ...]]:
+    def isolated() -> tuple[dict, tuple[str, ...]]:
+        try:
+            from langchain_core.callbacks.manager import CallbackManager
+            from langsmith.run_helpers import tracing_context
+            from langsmith.utils import tracing_is_enabled
+        except ImportError as error:
+            raise error_type(missing_dependency_message) from error
+
+        with tracing_context(enabled=False):
+            if tracing_is_enabled():
+                raise IsolationError("Research tracing cannot be disabled")
+            try:
+                handlers = CallbackManager.configure().handlers
+            except RuntimeError:
+                raise IsolationError("Research tracing cannot be disabled") from None
+            config = getattr(model, "config", {})
+            if (
+                handlers
+                or getattr(model, "callbacks", None)
+                or getattr(model, "callback_manager", None)
+                or isinstance(config, dict)
+                and config.get("callbacks")
+            ):
+                raise IsolationError("External research callbacks are unsupported")
+            return _execute_graph(
+                model,
+                evidence,
+                atr_summary,
+                progress,
+                error_type=error_type,
+                missing_dependency_message=missing_dependency_message,
+            )
+
+    return Context().run(isolated)
+
+
+def _execute_graph(
     model: Any,
     evidence: dict,
     atr_summary: str,
