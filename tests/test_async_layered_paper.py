@@ -59,6 +59,28 @@ class AsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         await account.submit(event(at=3, volume=1, feature=None))
         self.assertEqual(account.book.liquidity[0]["BUY"][1][10], (1, 0))
 
+    async def test_flat_state_drops_after_observation_and_reopens_on_newer_source(self) -> None:
+        account = await self.account(policy="trend")
+        await account.submit(event(volume=1))
+        await account.submit(event(at=2, volume=1))
+        await account.submit(event(at=4, volume=1, feature=replace(event()["feature"], r15=-0.02)))
+        await account.submit(event(at=6, volume=1))
+        self.assertFalse(account.book.positions)
+        self.assertTrue(account.book.liquidity[0]["SELL"][1])
+        await account.submit(event(at=7, price=11, volume=1, feature=None))
+        self.assertNotIn(0, account.book.liquidity)
+        stale = event(at=8, volume=100)
+        stale["book"]["timestamp"] = stamp(6)
+        await account.submit(stale)
+        self.assertFalse(account.pending)
+        await account.submit(event(at=9, price=11, volume=100))
+        conflict = event(at=11, price=11, volume=200)
+        conflict["book"]["timestamp"] = stamp(9)
+        await account.submit(conflict)
+        self.assertFalse(account.book.positions)
+        await account.submit(event(at=12, price=11, volume=1))
+        self.assertEqual(account.book.positions[0].quantity, 1)
+
     async def test_release_after_no_fill_can_discard_full_availability(self) -> None:
         account = await self.account()
         await account.submit(event(volume=5))

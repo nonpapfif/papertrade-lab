@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import random
 import unittest
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -161,6 +162,85 @@ class LiveExecutionTests(unittest.TestCase):
                                     minute, "exit")
                 self.assertEqual(target.positions[0].quantity, 90)
 
+    def test_sparse_depth_matches_full_reference_on_random_books_and_fills(self) -> None:
+        rng = random.Random(67829)
+        target = book(capital=1_000_000)
+        target.context.schedule["allow_partial_exits"] = 1
+        full: dict[str, dict[float, tuple[int, int]]] = {"BUY": {}, "SELL": {}}
+        latest = -1
+        prior = orderbook()
+        fills = {"BUY": 0, "SELL": 0}
+        for step in range(500):
+            age = rng.choice((0, 0, 0, 0, 1, 2)) if latest >= 0 else 0
+            minute = step if age == 0 else latest + 1 - age
+            snapshot = orderbook(minute)
+            for side in ("asks", "bids"):
+                if minute == latest and rng.randrange(2):
+                    snapshot[side] = list(reversed(prior[side]))
+                else:
+                    snapshot[side] = [
+                        {"price": price, "volume": rng.randrange(1, 10)}
+                        for price in range(10, 50) if rng.randrange(3)
+                    ]
+            # Match receipt and source time here to isolate source ordering from quote age.
+            target.context.frame = {**frame(minute), "orderbooks": {0: snapshot}}
+            target.observe(0, snapshot, stamp(minute))
+            quotes = {}
+            for side, field in (("BUY", "asks"), ("SELL", "bids")):
+                shown = {row["price"]: row["volume"] for row in snapshot[field]}
+                previous = full[side]
+                conflict = minute == latest and shown != {p: v[0] for p, v in previous.items()}
+                if minute > latest:
+                    available = {}
+                    for price, volume in shown.items():
+                        prior_volume, left = previous.get(price, (0, 0))
+                        available[price] = volume, min(volume, left + max(0, volume - prior_volume))
+                    full[side] = available
+                expected = sorted(
+                    ((p, left) for p, (_, left) in full[side].items() if left),
+                    reverse=side == "SELL",
+                ) if minute >= latest and not conflict else []
+                quote = target._quote(0, side, 20)
+                self.assertEqual(quote[0] if quote else [], expected, (step, side))
+                quotes[side] = expected
+            if minute > latest:
+                latest, prior = minute, copy.deepcopy(snapshot)
+            side = "SELL" if target.positions else "BUY"
+            quantity = rng.randrange(1, 35)
+            if target.positions:
+                quantity = min(quantity, int(target.positions[0].quantity))
+            levels = quotes[side]
+            quantity = min(quantity, sum(volume for _, volume in levels))
+            if quantity:
+                sign = 1 if side == "BUY" else -1
+                target.fill(0, sign * quantity, 20, stamp(minute), step,
+                            "entry" if side == "BUY" else "exit")
+                fills[side] += 1
+                for price, left in levels:
+                    take = min(left, quantity)
+                    full[side][price] = full[side][price][0], left - take
+                    quantity -= take
+                    if not quantity:
+                        break
+            for direction, levels_ref in full.items():
+                depleted = {p: pair for p, pair in levels_ref.items() if pair[1] < pair[0]}
+                self.assertEqual(target.liquidity[0][direction][1], depleted)
+        self.assertGreater(min(fills.values()), 50)
+
+    def test_fingerprint_detects_a_change_only_to_an_untouched_level(self) -> None:
+        target = book()
+        quote = orderbook(volume=3)
+        quote["asks"].append({"price": 11, "volume": 20})
+        target.context.frame["orderbooks"] = {0: quote}
+        target.fill(0, 2, 10, stamp(0), 1, "entry")
+        self.assertNotIn(11, target.liquidity[0]["BUY"][1])
+        quote["asks"].reverse()
+        self.assertIsNotNone(target._quote(0, "BUY", 10))
+        quote["asks"][0]["volume"] += 1
+        self.assertIsNone(target._quote(0, "BUY", 10))
+        self.assertEqual(target.quote_failure_counts["quote_conflict"], 1)
+        self.assertIsNotNone(target._quote(0, "SELL", 10))
+
     def test_flat_position_keeps_depletion_across_reopening(self) -> None:
         target = book()
         snapshot = orderbook(volume=4)
@@ -202,9 +282,9 @@ class LiveExecutionTests(unittest.TestCase):
         empty = {**orderbook(1), "asks": []}
         target.observe(0, empty, stamp(1))
         self.assertEqual(target.liquidity[0]["BUY"][1], {})
-        self.assertEqual(target.liquidity[0]["SELL"][1][10], (8, 8))
+        self.assertEqual(target.liquidity[0]["SELL"][1], {})
         target.observe(0, orderbook(3, volume=7), stamp(3))
-        self.assertEqual(target.liquidity[0]["BUY"][1][10], (7, 7))
+        self.assertEqual(target.liquidity[0]["BUY"][1], {})
 
     def test_invalid_source_times_and_conflicts_cannot_fund_a_real_fill(self) -> None:
         target = book()

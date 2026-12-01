@@ -393,6 +393,8 @@ class AsyncLayeredPaper(LayeredPaper):
                     self._intent(event, f, strategy, "BUY")
         if symbol in self.pending:
             self.book.observe(symbol, quote, at)
+        else:
+            self._forget_available_depth(symbol)
         self.last_at = at
         self.book.mark(self.prices)
         if self.reserved_cash > self.book.cash + 1e-9:
@@ -533,11 +535,12 @@ class AsyncLayeredPaper(LayeredPaper):
 
     def _release_intent(self, symbol: int) -> None:
         del self.pending[symbol]
+        self._forget_available_depth(symbol)
+
+    def _forget_available_depth(self, symbol: int) -> None:
         state = self.book.liquidity.get(symbol)
-        if symbol not in self.book.positions and state and all(
-            displayed == left
-            for _, levels in state.values()
-            for displayed, left in levels.values()
+        if state and symbol not in self.book.positions and not any(
+            side[1] for side in state.values()
         ):
             del self.book.liquidity[symbol]
 
