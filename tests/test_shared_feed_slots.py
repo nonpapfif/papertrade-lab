@@ -531,7 +531,7 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
         prior_path = root / "prior.sqlite"
         prior_identity = {
             **self.identity,
-            "execution_liquidity_version": 2,
+            "execution_liquidity_version": 3,
             "campaign_seeds": {},
             "end_epoch": (START + timedelta(hours=1)).timestamp(),
         }

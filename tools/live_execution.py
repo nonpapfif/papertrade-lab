@@ -89,7 +89,7 @@ class ExecutionContext:
     market: PaperMarket = US
 
 
-EXECUTION_LIQUIDITY_VERSION = 2
+EXECUTION_LIQUIDITY_VERSION = 3
 Depth = dict[float, tuple[int, int]]
 SideState = tuple[datetime, Depth, bytes]
 

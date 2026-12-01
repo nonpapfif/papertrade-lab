@@ -49,7 +49,9 @@ Before any new live paper session, measure the intended market and workload usin
 --output REPORT` on the intended machine and source. Check the source and input digests,
 machine, market, latency budget, measured slots and `real_orders=false`. Zero accepted slots
 means the workload failed qualification. Use the recorded bound. Capacity evidence does not
-authorize a new session.
+authorize a new session. Legacy workload times may come from the journal queue. They simulate
+load only. They can change synthetic fills and later account work in either direction. Benchmark
+decisions, fills and valuations provide no execution or receipt-contract evidence.
 
 The paired scheduler handles eligible transient failures with the same source. A journal
 resume requires exact identity, including the source hashes and execution liquidity version.

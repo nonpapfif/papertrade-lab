@@ -151,6 +151,13 @@ class AccountAction:
     published_at: str | None = None
     marker: bool = False
 
+    def check_book_receipt(self) -> None:
+        if self.kind == "book" and self.published_at is not None and (
+            not isinstance(self.payload, dict)
+            or self.payload.get("source_received_at") != self.published_at
+        ):
+            raise AccountProtocolError("Book receipt differs from dispatched observation")
+
 
 @dataclass(frozen=True)
 class _Command:
@@ -375,6 +382,7 @@ class _Patch:
         payload = action.payload
         if action.kind != "book" or not isinstance(payload, dict):
             return False, None
+        action.check_book_receipt()
         book = payload["book"]
         stored = self.symbol_values.get("_books")
         if already_processed:
@@ -541,6 +549,7 @@ def _same_mark(actual: Any, expected: Any) -> bool:
 
 async def _evaluate(account: AsyncLayeredPaper, command: _Command) -> AccountResult:
     action = command.action
+    action.check_book_receipt()
     account.policy, account.selection, account.allocation, account.entry_policy_version = (
         command.options
     )
