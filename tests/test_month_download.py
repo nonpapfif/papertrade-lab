@@ -35,6 +35,7 @@ def candle(at: str, close: str = "101") -> dict[str, str]:
 
 class MonthTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch("tools.download_client.DownloadClient.access_token", return_value="ok"))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

@@ -48,8 +48,11 @@ class DownloadTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.settings = Settings(self.root, {"limits": {"minimum_request_interval": 0.01}})
+        self.enterContext(patch("tools.download_client.DownloadClient.access_token", return_value="ok"))
         self.client = FakeClient(self.settings)
-        self.downloader = Downloader(self.settings, self.root, "2026-10-30", client=self.client)
+        self.downloader = Downloader(self.settings, self.root, "2026-10-30")
+        self.enterContext(patch.object(self.downloader.client, "get", self.client.get))
+        self.client.audit = self.downloader.audit
         self.addCleanup(lambda: self.downloader.close())
         self.scope: dict[str, Any] = {
             "start": "2026-10-30T13:00:00+00:00", "end": "2026-10-30T13:03:00+00:00",
@@ -88,7 +91,9 @@ class DownloadTests(unittest.TestCase):
     def test_resume_uses_committed_cursor_and_preserves_first_page(self) -> None:
         self.save(self.page([candle("2026-10-30T13:03:00Z")], "2026-10-30T13:02:00Z"))
         self.downloader.close()
-        self.downloader = Downloader(self.settings, self.root, "2026-10-30", client=self.client)
+        self.downloader = Downloader(self.settings, self.root, "2026-10-30")
+        self.enterContext(patch.object(self.downloader.client, "get", self.client.get))
+        self.client.audit = self.downloader.audit
         self.client.responses = [self.page([candle("2026-10-30T13:02:00Z")], None)]
         with patch.object(self.downloader, "wait"), contextlib.redirect_stdout(io.StringIO()):
             self.downloader.download_symbol("US")
@@ -158,7 +163,7 @@ class DownloadTests(unittest.TestCase):
 
     def test_dataset_lock_prevents_duplicate_downloaders(self) -> None:
         with self.assertRaises(Blocked):
-            Downloader(self.settings, self.root, "2026-10-30", client=self.client)
+            Downloader(self.settings, self.root, "2026-10-30")
 
     def test_status_does_not_need_market_data_access(self) -> None:
         report = summary(self.downloader.db)

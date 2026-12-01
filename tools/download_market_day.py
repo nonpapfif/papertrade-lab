@@ -18,11 +18,12 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from papertrade.api import SYMBOL, ApiError, MarketClient
+from papertrade.api import SYMBOL, ApiError
 from papertrade.clock import now_utc
 from papertrade.clock import utc_iso as utc_now
 from papertrade.core import SafetyError, Settings, decimal, stamp
 from papertrade.jsonio import compact_unicode_json as encoded
+from tools.download_client import DownloadAuthError, DownloadClient
 
 EXCHANGES = {
     "KR": ("KOSPI", "KOSDAQ", "KR_ETC"),
@@ -99,12 +100,13 @@ def summary(db: sqlite3.Connection) -> dict[str, Any]:
 class Downloader:
     def __init__(
         self, settings: Settings, output: Path, target: str, interval: float = 0.6,
-        client: MarketClient | None = None,
     ) -> None:
         self.output = output
         self.target = date.fromisoformat(target).isoformat()
         if not math.isfinite(interval) or interval < 0.6:
             raise ValueError("The download interval must be at least 0.6 seconds")
+        self.client = DownloadClient(Settings(settings.root, copy.deepcopy(settings.data)))
+        self.client.access_token()
         output.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.lock = (output / "download.lock").open("a+")
         try:
@@ -124,9 +126,7 @@ class Downloader:
         self.interval = max(interval, self.meta("minimum_interval_seconds", interval))
         self.set_meta("date", self.target)
         self.set_meta("minimum_interval_seconds", self.interval)
-        data = copy.deepcopy(settings.data)
-        data["limits"]["minimum_request_interval"] = self.interval
-        self.client = client or MarketClient(Settings(settings.root, data))
+        self.client.settings.data["limits"]["minimum_request_interval"] = self.interval
         self.client.audit = self.audit
         self.last_progress = 0.0
         self.db.commit()
@@ -155,7 +155,7 @@ class Downloader:
 
     def audit(self, record: dict[str, Any]) -> None:
         path = record["path"]
-        if path not in PATHS and path != "/oauth2/token":
+        if path not in PATHS:
             raise SafetyError("Downloader observed a forbidden endpoint")
         headers = record.get("rate_limit", {})
 
@@ -427,6 +427,11 @@ class Downloader:
             with self.db:
                 self.set_meta("state", "complete_with_errors" if failed else "complete")
             self.event("completed", symbols_with_errors=failed)
+        except DownloadAuthError as error:
+            with self.db:
+                self.set_meta("state", "blocked")
+            self.event("authentication_stopped", message=str(error))
+            raise
         except (Blocked, SafetyError, ValueError, KeyError, TypeError):
             with self.db:
                 self.set_meta("state", "blocked")
@@ -475,7 +480,7 @@ def main() -> int:
     except (Blocked, SafetyError, ValueError, KeyError, TypeError) as error:
         print(encoded({"at": utc_now(), "kind": "blocked", "error": type(error).__name__,
                        "message": str(error)}), flush=True)
-        return 0
+        return 1 if isinstance(error, DownloadAuthError) else 0
     finally:
         if downloader is not None:
             downloader.close()
