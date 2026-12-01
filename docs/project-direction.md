@@ -2,7 +2,7 @@
 
 ## Current validation and the November 9 historical campaign
 
-Current validation uses paired strategy review, recorded-data analysis and explicit scheduling.
+Current validation uses KR paired strategy review, recorded-data analysis and explicit scheduling.
 A measured capacity test is required before a new live session. The November 9 recurring
 campaign and automated source repair are retired. Their evidence remains in the locations
 listed in the [execution guide](execution.md).
@@ -99,3 +99,5 @@ the agreed fixed-version incumbent/candidate validation and automatic promotion 
 The retired supervisor tests covered rejection of fix/blocked reviews that authorize code publication and
 completion after explicit mechanical-check failure. These controller guards do not implement
 runtime strategy promotion or its acceptance criteria.
+
+Future US strategy research will use the shared engine. No US strategy or runner is approved for launch.

@@ -11,17 +11,17 @@ working directory. The common data root on this Mac is `~/Projects/Finance/state
 | Task | Actual launcher, checkout, and Python runtime | Observed state and progress |
 | --- | --- | --- |
 | KR paired review | Detached `tools.autotest_jobs` job, `/usr/bin/caffeinate -i`, then `python -m tools.strategy_review_cycle --market KR`. Checkout `Finance-strategy-review/` at `4b0995b`. Runtime `Finance/state/runtime/research-session-venv/bin/python`. | Running and waiting for the November 23 continuous session. The plan and scheduler waiting state were saved at 01:38 KST. |
-| US paired review | Separate detached job with the same checkout and runtime and `--market US`. Uses the Day Trader checkout at `Finance/state/runtime/day-trader-3d0f4ef/` at `3d0f4ef`. | Running and waiting for the US premarket scan. The universe was saved at 01:39 KST. Neither market had a decision at inspection. |
+| Historical US paired review | The November 23 job used the pinned external Day Trader checkout. | Its watchlist, sealed journal, report and decision remain available under the dated run. See the [execution commits](docker-strategy-cycle.md). |
 
 The ordinary `Finance/` checkout was on an unmerged development branch at inspection.
-The local `master` worktree is `Finance/state/runtime/paper-repair-master/`. The running
-tasks above use the specific checkouts and revisions in the table.
+The local `master` worktree is `Finance/state/runtime/paper-repair-master/`. The historical
+tasks above used the specific checkouts and revisions in the table.
 
 ## Background operation
 
-### KR and US paired reviews
+### KR paired review
 
-Start an individual market with its [documented CLI command](strategy-review-cycle.md) from
+Start a KR comparison with its [documented CLI command](strategy-review-cycle.md) from
 the desired frozen checkout before its verified opening. Each invocation requires a fresh
 output directory. The deployed detached runner stores the exact command and checkout in
 `state/strategy-review/2026-11-23/{KR,US}-job/spec.json`.
@@ -29,7 +29,7 @@ output directory. The deployed detached runner stores the exact command and chec
 - **Status and logs.** Read `plan.json` and the corresponding job's `target.json`, `exit.json`,
   `stdout.log`, and `stderr.log`. Check the recorded process and its command with
   `ps -p PID -o pid=,ppid=,stat=,command=`. The KR scheduler also writes
-  `schedule/status.json`. The US runner writes `session/status.json` after launch.
+  `schedule/status.json`.
 - **Stop and restart.** Interrupt a foreground CLI with Ctrl-C. For a detached launch, check
   the target PID and its descendants against the job directory before signaling them with
   `TERM`. Check the scheduler or session worker as well because the launcher and the runner
@@ -38,10 +38,7 @@ output directory. The deployed detached runner stores the exact command and chec
   inputs. The paired CLI itself requires a new output for another dated run.
 - **Results.** `decision.json` is the decision linked to the frozen plan and observed result
   when the paired runner finishes. For KR keep the schedule journal, attempt status, and slot
-  state. For US keep the session journal, watchlist, source configuration, and comparison.
-  Pass the audited KR report or the archived US `comparison.json` as `--evidence`. Keep
-  the US comparison beside its sealed `journal.sqlite3` for loss attribution. Retest or
-  evidence-repair decisions can be linked with `--previous-decision`.
+  state. Pass the audited KR report as evidence. Eligible decisions can be linked with `--previous-decision`.
 
 ### Capacity and recovery
 
@@ -78,10 +75,8 @@ Reproduce retired one-off runners from their executed commits in Git.
 | --- | --- | --- |
 | Post-close loss review and next plan | `tools.strategy_review_handoff` | Dated predecessor and verified next market calendar. Inspect review, next plan, and lifecycle. [Guide](docker-strategy-cycle.md) |
 | Docker market cycle | `tools.docker_strategy_cycle` | Compose market service with a sealed predecessor and dedicated output. Check its lifecycle, dated session, and handoff. [Guide](docker-strategy-cycle.md) |
-| Mac Docker cutover | `tools.start_docker_strategy_cycle` | Host launch command with previous job receipts, image environment and new results root. Check the cutover receipt and Compose state. [Guide](docker-strategy-cycle.md) |
 | Paired loss review | `tools.strategy_review_cycle` | Audited loss evidence, market and future day. Check the frozen plan and linked decision. [Guide](strategy-review-cycle.md) |
 | Shared-feed research | `tools.research_session` | Run with market and date or replay a saved session. Check `comparison.json` and replay evidence. [Guide](research-session.md) |
-| US Day Trader | `tools.upstream_paper_session` | Run with source, calendar and watchlist or verify a sealed session. Check the comparison and journal hash. [Guide](upstream-paper-session.md) |
 | Finite layered validation | `tools.run_async_live_validation` | Market/profile and finite duration. Check `status.json`, observations and comparison quality. [Guide](async-live-validation.md) |
 | Schedule finite validation | `tools.schedule_async_live_validation` | A dated window and source identity. Check scheduler and worker status and sealed journal when configured. [Guide](async-live-validation.md) |
 | Shared-slot operation | `tools.slot_control` | `--output /path/to/schedule list` reads the slot spool and prints command status. |
@@ -168,7 +163,5 @@ credentials are outside the mount.
 
 ## Next operational check
 
-Verify the November 23 KR and US paired reviews through their saved decisions. Completion
-requires a `decision.json` for each market linked to its plan and either a verified comparison
-or a recorded reason to repair the evidence. A live comparison or promotion verdict remains
-pending until its evidence is available.
+Current paired review supports KR only. Check the KR decision against its frozen plan and
+terminal evidence. Read the November US reports with their recorded execution commits.

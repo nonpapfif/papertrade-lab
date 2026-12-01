@@ -44,6 +44,3 @@ services:
   kr:
     <<: *cycle
     command: ["--market", "KR", "--prior", "/prior/KR", "--output", "/runs"]
-  us:
-    <<: *cycle
-    command: ["--market", "US", "--prior", "/prior/US", "--output", "/runs"]
