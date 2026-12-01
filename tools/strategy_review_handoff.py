@@ -23,6 +23,11 @@ from tools.paper_campaign.schedule_paths import run_status_path
 from tools.paper_market import KR
 from tools.source_identity import file_digest
 
+PAIRED_SESSION_HOLD = (
+    "Paired sessions are on hold because the recorded wall-clock receipt delay "
+    "does not prove elapsed time."
+)
+
 SLOT = "rebound-entry-cost"
 ROLES = ("incumbent", "candidate")
 
@@ -534,6 +539,8 @@ def write_handoff(
             ):
                 raise ValueError("Next-session plan already frozen for different inputs")
             if existing["executable"] is True:
+                if PAIRED_SESSION_HOLD:
+                    _phase(output, "blocked")
                 load_next_plan(next_path, plan["market"], next_day)
                 _phase(output, "next_plan_ready")
                 return True
@@ -573,6 +580,9 @@ def write_handoff(
             if action == "retest":
                 review.update(reviewed_action=action, reviewed_reason=reason)
                 action, reason = "hold_elapsed", elapsed
+        if action == "retest" and PAIRED_SESSION_HOLD:
+            review.update(reviewed_action=action, reviewed_reason=reason)
+            action, reason = "hold_paired_sessions", PAIRED_SESSION_HOLD
         executable = action == "retest"
         review.update(action=action, reason=reason, executable=executable)
         review_path = output / "review.json"
@@ -669,6 +679,8 @@ def load_next_plan(path: Path, market: str, day: str) -> dict[str, Any]:
         raise ValueError("Paired review supports KR only")
     if (plan["market"], plan["day"]) != (market, day) or plan["executable"] is not True:
         raise ValueError("Next-session plan is blocked or intended for another market/date")
+    if PAIRED_SESSION_HOLD:
+        raise ValueError(PAIRED_SESSION_HOLD)
     if plan["action"] != "retest":
         raise ValueError("Next-session plan requires a profitable candidate retest")
     report = _linked(path, plan.get("previous_result"), "prior-result.json")

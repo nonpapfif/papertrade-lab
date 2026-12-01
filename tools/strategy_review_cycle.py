@@ -17,6 +17,7 @@ from typing import Any
 from papertrade.api import ApiError, MarketClient
 from papertrade.core import SafetyError, Settings
 from papertrade.jsonio import atomic_json, read_json
+from tools import strategy_review_handoff
 from tools.paper_campaign.schedule_paths import run_status_path
 from tools.paper_market import KR
 from tools.source_identity import command, file_digest, tree_digest
@@ -171,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
     lineage.add_argument("--next-plan", type=Path, help="Consume a frozen next-session plan")
     parser.add_argument("--handoff", action="store_true", help="Review and freeze the next session")
     args = parser.parse_args(argv)
+    if strategy_review_handoff.PAIRED_SESSION_HOLD:
+        parser.error(strategy_review_handoff.PAIRED_SESSION_HOLD)
     if (args.kr_incumbent_policy or args.kr_candidate_policy) and (
         args.next_plan is not None or args.previous_decision is not None
     ):
