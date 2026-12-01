@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, patch
 
 from papertrade.api import ApiError
 from tools.adaptive_journal import read_status
+from tools.async_layered_paper import AsyncLayeredPaper
 from tools.layered_paper import Feature
 from tools.market_stream import websocket_retry_at
 from tools.paper_market import KR, US
@@ -101,6 +102,27 @@ class SelectionTests(unittest.TestCase):
         runtime = Runtime(100, lambda *_args, **_kwargs: None)
         self.assertEqual(len(runtime.accounts), 1)
         self.assertNotIn("comparison", runtime.status())
+
+    def test_fixed_comparison_checks_requested_capital_and_entry_fields(self) -> None:
+        def misseed(capital: float, **options: Any) -> AsyncLayeredPaper:
+            account = AsyncLayeredPaper(capital, **options)
+            account.book.initial_equity = capital + 7
+            return account
+
+        with patch("tools.run_async_live_validation.AsyncLayeredPaper", side_effect=misseed):
+            runtime = Runtime(100, lambda *_args, **_kwargs: None, candidate_policy="trend")
+        comparison = runtime.status()["comparison"]
+        self.assertEqual(comparison["accounts"]["incumbent"]["configuration"]["capital"], 100)
+        self.assertEqual(runtime.account.book.initial_equity, 107)
+        self.assertFalse(comparison["configuration_unchanged"])
+
+        with patch("tools.run_async_live_validation.ENTRY_OPTIONS", {}):
+            for field in ("policy", "selection", "allocation"):
+                with self.subTest(field=field):
+                    runtime = Runtime(100, lambda *_args, **_kwargs: None, candidate_policy="trend")
+                    self.assertTrue(runtime.status()["comparison"]["configuration_unchanged"])
+                    setattr(runtime.account, field, "changed")
+                    self.assertFalse(runtime.status()["comparison"]["configuration_unchanged"])
 
     def test_scan_ranks_observed_moves_and_excludes_unaffordable_or_stale(self) -> None:
         at = datetime.now(UTC).isoformat()

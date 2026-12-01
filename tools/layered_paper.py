@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from itertools import pairwise
 from typing import Any
@@ -44,17 +44,17 @@ class Feature:
     reference5_age_seconds: float = 0
     reference15_age_seconds: float = 0
 
-    def at_book_midpoint(self, book: dict[str, Any]) -> Feature:
-        price = (
-            min(float(row["price"]) for row in book["asks"])
-            + max(float(row["price"]) for row in book["bids"])
-        ) / 2
-        return replace(
-            self,
-            price=price,
-            r5=price / (self.price / (1 + self.r5)) - 1,
-            r15=price / (self.price / (1 + self.r15)) - 1,
-        )
+
+def midpoint_changes(feature: Feature, book: dict[str, Any]) -> dict[str, float]:
+    price = (
+        min(float(row["price"]) for row in book["asks"])
+        + max(float(row["price"]) for row in book["bids"])
+    ) / 2
+    return {
+        "price": price,
+        "r5": price / (feature.price / (1 + feature.r5)) - 1,
+        "r15": price / (feature.price / (1 + feature.r15)) - 1,
+    }
 
 
 def feature_from_bars(

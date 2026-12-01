@@ -15,7 +15,7 @@ from pathlib import Path
 
 from papertrade.core import process_identity
 from papertrade.jsonio import atomic_json, read_json
-from tools.paper_campaign.runner import run_status_path
+from tools.paper_campaign.schedule_paths import run_status_path
 
 ROOT = Path(__file__).resolve().parents[1]
 

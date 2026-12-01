@@ -42,6 +42,7 @@ from tools.layered_paper import (
     assign,
     eligible_stock,
     feature_from_bars,
+    midpoint_changes,
 )
 from tools.live_execution import DEFAULT_FEES, KR_FEES
 from tools.live_feed import MAX_AGE_SECONDS, LiveFeed
@@ -107,7 +108,6 @@ SOURCES = (
 )
 HELD_QUOTE_RETRY_SECONDS = 5.0
 STALE_BOOK_RETRY_SECONDS = 2 * HELD_QUOTE_RETRY_SECONDS
-EXECUTION_OPTIONS = ("delay_seconds", "capital", "fee_schedule")
 
 MARKET_CAPABILITY_SNAPSHOT = {
     "source": "https://openapi.tossinvest.com/openapi-docs/latest/openapi.json",
@@ -262,17 +262,6 @@ class DeadlineMarketClient(CachedTokenClient):
         return token
 
 
-def _account_configuration(account: AsyncLayeredPaper) -> dict[str, Any]:
-    return {
-        "capital": account.book.initial_equity,
-        "policy": account.policy,
-        "selection": account.selection,
-        "allocation": account.allocation,
-        "delay_seconds": account.delay,
-        "fee_schedule": account.context.schedule,
-    }
-
-
 class Runtime:
     def __init__(
         self,
@@ -335,7 +324,14 @@ class Runtime:
         elif candidate_policy is not None:
             self.accounts["candidate"] = AsyncLayeredPaper(capital, policy=candidate_policy)
         self.configurations = {
-            name: copy.deepcopy(_account_configuration(account))
+            name: {
+                "capital": capital,
+                "policy": account.policy,
+                "selection": account.selection,
+                "allocation": account.allocation,
+                "delay_seconds": account.delay,
+                "fee_schedule": copy.deepcopy(account.context.schedule),
+            }
             for name, account in self.accounts.items()
         }
         self.delivered = dict.fromkeys(self.accounts, 0)
@@ -439,7 +435,7 @@ class Runtime:
             return None
         if self.constrained:
             return feature
-        return feature.at_book_midpoint(book)
+        return replace(feature, **midpoint_changes(feature, book))
 
     def _record_delivery(self, name: str, observation: bytes) -> None:
         self.delivered[name] += 1
@@ -1143,7 +1139,7 @@ class Runtime:
             self.books[symbol] = book
             f = self.features.get(symbol)
             if f is not None and not self.constrained:
-                f = f.at_book_midpoint(book)
+                f = replace(f, **midpoint_changes(f, book))
             use_prepared = paired or self.constrained
             prepared = {s: self._feature_at(s, at) for s in self.candidates} if use_prepared else {}
             if use_prepared:
@@ -1447,9 +1443,17 @@ class Runtime:
         self, account: AsyncLayeredPaper, name: str, *, include_entry: bool = True,
     ) -> bool:
         frozen = self.configurations[name]
-        actual = _account_configuration(account)
-        keys = (*ENTRY_OPTIONS, *EXECUTION_OPTIONS) if include_entry else EXECUTION_OPTIONS
-        return all(actual[key] == frozen[key] for key in keys)
+        entries_match = not include_entry or (
+            account.policy == frozen["policy"]
+            and account.selection == frozen["selection"]
+            and account.allocation == frozen["allocation"]
+        )
+        return (
+            entries_match
+            and account.delay == frozen["delay_seconds"]
+            and account.book.initial_equity == frozen["capital"]
+            and account.context.schedule == frozen["fee_schedule"]
+        )
 
     def status(self, at: str | None = None) -> dict[str, Any]:
         result = {
