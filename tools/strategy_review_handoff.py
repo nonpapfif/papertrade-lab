@@ -310,10 +310,29 @@ def _kr_review(
         (row for row in report.get("shared_slots", []) if row["slot_id"] == SLOT), {}
     )
     details = slot.get("comparison", {}).get("accounts", {})
+    bases: list[Any] = []
+    for detail in details.values():
+        paper = detail.get("paper") or {}
+        account = paper.get("account", {})
+        positions = paper.get("positions", {}).values()
+        reported = [row["mark_basis"] for row in positions if "mark_basis" in row]
+        bases.extend(reported)
+        if "mark_basis" in account and not (
+            reported and account["mark_basis"] == "per_position"
+        ):
+            bases.append(account["mark_basis"])
+    if any(basis not in ("midpoint", "book_midpoint_not_liquidated", "best_bid") for basis in bases):
+        description = "The terminal mark has an unrecognized basis and is recorded separately"
+    elif "best_bid" in bases:
+        mixed = any(basis != "best_bid" for basis in bases)
+        label = "midpoints and best bids" if mixed else "best bids"
+        description = f"Terminal marks use {label} and are recorded separately"
+    else:
+        description = "The terminal midpoint mark is recorded separately"
     limitations = [
         (
-            "The terminal midpoint mark is recorded separately from the decision return. "
-            "Bid liquidation equity is an estimate. The comparison records paper fills."
+            f"{description} from the decision return. Bid liquidation equity is an estimate. "
+            "The comparison records paper fills."
         )
     ]
     for name, metrics in accounts.items():

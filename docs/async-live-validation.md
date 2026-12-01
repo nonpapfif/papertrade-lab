@@ -182,3 +182,29 @@ WebSocket handshake follows the same journal and window checks as other recovera
 failures. The scheduler honors a valid Retry-After and waits at least two seconds.
 HTTP 401 and 403 remain terminal. Broker queue priority and multi-session generalization
 remain unverified.
+
+
+### Account times at a fixed close
+
+Account clock advances and slot cancellations use the earlier of processing time and the
+fixed end. The journal keeps the actual event time and sequence. An ordinary final marker
+cancels remaining intents with `slot_stopped` and releases their reservations. A recurring
+session close preserves pending intents. Books processed at or after the fixed end are
+excluded. Runs without a fixed end retain their ordinary timing.
+
+For version 2 worker evidence, a two-sided accepted mark contains `midpoint`. A held KR
+position marked from a bids-only book contains `best_bid` instead. A valid observation can
+have no mark. Capacity counts non-null marks. Historical evidence remains readable and
+historical fills require the source that executed the session.
+
+A malformed book rejected by the gateway publishes no account event. Its previous cached book
+can still support marks until its own 60-second age limit. A later accepted book is required
+to confirm an intent. The run counts REST invalid payloads and stream invalid responses
+separately. Errors refused before account dispatch carry no new account mark or receipt.
+
+In KR loss replay, decision ask and fill ask describe their own observations. A missing fill
+ask makes the fill midpoint and quoted half-spread unavailable. A total that includes that
+fill also has an unavailable spread and midpoint counterfactual. Bid execution, fees and
+ledger reconciliation still use the observed bid. The diagnostic snapshot records ordered
+confirmation touches as bid/ask pairs, with null for a missing ask. Historical results use
+their executed source and retain their original schema.

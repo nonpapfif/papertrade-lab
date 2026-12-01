@@ -1,5 +1,6 @@
 """Offline integration coverage for the KR shared paper runner."""
 
+import copy
 import json
 import tempfile
 import unittest
@@ -10,7 +11,9 @@ from unittest.mock import Mock, patch
 
 from papertrade.api import MarketClient
 from papertrade.core import Settings
+from tests.test_async_layered_paper import kr_event
 from tools.adaptive_journal import AdaptiveJournal, JournalError
+from tools.live_execution import Position
 from tools.live_feed import LiveFeed
 from tools.paper_market import KR, US
 from tools.probe_toss_websocket import declaration
@@ -73,6 +76,71 @@ class KrFeedTests(unittest.TestCase):
 
 
 class KrRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_changed_mark_cannot_use_the_first_books_bid_for_closing(self) -> None:
+        run = Runtime(1_000_000, Mock(), profile="broker-constrained", market=KR)
+        self.addAsyncCleanup(run.close)
+        run.regular_window = (0, float("inf"))
+        account = run.account
+        account.book.positions[0] = Position(10, 1000, 0)
+        account.book.cash = 990_000
+        account.book.opened = 1
+        account.book.entry_fees[0] = 0
+        account.owners[0] = ("trend", kr_event(0)["feature"])
+        for seq, (bid, ask) in enumerate((("999", "1000"), ("900", "901")), 1):
+            symbol, book = quote(0, bid=bid, volume="100")
+            book["asks"][-1]["price"] = ask
+            await run._consume_event({
+                "sequence": seq, "kind": "book", "payload": (symbol, book),
+                "received": stamp(seq), "at": stamp(seq),
+            }, 0)
+        report = account.summary(stamp(3))["account"]
+        interval = report["closing_liquidation_range"]
+        self.assertEqual(account.prices[0], 900.5)
+        self.assertEqual(report["equity"], 999005)
+        self.assertEqual((interval["low"], interval["high"], interval["ineligible_quote"]),
+                         (990000, None, True))
+        self.assertTrue(report["comparison_eligible"])
+        self.assertIsNone(report["bid_liquidation_equity_estimate_krw"])
+        self.assertFalse(account.book.trades)
+
+    async def test_same_time_arrival_order_applies_the_market_table(self) -> None:
+        for market in (KR, US):
+            run = Runtime(1_000_000, Mock(), profile="broker-constrained", market=market)
+            self.addAsyncCleanup(run.close)
+            run.regular_window = (0, float("inf"))
+            seq = 0
+            for index, kind in enumerate(("normal", "bids", "asks", "empty", "cross",
+                                          "malformed", "currency")):
+                source = index * 3
+                symbol, normal = quote(source, currency=market.currency)
+                normal["asks"] = normal["asks"][1:]
+                change = copy.deepcopy(normal)
+                if kind in ("bids", "empty"):
+                    change["asks"] = []
+                if kind in ("asks", "empty"):
+                    change["bids"] = []
+                if kind == "cross":
+                    change["bids"][0]["price"] = "1001"
+                if kind == "malformed":
+                    del change["asks"]
+                if kind == "currency":
+                    change["currency"] = "wrong"
+                if kind == "normal":
+                    change["bids"][0]["price"] = "980"
+                for incoming in (normal, change, normal):
+                    seq += 1
+                    await run._consume_event({
+                        "sequence": seq, "kind": "book", "payload": (symbol, incoming),
+                        "received": stamp(seq), "at": stamp(seq),
+                    }, 0)
+                    with self.subTest(market=market.code, kind=kind, sequence=seq):
+                        self.assertEqual(run.books[symbol], incoming)
+                        usable = incoming == normal or kind == "normal" or (
+                            market == KR and kind in ("bids", "asks")
+                        )
+                        self.assertEqual(run.account._books.get(0), incoming if usable else None)
+                        self.assertFalse(run.account.book.trades)
+
     async def test_native_fanout_policy_and_market_bound_recovery(self) -> None:
         end_epoch = (BASE + timedelta(minutes=3)).timestamp()
         capital = 10_000
@@ -135,6 +203,8 @@ class KrRuntimeTests(unittest.IsolatedAsyncioTestCase):
             (7, "book", quote(7, bid="1001")),
             (8, "book", quote(8)),
             (9, "book", quote(9, volume="0")),
+            (10, "book", quote(9)),  # Changed at the same source time.
+            (11, "book", quote(9, volume="0")),
             (60, "book", quote(60)),  # Closing auction boundary.
         )
         with tempfile.TemporaryDirectory() as temp:
@@ -153,7 +223,7 @@ class KrRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     }
                     with patch("tools.run_async_live_validation.now", return_value=stamp(offset)):
                         await run._consume_event(entry, 0)
-                    if offset in (7, 9):
+                    if offset in (7, 9, 11):
                         self.assertIsNone(run._feature_at(SYMBOL, stamp(offset)))
                         for account in run.accounts.values():
                             report = account.summary()["account"]
@@ -162,9 +232,9 @@ class KrRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     run._commit(entry)
 
             incumbent, candidate = run.accounts.values()
-            self.assertEqual(run.book_delivered, {"incumbent": 6, "candidate": 6})
+            self.assertEqual(run.book_delivered, {"incumbent": 9, "candidate": 9})
             self.assertEqual(run.counts["integrated_cross_uncertain"], 2)
-            self.assertEqual(run.counts["missing_book_depth"], 1)
+            self.assertEqual(run.counts["missing_book_depth"], 2)
             self.assertEqual(run.counts["old_snapshot_ignored"], 1)
             self.assertEqual(run.counts["outside_regular_session"], 1)
             self.assertEqual(run.counts["book_currency_mismatch"], 1)

@@ -30,6 +30,8 @@ from tools.layered_paper import (
     feature_from_bars,
     midpoint_changes,
 )
+from tools.live_execution import classify_book
+from tools.paper_market import US
 from tools.probe_toss_websocket import ROOT, CachedTokenClient
 
 SOURCES = (
@@ -136,6 +138,8 @@ async def replay_case(
         book = latest[symbol]
         if not 0 <= tick - parse(book["timestamp"]) <= 60:
             return None
+        if classify_book(US, book)[0] != "two_sided":
+            return None
         return replace(f, **midpoint_changes(f, book))
 
     try:
@@ -164,7 +168,9 @@ async def replay_case(
                     candidates.append(candidate)
             fx_index = bisect.bisect_right(fx_times, tick) - 1
             fx = fx_history[fx_index] if fx_index >= 0 else None
-            quote = {
+            quote = row
+            if classify_book(US, row)[0] == "two_sided":
+                quote = {
                 **row,
                 **{
                     side: [

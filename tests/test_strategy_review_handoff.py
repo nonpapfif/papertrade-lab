@@ -10,7 +10,13 @@ from papertrade.jsonio import atomic_json, read_json
 from tools.adaptive_journal import AdaptiveJournal
 from tools.source_identity import file_digest
 from tools.strategy_review_cycle import evaluate, verify_previous
-from tools.strategy_review_handoff import fresh_slot, load_next_plan, write_handoff
+from tools.strategy_review_handoff import (
+    SLOT,
+    _kr_review,
+    fresh_slot,
+    load_next_plan,
+    write_handoff,
+)
 
 DAY = datetime.now(UTC).date().isoformat()
 NEXT_DAY = (datetime.now(UTC).date() + timedelta(days=2)).isoformat()
@@ -22,6 +28,27 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.prior = Path(temp.name) / "run"
         self.output = Path(temp.name) / "handoff"
+
+    def test_terminal_mark_wording_uses_reported_bases(self) -> None:
+        cases: tuple[tuple[list[Any], list[Any], str], ...] = (
+            (["best_bid"], ["best_bid"], "use best bids"),
+            (["midpoint", "best_bid"], ["midpoint"], "use midpoints and best bids"),
+            (["midpoint"], ["best_bid"], "use midpoints and best bids"),
+            ([None], ["best_bid"], "unrecognized basis"),
+            ([{}], ["midpoint"], "unrecognized basis"),
+        )
+        for left, right, label in cases:
+            with self.subTest(left=left, right=right):
+                accounts = {
+                    name: {"paper": {
+                        "account": {"mark_basis": "per_position"},
+                        "positions": {str(i): {"mark_basis": v} for i, v in enumerate(bases)},
+                    }}
+                    for name, bases in (("incumbent", left), ("candidate", right))
+                }
+                report = {"shared_slots": [{"slot_id": SLOT, "comparison": {"accounts": accounts}}]}
+                _, limitations, _ = _kr_review(report, self.prior / "missing")
+                self.assertIn(label, limitations[0])
 
     def make_plan(self, market: str, strategies: dict[str, Any], capital: int) -> datetime:
         atomic_json(
@@ -184,6 +211,27 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         atomic_json(self.output / "prior-decision.json", {"tampered": True})
         with self.assertRaisesRegex(ValueError, "prior-decision.json"):
             load_next_plan(path, "KR", NEXT_DAY)
+
+    def test_best_bid_mark_survives_result_copy_and_plan_load(self) -> None:
+        when = self.make_kr()
+        path = self.prior / "schedule/attempts/2/run/status.json"
+        report = read_json(path)
+        candidate = report["shared_slots"][0]["comparison"]["accounts"]["candidate"]["paper"]
+        interval = {"low": 1000002, "high": 1000002, "point_eligible": True,
+                    "ineligible_quote": False, "positions": {"10": {"unfilled": 0}}}
+        candidate["account"].update(
+            mark_basis="per_position", open_positions=1, closing_liquidation_range=interval,
+            bid_liquidation_equity_estimate_krw=1000002,
+        )
+        candidate["positions"] = {"10": {"mark_basis": "best_bid", "mark_price": 1000}}
+        atomic_json(path, report)
+        self.close("KR", path, "retest")
+        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
+        load_next_plan(self.output / "next_plan.json", "KR", NEXT_DAY)
+        self.assertEqual((self.output / "prior-result.json").read_bytes(), path.read_bytes())
+        review = read_json(self.output / "review.json")
+        self.assertIn("best bids", review["limitations"][0])
+        self.assertEqual(review["accounts"]["candidate"]["closing_liquidation_range"], interval)
 
     def test_failed_accounts_keep_the_complete_diagnostic_verdict(self) -> None:
         from tools.paper_campaign.evidence import compact_rows

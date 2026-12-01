@@ -251,7 +251,7 @@ rather than evidence that AI cannot trade or that a cash-only strategy is superi
 | Layered close probe | Calls existing family assignment and owner holding checks | Sampled feature ranges, one-off runtime script, separate fee replay |
 | US asynchronous engine | Quote confirmation, reservations, partial fills, owner retention | USD-specific path, current fees/capabilities need revalidation, durable recovery pending |
 | US candle preparation | Existing time-based feature tests | Provider end-time semantics and special prints require adapter tests |
-| Generic KR launch path | Retains the historical comparison behavior | It must explicitly select the new constrained profile before a future run |
+| Historical generic KR runner | Removed from the current tree | Use its executed commit to inspect historical behavior |
 
 The observed source interruption from 14:24:21 to 14:30:05 remains a recorded gap. Account seeds
 rebuilt under changed rules are counterfactual continuations. Preserve their ancestry and compare
@@ -283,14 +283,23 @@ acceptance criterion fails without it.
 
 Each account tracks displayed and remaining whole shares per symbol, bid or ask, and price.
 Each side has its own source timestamp. A present list with no executable whole shares is
-a valid empty display. A missing side or malformed row leaves that side at its last valid
-observation. Direct execution validates the requested side. Async delivery keeps its existing
-whole-book admission checks before forwarding a book to the account.
+a valid empty display. The execution contract checks both sides before considering a fill.
+A malformed or crossed book supplies no mark, decision or new liquidity. A valid one-sided
+book observes both sides, including the disappearance of levels on its empty side. A held KR
+position can sell into displayed bids after the usual wait and limit checks. A KR asks-only
+book supports a closing range with a zero lower bound and an unavailable upper bound. US
+one-sided books support no action. A locked book follows the usual two-sided rules.
 Fills consume the eligible levels in price order. Each newer valid source timestamp adds
 only the increase in displayed quantity and caps the remainder at the current display.
 A missing price counts as zero. Its return is assumed to be new supply. The lossy feed proves
-neither replenishment nor queue priority. The first valid observation at a source timestamp
-wins. Conflicting quotes at that timestamp cannot fund fills. Estimates read remaining levels.
+neither replenishment nor queue priority. For tracked liquidity, the first valid display on
+each side at a source instant sets its fingerprint. A conflicting display on that side
+cannot fund a fill or its liquidation estimate. Marks and decisions instead follow delivery
+order at equal source times. A new unusable book clears the usable quote. Valid books compare
+currency and both ordered row lists, ignoring KR zero/zero padding. Padding alone does not
+change a mark or add depth. If the first book was unusable and no liquidity was tracked,
+it creates no depth history. A later valid book may provide the first display and inform
+a decision. Confirming a new intent still requires a later source than the decision.
 
 A full level needs no consumption record. If its previous display and remainder were both
 `d`, the next remainder is `min(q, d + max(0, q - d)) = q`. Each side therefore stores only
@@ -314,5 +323,5 @@ Each worker action sends changed liquidity entries and explicit deletions. Only 
 symbol and symbols with pending intents can change during an action. Rollback saves the
 pre-action values for the transmitted keys. A bootstrapped worker receives the committed mirror.
 
-The journal identity records the execution liquidity version. Resume and approved source repair
-require the same version. Replay historical fills under their executed historical commits.
+The journal identity records execution contract version 2 in `execution_liquidity_version`.
+Ordinary resume requires the matching version and source identity. Replay historical fills under their executed historical commits.
