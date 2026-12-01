@@ -4,7 +4,8 @@ import asyncio
 import importlib.util
 import time
 import unittest
-from unittest.mock import AsyncMock, Mock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 from papertrade.api import ApiError
 from tools.market_data_gateway import DataFailure, DataResult
@@ -13,6 +14,9 @@ from tools.run_async_live_validation import collect_price_batches
 
 
 class SweepTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.metrics = {"delays": 0, "wait_seconds": 0.0, "abandoned": False, "successful": 0}
+
     async def test_retry_replaces_prior_batches(self) -> None:
         universe = [str(i) for i in range(201)]
         old = DataResult((), ("old",), ())
@@ -25,7 +29,7 @@ class SweepTests(unittest.IsolatedAsyncioTestCase):
                 ]))
                 recover, record = AsyncMock(), Mock()
                 result = await collect_price_batches(
-                    gateway, "US", universe, time.monotonic() + 1, recover, record,
+                    gateway, "US", universe, time.monotonic() + 1, recover, record, self.metrics,
                 )
                 self.assertEqual(result, [(universe[:200], fresh), (universe[200:], fresh)])
                 self.assertEqual([c.args[1] for c in gateway.prices.await_args_list],
@@ -34,12 +38,48 @@ class SweepTests(unittest.IsolatedAsyncioTestCase):
                 record.assert_called_once()
                 self.assertGreaterEqual(time.time(), failure.retry_at or 0)
 
+    async def test_persistent_failures_wait_for_latest_valid_time_or_minimum(self) -> None:
+        async def check(times: tuple[float | None, ...], interval: int) -> None:
+            tick = 100.0
+            calls = []
+
+            async def sleep(delay: float) -> None:
+                nonlocal tick
+                tick += delay
+
+            async def prices(market: str, symbols: list[str]) -> DataResult:
+                calls.append(tick)
+                failures = tuple(DataFailure(
+                    "A", "cooldown", retry_at=None if offset is None else tick + offset,
+                ) for offset in times)
+                return DataResult((), (), failures)
+
+            clock = SimpleNamespace(time=lambda: tick, monotonic=lambda: tick)
+            metrics = dict(self.metrics)
+            with (
+                patch("tools.run_async_live_validation.time", clock),
+                patch("tools.run_async_live_validation.asyncio.sleep", sleep),
+            ):
+                result = await collect_price_batches(
+                    Mock(prices=prices), "KR", ["005930"], 111, AsyncMock(), Mock(), metrics,
+                )
+            self.assertIsNone(result)
+            self.assertEqual(calls, list(range(100, 111, interval)))
+            self.assertEqual(metrics["delays"], len(calls))
+            self.assertEqual(metrics["wait_seconds"], 11)
+            self.assertTrue(metrics["abandoned"])
+            self.assertEqual(metrics["successful"], 0)
+
+        await check((None, -100, -1, float("nan"), float("inf"), float("-inf")), 5)
+        await check((None, 2), 5)
+        await check((8, None, 3), 8)
+
     async def test_deadline_and_permission(self) -> None:
         for status in (429, 403):
             failure = DataFailure("A", "http_error", status, time.time() + 600)
             gateway = Mock(prices=AsyncMock(return_value=DataResult((), (), (failure,))))
             sweep = collect_price_batches(
-                gateway, "US", ["A"], time.monotonic() + 0.05, AsyncMock(), Mock(),
+                gateway, "US", ["A"], time.monotonic() + 0.05, AsyncMock(), Mock(), self.metrics,
             )
             if status == 403:
                 with self.assertRaises(ApiError):
