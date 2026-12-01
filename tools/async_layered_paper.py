@@ -305,10 +305,10 @@ class AsyncLayeredPaper(LayeredPaper):
         received = seconds(event.get("source_received_at", at))
         self._processed.add(event_id)
         self._receipts[symbol] = tick
+        self.last_at = at
         if (
             not source <= received <= tick
             or not 0 <= tick - source <= 60
-            or quote.get("currency") != self.context.market.currency
         ):
             return
         previous_source = self._source_times.get(symbol, -math.inf)
@@ -338,7 +338,8 @@ class AsyncLayeredPaper(LayeredPaper):
         if one_sided and (kind == "quote_asks_only" or not held):
             if held or intent or symbol in self.book.liquidity:
                 self.book.observe(symbol, quote, at)
-            self._forget_available_depth(symbol)
+            if intent is None:
+                self._forget_available_depth(symbol)
             self.last_at = at
             return
         self._fx = (

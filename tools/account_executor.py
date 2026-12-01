@@ -95,12 +95,12 @@ def _feature_valid(feature: Any, symbol: int) -> bool:
     )
 
 
-def _stored_quote_valid(quote: Any) -> bool:
+def _stored_quote_valid(quote: Any, side: str) -> bool:
     if not isinstance(quote, dict):
         return False
-    for side in ("asks", "bids"):
-        levels = quote.get(side)
-        if not isinstance(levels, (list, tuple)) or not levels:
+    for field in ("asks", "bids"):
+        levels = quote.get(field)
+        if not isinstance(levels, list) or (not levels and field == ("asks" if side == "BUY" else "bids")):
             return False
         for level in levels:
             if not isinstance(level, dict) or not all(
@@ -127,7 +127,7 @@ def _intent_valid(intent: Any) -> bool:
         and _finite_amount(intent.limit)
         and _finite_amount(intent.reserved)
         and _feature_valid(intent.feature, intent.symbol)
-        and _stored_quote_valid(intent.initial)
+        and _stored_quote_valid(intent.initial, intent.side)
     )
 
 
