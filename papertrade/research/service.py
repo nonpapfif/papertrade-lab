@@ -9,9 +9,9 @@ from typing import Any
 from . import _codex, _evidence, _graph
 from ._service import ResearchLifecycle
 from .reporting import ResearchResult
-from .reporting import json_text as json_text
-from .reporting import publish_reports as publish_reports
-from .reporting import read_result as read_result
+from .reporting import json_text as json_text  # noqa: PLC0414 - Public import.
+from .reporting import publish_reports as publish_reports  # noqa: PLC0414 - Public import.
+from .reporting import read_result as read_result  # noqa: PLC0414 - Public import.
 
 ALLOWED_ITEM_TYPES = _codex.ALLOWED_ITEM_TYPES
 DISABLED_FEATURES = _codex.DISABLED_FEATURES

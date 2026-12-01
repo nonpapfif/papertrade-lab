@@ -231,9 +231,9 @@ def start_worker(
     cwd: Path,
     pipes_error: str,
     *,
-    stderr: int | TextIO = subprocess.PIPE,
+    stderr: int | IO[str] = subprocess.PIPE,
     start_new_session: bool = False,
-) -> tuple[subprocess.Popen[str], TextIO, TextIO]:
+) -> tuple[subprocess.Popen[str], IO[str], IO[str]]:
     process = subprocess.Popen(
         [
             "/usr/bin/sandbox-exec", "-p", profile, str(Path(sys.executable).resolve()),
@@ -258,7 +258,7 @@ def write_worker_message(value: Any, target: IO[str], serializer: Callable[[Any]
 
 
 def read_worker_message(
-    source: TextIO, message: str, *, stderr: TextIO | None = None, tail: int = 1000
+    source: IO[str], message: str, *, stderr: IO[str] | None = None, tail: int = 1000
 ) -> Any:
     line = source.readline()
     if not line:
@@ -268,7 +268,7 @@ def read_worker_message(
 
 
 def close_worker(
-    process: subprocess.Popen[str], target: TextIO, source: TextIO, message: str
+    process: subprocess.Popen[str], target: IO[str], source: IO[str], message: str
 ) -> None:
     target.close()
     process.wait()
