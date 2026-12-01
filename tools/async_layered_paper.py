@@ -7,7 +7,7 @@ import copy
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -301,7 +301,10 @@ class AsyncLayeredPaper(LayeredPaper):
         self._expire(at)
         quote = event["book"]
         source = seconds(quote["timestamp"])
-        received = seconds(event.get("source_received_at", at))
+        # Direct submissions use received_at as their receipt. Queued producers
+        # supply the observation receipt separately from processing time.
+        receipt = event.get("source_received_at", at)
+        received = seconds(receipt)
         self._processed.add(event_id)
         self._receipts[symbol] = tick
         self.last_at = at
@@ -356,7 +359,8 @@ class AsyncLayeredPaper(LayeredPaper):
             not duplicate_quote
             and intent
             and (not one_sided or intent.side == "SELL")
-            and received - seconds(intent.decision_at) >= self.delay
+            and datetime.fromisoformat(receipt) - datetime.fromisoformat(intent.decision_at)
+            >= timedelta(seconds=self.delay)
             and source > seconds(intent.decision_at)
         ):
             self._confirm(intent, quote, event)

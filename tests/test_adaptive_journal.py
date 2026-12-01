@@ -94,7 +94,7 @@ async def inputs(run: Runtime, after: int, through: int) -> None:
     try:
         for offset, kind, payload in observations[after:through]:
             with patch("tools.run_async_live_validation.now", return_value=stamp(offset)):
-                run.publish(kind, payload)
+                run.publish(kind, payload, received=stamp(offset))
                 await asyncio.wait_for(run.queue.join(), 3)
             if worker.done():
                 worker.result()
@@ -339,7 +339,7 @@ class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
     def test_liquidity_version_on_resume(self) -> None:
         current = journal_identity(100, DEADLINE)
         key = "execution_liquidity_version"
-        for version in (None, 1, -1, current[key]):
+        for version in (None, 1, 2, -1, current[key]):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as folder:
                 path = Path(folder) / "journal.db"
                 identity = current.copy()
@@ -615,7 +615,9 @@ class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
                             with patch(
                                 "tools.run_async_live_validation.now", return_value=stamp(1)
                             ):
-                                restored.publish("book", ("A", restored.books["A"]))
+                                restored.publish(
+                                    "book", ("A", restored.books["A"]), received=stamp(1)
+                                )
                                 await asyncio.wait_for(restored.queue.join(), 3)
                             propose.assert_not_called()
                             self.assertEqual(sum(restored.review_calls.values()), 1)
