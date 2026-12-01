@@ -20,7 +20,7 @@ from tools.adaptive_journal import read_resumed_input
 from tools.adaptive_journal import read_status as read_journal_status
 from tools.autotest_jobs import ROOT, STOP_SECONDS, poll_job, start_job
 from tools.paper_campaign.recovery import require_approved_restart
-from tools.paper_campaign.runner import attempt_directory
+from tools.paper_campaign.schedule_paths import attempt_directory
 from tools.slot_control import SPOOL_NAME, SlotCommand, SlotControl
 from tools.source_identity import command, tree_digest
 

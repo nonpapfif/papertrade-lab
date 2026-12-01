@@ -15,7 +15,7 @@ from typing import Any
 from papertrade.jsonio import atomic_json, read_json
 from tools.adaptive_journal import AdaptiveJournal, JournalError
 from tools.paper_campaign.evidence import compact_rows
-from tools.paper_campaign.runner import run_status_path
+from tools.paper_campaign.schedule_paths import run_status_path
 from tools.paper_market import KR, US
 from tools.source_identity import file_digest
 from tools.upstream_paper_accounts import reward_risk_profiles

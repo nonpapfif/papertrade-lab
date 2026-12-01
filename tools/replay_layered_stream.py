@@ -11,7 +11,7 @@ import json
 import time
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from itertools import product
 from pathlib import Path
@@ -22,7 +22,14 @@ from papertrade.clock import utc_iso as now
 from papertrade.core import SafetyError, Settings
 from papertrade.jsonio import private_json
 from tools.async_layered_paper import AsyncLayeredPaper
-from tools.layered_paper import FAMILIES, Feature, assign, eligible_stock, feature_from_bars
+from tools.layered_paper import (
+    FAMILIES,
+    Feature,
+    assign,
+    eligible_stock,
+    feature_from_bars,
+    midpoint_changes,
+)
 from tools.probe_toss_websocket import ROOT, CachedTokenClient
 
 SOURCES = (
@@ -122,7 +129,7 @@ async def replay_case(
         book = latest[symbol]
         if not 0 <= tick - parse(book["timestamp"]) <= 60:
             return None
-        return f.at_book_midpoint(book)
+        return replace(f, **midpoint_changes(f, book))
 
     try:
         for tick, symbol, index, row in events:

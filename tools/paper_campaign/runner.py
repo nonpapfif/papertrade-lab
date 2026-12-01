@@ -9,17 +9,8 @@ from typing import Any
 from papertrade.jsonio import atomic_json, read_json
 from tools.autotest_jobs import ROOT, poll_job, start_job
 from tools.paper_campaign.recovery import SessionRecovery
+from tools.paper_campaign.schedule_paths import run_status_path
 from tools.slot_control import SPOOL_NAME, SlotCommand, SlotControl
-
-
-def attempt_directory(schedule: Path, attempt: int) -> Path:
-    return schedule / "attempts" / str(attempt) if attempt > 1 else schedule
-
-
-def run_status_path(schedule: Path, status: dict[str, Any]) -> Path:
-    restarts = status.get("restarts")
-    attempt = len(restarts) + 1 if restarts else 1
-    return attempt_directory(schedule, attempt) / "run" / "status.json"
 
 
 class SessionRunner:

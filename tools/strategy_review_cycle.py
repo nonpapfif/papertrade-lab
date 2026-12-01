@@ -21,7 +21,7 @@ from papertrade.api import ApiError, MarketClient
 from papertrade.core import SafetyError, Settings
 from papertrade.jsonio import atomic_json, read_json
 from tools.paper_campaign.evidence import compact_rows
-from tools.paper_campaign.runner import run_status_path
+from tools.paper_campaign.schedule_paths import run_status_path
 from tools.paper_market import KR, US, PaperMarket
 from tools.source_identity import command, file_digest, tree_digest
 from tools.strategy_catalog import ENTRY_OPTIONS, REBOUND_NET_TARGET
