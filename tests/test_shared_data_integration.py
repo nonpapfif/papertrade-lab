@@ -24,6 +24,7 @@ from tools.market_data_repository import DataRequest, MarketDataRepository
 from tools.market_stream import receive_market_stream
 from tools.paper_market import KR
 from tools.run_async_live_validation import (
+    CampaignCutoff,
     Runtime,
     campaign,
     completed_candle_before,
@@ -354,7 +355,8 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(comparison["complete"])
             metrics = status["price_sweeps"]
             self.assertEqual(metrics["successful"], 0)
-            self.assertTrue(metrics["abandoned"])
+            self.assertTrue(metrics["replacement_pending"])
+            self.assertEqual(metrics["last_sweep_outcome"], "cutoff")
             self.assertEqual(metrics["delays"], 1)
             self.assertGreater(metrics["wait_seconds"], 1)
             lines = (output / "events.jsonl").read_text().splitlines()
@@ -362,6 +364,58 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
             failures = [row for row in events if row["kind"] == "rest_symbol_failure"]
             self.assertEqual([(row["code"], row["retry_at"]) for row in failures],
                              [("cooldown", retry_at)])
+
+    async def test_campaign_cutoff_after_prior_sweep(self) -> None:
+        settings = SimpleNamespace(data={"limits": {}})
+        symbols = [f"{n:06}" for n in range(201)]
+        self.client.settings = settings
+        self.client.access_token.return_value = "fixture"
+        self.client.listed.return_value = [{"symbol": symbol} for symbol in symbols]
+        self.client.calendar.return_value = {}
+
+        async def request_second_scan(*args: object, resync: asyncio.Event,
+                                      **kwargs: object) -> None:
+            resync.set()
+            await asyncio.Future()
+
+        def rows(batch: list[str]) -> list[dict]:
+            return [{"symbol": s, "currency": "KRW", "timestamp": START.isoformat(),
+                     "lastPrice": "1"} for s in batch]
+
+        for retry in (False, True):
+            with (
+                self.subTest(retry=retry),
+                tempfile.TemporaryDirectory() as directory,
+                patch("tools.run_async_live_validation.Settings.load", return_value=settings),
+                patch("tools.run_async_live_validation.read_spec", return_value=b"{}"),
+                patch("tools.run_async_live_validation.DeadlineMarketClient",
+                      return_value=self.client),
+                patch("tools.run_async_live_validation.receive_market_stream", request_second_scan),
+            ):
+                sequence: list = [rows(symbols[:200]), rows(symbols[200:]), rows(symbols[:200])]
+                if retry:
+                    sequence.extend([ApiError("fixture", code="cooldown"), rows(symbols[200:])])
+                sequence.append(CampaignCutoff())
+                def read_batch(_symbols: list[str], replies: list = sequence) -> list[dict]:
+                    reply = replies.pop(0)
+                    if isinstance(reply, ApiError):
+                        reply.retry_at = datetime.now(UTC).timestamp() + 0.05
+                    if isinstance(reply, BaseException):
+                        raise reply
+                    return reply
+
+                self.client.prices.side_effect = read_batch
+                output = Path(directory) / "run"
+                await campaign(output, 2, 100000, market=KR, profile="broker-constrained",
+                               adaptive=True, end_epoch=datetime.now(UTC).timestamp() + 1.5)
+                status = json.loads((output / "status.json").read_text())
+                comparison = json.loads((output / "comparison.json").read_text())
+                self.assertEqual(sequence, [])
+                self.assertEqual(status["price_sweeps"]["successful"], 1)
+                self.assertEqual(status["price_sweeps"]["last_sweep_outcome"], "cutoff")
+                self.assertEqual(status["price_sweeps"]["replacement_pending"], retry)
+                self.assertEqual(status["state"], "incomplete" if retry else "complete")
+                self.assertEqual(comparison["complete"], not retry)
 
     async def test_kr_price_publication_keeps_batch_receipts(self) -> None:
         settings = SimpleNamespace(data={"limits": {}})
@@ -388,6 +442,7 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
             patch("tools.run_async_live_validation.DeadlineMarketClient", return_value=self.client),
             patch("tools.run_async_live_validation.read_spec", return_value=b"{}"),
             patch.object(Runtime, "_commit", committed),
+            patch("tools.market_stream.connect_market_stream", side_effect=AssertionError),
         ):
             output = Path(directory) / "run"
             path = Path(directory) / "journal.sqlite3"

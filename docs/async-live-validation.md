@@ -104,8 +104,11 @@ cutoff. The collector retries the failed batch first and refreshes every other b
 KR price records retain individual receipt times. Their outer receipt time marks when the complete
 sweep became available for selection. Adaptive account replay consumes committed account inputs.
 KR and US status and comparison evidence report the delay count, elapsed wait, successful sweeps
-with observations, and final abandonment under `price_sweeps`. A run with no successful sweep or
-an abandoned final sweep has incomplete coverage, including in shared-slot evidence.
+with observations, and the last sweep outcome under `price_sweeps`. A normal cutoff after earlier
+successful sweeps preserves coverage. A transient failure sets `replacement_pending` until the
+whole replacement sweep finishes. Coverage is incomplete if that flag remains set at cutoff or
+no sweep produced observations. Cancellation and failures retain their own outcome. Cancellation
+at the session deadline is recorded as a cutoff.
 Only verified active USD common shares priced within initial capital are considered. This is a
 short-horizon integration hypothesis, not a validated profitability filter. Candidates refresh
 every sweep, nominally once a minute; this intentionally exercises subscription replacement more

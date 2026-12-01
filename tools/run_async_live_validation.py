@@ -1617,55 +1617,69 @@ async def collect_price_batches(
     record: Callable[..., None],
     evidence: dict[str, Any],
 ) -> list[tuple[list[str], DataResult]] | None:
-    evidence["abandoned"] = True
-    batches: dict[int, DataResult] = {}
-    offsets = range(0, len(universe), 200)
-    pending = list(reversed(offsets))
-    while pending:
-        offset = pending.pop()
-        await recover_held()
-        if time.monotonic() >= deadline:
-            return None
-        result = await gateway.prices(market, universe[offset : offset + 200])
-        delays = []
-        for failure in result.failures:
-            if failure.code == "invalid_payload":
-                continue
-            if retryable_feed_failure(failure.status, failure.code):
-                delays.append(failure)
-            else:
-                raise failure.as_error()
-        if not delays:
+    evidence.update(last_sweep_outcome="running", replacement_pending=False)
+    try:
+        batches: dict[int, DataResult] = {}
+        offsets = range(0, len(universe), 200)
+        pending = list(reversed(offsets))
+        while pending:
+            offset = pending.pop()
+            await recover_held()
             if time.monotonic() >= deadline:
+                evidence["last_sweep_outcome"] = "cutoff"
                 return None
-            batches[offset] = result
-            continue
-        wall = time.time()
-        valid = [f for f in delays if f.retry_at is not None and math.isfinite(f.retry_at)
-                 and f.retry_at > wall]
-        failure = max(valid, key=lambda f: f.retry_at or 0) if valid else delays[0]
-        delay = (failure.retry_at or wall) - wall if valid else 0.0
-        if len(valid) < len(delays):
-            delay = max(delay, HELD_QUOTE_RETRY_SECONDS)
-        began = time.monotonic()
-        until = min(deadline, began + delay)
-        evidence["delays"] += 1
-        record("price_sweep_delay", offset=offset, status=failure.status, code=failure.code,
-               retry_at=failure.retry_at if valid else None, delay_seconds=delay)
-        try:
-            while (remaining := until - time.monotonic()) > 0:
-                await asyncio.sleep(min(1.0, remaining))
-                if time.monotonic() < deadline:
-                    await recover_held()
-        finally:
-            evidence["wait_seconds"] += time.monotonic() - began
-        if time.monotonic() >= deadline:
-            return None
-        # Retry the failed batch first. Ranking needs fresh observations for all other batches.
-        batches.clear()
-        pending = [other for other in reversed(offsets) if other != offset]
-        pending.append(offset)
-    evidence["abandoned"] = False
+            result = await gateway.prices(market, universe[offset : offset + 200])
+            delays = []
+            for failure in result.failures:
+                if failure.code == "invalid_payload":
+                    continue
+                if retryable_feed_failure(failure.status, failure.code):
+                    delays.append(failure)
+                else:
+                    raise failure.as_error()
+            if not delays:
+                if time.monotonic() >= deadline:
+                    evidence["last_sweep_outcome"] = "cutoff"
+                    return None
+                batches[offset] = result
+                continue
+            wall = time.time()
+            valid = [f for f in delays if f.retry_at is not None and math.isfinite(f.retry_at)
+                     and f.retry_at > wall]
+            failure = max(valid, key=lambda f: f.retry_at or 0) if valid else delays[0]
+            delay = (failure.retry_at or wall) - wall if valid else 0.0
+            if len(valid) < len(delays):
+                delay = max(delay, HELD_QUOTE_RETRY_SECONDS)
+            began = time.monotonic()
+            until = min(deadline, began + delay)
+            evidence["replacement_pending"] = True
+            evidence["delays"] += 1
+            record("price_sweep_delay", offset=offset, status=failure.status, code=failure.code,
+                   retry_at=failure.retry_at if valid else None, delay_seconds=delay)
+            try:
+                while (remaining := until - time.monotonic()) > 0:
+                    await asyncio.sleep(min(1.0, remaining))
+                    if time.monotonic() < deadline:
+                        await recover_held()
+            finally:
+                evidence["wait_seconds"] += time.monotonic() - began
+            if time.monotonic() >= deadline:
+                evidence["last_sweep_outcome"] = "cutoff"
+                return None
+            # Retry the failed batch first. Ranking needs fresh observations for all other batches.
+            batches.clear()
+            pending = [other for other in reversed(offsets) if other != offset]
+            pending.append(offset)
+    except CampaignCutoff:
+        evidence["last_sweep_outcome"] = "cutoff"
+        raise
+    except asyncio.CancelledError:
+        evidence["last_sweep_outcome"] = "cutoff" if time.monotonic() >= deadline else "cancelled"
+        raise
+    except Exception:
+        evidence["last_sweep_outcome"] = "failed"
+        raise
+    evidence.update(last_sweep_outcome="finished", replacement_pending=False)
     if any(batch.records for batch in batches.values()):
         evidence["successful"] += 1
     return [(universe[offset : offset + 200], batches[offset]) for offset in offsets]
@@ -2021,7 +2035,10 @@ async def _campaign(
         **({"market": market.code, "currency": market.currency} if constrained else {}),
         "duration_seconds": duration,
         "rest_cycles": [],
-        "price_sweeps": {"delays": 0, "wait_seconds": 0.0, "abandoned": False, "successful": 0},
+        "price_sweeps": {
+            "delays": 0, "wait_seconds": 0.0, "successful": 0,
+            "last_sweep_outcome": "not_started", "replacement_pending": False,
+        },
         "connections": 0,
         "acks": [],
         "faults": [],
@@ -2579,7 +2596,7 @@ async def _campaign(
             else at
         )
         sweep = stats["price_sweeps"]
-        coverage = sweep["successful"] > 0 and not sweep["abandoned"]
+        coverage = sweep["successful"] > 0 and not sweep["replacement_pending"]
         stats.update(state="complete" if coverage else "incomplete",
                      at=report_at, ended_at=at, **runtime.status(report_at))
         checks = {
