@@ -132,6 +132,14 @@ async def receive_market_stream(
             audit.report_exception("provider_adapter", code, error, {"market": market})
         return error
 
+    def check_protection() -> None:
+        if selected and pending is None:
+            protected = set(selected) & target.protected()
+            required = subscription_topics(stream_market, sorted(protected))
+            if protected & suppressed or required - accepted:
+                raise ApiError("Protected subscription unavailable",
+                               code="protected_subscription_rejected")
+
     request_number = 0
     injected = False
     while time.monotonic() < deadline:
@@ -139,6 +147,9 @@ async def receive_market_stream(
             await asyncio.sleep(0.1)
             continue
         transport = True
+        pending: str | None = None
+        declaration_at = 0.0
+        usable_on_connection = False
         try:
             async with connect_market_stream(URL, token) as ws:
                 transport = False
@@ -152,17 +163,22 @@ async def receive_market_stream(
                 selected: list[str] = []
                 accepted: set[str] = set()
                 expected: set[str] = set()
-                pending: str | None = None
                 known: set[str] = set()
                 suppressed: set[str] = set()
                 acknowledged = False
                 stats["stream_symbols"] = 0
-                declaration_at = 0.0
                 next_ping = 0.0
                 ping_at: float | None = None
                 while time.monotonic() < deadline:
                     tick = time.monotonic()
+                    if pending is not None and tick - declaration_at > 20:
+                        stats["stream_coverage_problem"] = "ack_timeout"
+                        transport = True
+                        raise TimeoutError("Subscription acknowledgement timeout")
+                    check_protection()
                     if not target.desired:
+                        stats["stream_symbols"] = 0
+                        pending = None
                         transport = True
                         await ws.close(code=1000, reason="No candidates or holdings")
                         break
@@ -176,9 +192,6 @@ async def receive_market_stream(
                         transport = False
                         record("controlled_disconnect")
                         break
-                    if suppressed & target.protected():
-                        raise ApiError("Protected subscription unavailable",
-                                       code="protected_subscription_rejected")
                     if (
                         target.desired != selected
                         and pending is None
@@ -199,11 +212,9 @@ async def receive_market_stream(
                         )
                         known.update(expected)
                         transport = True
-                        await ws.send(subscription)
                         declaration_at = tick
+                        await ws.send(subscription)
                     transport = True
-                    if pending is not None and tick - declaration_at > 20:
-                        raise TimeoutError("Subscription acknowledgement timeout")
                     if ping_at is not None and tick - ping_at > 20:
                         raise TimeoutError("Application pong timeout")
                     if tick >= next_ping:
@@ -214,9 +225,13 @@ async def receive_market_stream(
                     except TimeoutError:
                         transport = False
                         continue
+                    if time.monotonic() > deadline:
+                        break
                     if pending is not None and time.monotonic() - declaration_at > 20:
+                        stats["stream_coverage_problem"] = "ack_timeout"
                         raise TimeoutError("Subscription acknowledgement timeout")
                     transport = False
+                    check_protection()
                     received = clock()
                     try:
                         message = json.loads(wire)
@@ -236,6 +251,12 @@ async def receive_market_stream(
                         suppressed.update(topic.rsplit(":", 1)[1] for topic in refused)
                         healthy = [symbol for symbol in selected if symbol not in suppressed]
                         stats["stream_symbols"] = len(healthy)
+                        usable_on_connection = bool(healthy)
+                        if healthy:
+                            stats["stream_usable_ack_seen"] = True
+                            stats["stream_coverage_problem"] = None
+                        else:
+                            stats["stream_coverage_problem"] = "no_usable_symbols"
                         if refused:
                             reasons = stats.setdefault("subscription_rejection_codes", {})
                             for reason in refused.values():
@@ -250,10 +271,11 @@ async def receive_market_stream(
                             }
                         )
                         record("subscription_ack", symbols=healthy)
-                        if suppressed & target.protected():
+                        try:
+                            check_protection()
+                        except ApiError:
                             rejected_frame(wire, received, "protected_subscription_rejected")
-                            raise ApiError("Protected subscription unavailable",
-                                           code="protected_subscription_rejected")
+                            raise
                     elif kind == "pong":
                         ping_at = None
                     elif kind == "message":
@@ -328,13 +350,9 @@ async def receive_market_stream(
                             pending = None
                             stats["stream_symbols"] = old_symbols
                             record("declaration_failed", code=provider_code)
-                            required = subscription_topics(
-                                stream_market, sorted(target.protected() & set(selected)),
-                            )
-                            if required - accepted:
-                                rejected_frame(wire, received, "protected_subscription_rejected")
-                                raise ApiError("Protected subscription unavailable",
-                                               code="protected_subscription_rejected")
+                            if expected - accepted or suppressed.intersection(selected):
+                                stats["stream_coverage_problem"] = "declaration_failed"
+                            check_protection()
                             continue
                         rejected_frame(wire, received, "provider_error", provider_code)
                         raise ApiError("Provider rejected stream request", code="provider_error")
@@ -368,11 +386,22 @@ async def receive_market_stream(
             # Storage, publication and evidence failures retain their local identity.
             if not transport:
                 raise
+            if (not usable_on_connection or pending is not None) and not stats.get(
+                "stream_coverage_problem"
+            ):
+                stats["stream_coverage_problem"] = "connection_failed"
             audit.report_exception(
                 "provider_adapter", "websocket_disconnected", error,
                 {"market": market}, severity="warning",
             )
             record("connection_failure", **error_details(error, token))
+        finally:
+            stats["stream_symbols"] = 0
+            if (
+                pending is not None and time.monotonic() >= deadline
+                and deadline - declaration_at > 20
+            ):
+                stats["stream_coverage_problem"] = "ack_timeout"
         if time.monotonic() < deadline:
             delay = min(2.0, max(0.0, deadline - time.monotonic()))
             record("reconnect_backoff", seconds=delay)

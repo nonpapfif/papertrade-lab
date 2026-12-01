@@ -406,24 +406,116 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.client.listed.return_value = [{"symbol": symbol} for symbol in symbols]
         self.client.calendar.return_value = {}
 
-        async def request_second_scan(*args: object, resync: asyncio.Event,
-                                      **kwargs: object) -> None:
-            resync.set()
-            await asyncio.Future()
+        async def scripted_stream(target: Runtime, gateway: MarketDataGateway, **kwargs: Any) -> None:
+            tick = 200 - float(case.split("_")[-1]) if case.startswith("initial_age_") else 100.0
+            steps = iter(script)
+            wanted = symbols[:1]
+            target.desired = wanted
+            declaration: list[dict[str, Any]] = []
+
+            async def send(wire: str) -> None:
+                if wire != "PING":
+                    declaration[:] = json.loads(wire)
+
+            async def recv() -> str:
+                nonlocal tick
+                step = next(steps, "end")
+                if step.startswith("cut"):
+                    tick = 200
+                    await asyncio.Future()
+                if step == "end":
+                    tick = 200
+                    return '{"type":"pong"}'
+                if step.startswith("at"):
+                    tick = float(step[2:])
+                    return '{"type":"pong"}'
+                tick += 1
+                keys = [f"{d['type']}:{v}" for d in declaration[1:] for v in d["codes"]]
+                if step in ("ack", "reject"):
+                    return json.dumps({
+                        "type": "subscriptions", **declaration[0],
+                        "subscribed": keys if step == "ack" else [],
+                        "rejected": [] if step == "ack" else [
+                            {"target": key, "code": "stock-not-found", "message": "fixture"}
+                            for key in keys
+                        ],
+                    })
+                if step == "trade":
+                    return json.dumps({"type": "message", "topic": keys[0], "data": {}})
+                if step in ("fail", "down"):
+                    return json.dumps({"type": "error", **declaration[0], "error": {
+                        "code": "no-codes" if step == "fail" else "server-shutdown",
+                        "message": "fixture",
+                    }})
+                target.desired = {"replace": symbols[1:2], "change": symbols[2:3], "none": []}[step]
+                return '{"type":"pong"}'
+
+            async def sleep(delay: float) -> None:
+                nonlocal tick
+                tick += delay
+                if not target.desired:
+                    tick = 200
+
+            connections = 0
+
+            def connect(*args: Any) -> Any:
+                nonlocal connections, tick
+                connections += 1
+                if "open_failure" in case and connections == 2:
+                    if "recovered" not in case:
+                        tick = 200
+                    raise OSError("fixture")
+                connection = AsyncMock()
+                connection.__aenter__.return_value = Mock(send=send, recv=recv, close=AsyncMock())
+                return connection
+
+            with (
+                patch("tools.market_stream.connect_market_stream", connect),
+                patch("tools.market_stream.time", SimpleNamespace(monotonic=lambda: tick)),
+                patch("tools.market_stream.asyncio", SimpleNamespace(sleep=sleep, wait_for=asyncio.wait_for)),
+            ):
+                await receive_market_stream(target, gateway, **(kwargs | {"started": 100, "deadline": 200}))
 
         def rows(batch: list[str]) -> list[dict]:
             return [{"symbol": s, "currency": "KRW", "timestamp": START.isoformat(),
                      "lastPrice": "1"} for s in batch]
 
-        for retry in (False, True):
+        good = ["ack", "trade"]
+        cases = [
+            ("healthy", good, None), ("sweep_retry", good, None),
+            ("routine_reconnect", good + ["at190", "down"], None),
+            ("routine_replacement", good + ["at190", "replace"], None),
+            ("no_symbols", good + ["none"], None), ("never_ack", [], "ack_timeout"),
+            ("all_rejected", ["reject"], "no_usable_symbols"),
+            ("rejected_recovered", ["reject", "change", "ack", "trade"], None),
+            ("open_failure", good + ["down"], "connection_failed"),
+            ("open_failure_recovered", good + ["down", "ack"], None),
+            ("disconnect", good + ["at185", "down", "down"], "connection_failed"),
+            ("disconnect_recovered", good + ["down", "down", "ack"], None),
+            ("declined", good + ["replace", "fail"], "declaration_failed"),
+            ("declined_none", good + ["replace", "fail", "none"], "declaration_failed"),
+            ("initial_declined_retry", ["fail", "change", "ack", "trade"], None),
+            ("declined_recovered", good + ["replace", "fail", "change", "ack"], None),
+            ("timeout", good + ["replace", "at190"], "ack_timeout"),
+            ("timeout_recovered", good + ["replace", "at190", "ack"], None),
+        ]
+        for age in (19.9, 20, 20.1):
+            cases.append((f"initial_age_{age}", ["cut"], "ack_timeout" if age > 20 else None))
+        for transition, offset in (("replace", 1), ("down", 3)):
+            for age in (19.9, 20, 20.1):
+                cases.append((f"{transition}_{age}", good + [
+                    f"at{200 - age - offset}", transition, "cut",
+                ], "ack_timeout" if age > 20 else None))
+        for case, script, problem in cases:
+            retry = case == "sweep_retry"
             with (
-                self.subTest(retry=retry),
+                self.subTest(case=case),
                 tempfile.TemporaryDirectory() as directory,
                 patch("tools.run_async_live_validation.Settings.load", return_value=settings),
                 patch("tools.run_async_live_validation.read_spec", return_value=b"{}"),
                 patch("tools.run_async_live_validation.DeadlineMarketClient",
                       return_value=self.client),
-                patch("tools.run_async_live_validation.receive_market_stream", request_second_scan),
+                patch("tools.run_async_live_validation.receive_market_stream", scripted_stream),
             ):
                 sequence: list = [rows(symbols[:200]), rows(symbols[200:]), rows(symbols[:200])]
                 if retry:
@@ -448,9 +540,13 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status["price_sweeps"]["last_sweep_outcome"], "cutoff")
                 self.assertEqual(status["price_sweeps"]["replacement_pending"], retry)
                 self.assertEqual(status["checks"]["price_sweep_coverage"], not retry)
-                self.assertFalse(status["checks"]["stream_observed"])
-                self.assertEqual(status["state"], "incomplete")
-                self.assertFalse(comparison["complete"])
+                covered = problem is None and not case.startswith("initial_age_")
+                self.assertEqual(status["stream_coverage_problem"], problem)
+                self.assertEqual(status["checks"]["stream_observed"], covered)
+                self.assertEqual(status["stream_symbols"], 0)
+                self.assertEqual(status["state"], "complete" if covered and not retry else "incomplete")
+                self.assertEqual(comparison["complete"], covered and not retry)
+                self.assertEqual(comparison["stream_coverage_problem"], problem)
 
     async def test_kr_price_publication_keeps_batch_receipts(self) -> None:
         settings = SimpleNamespace(data={"limits": {}})
