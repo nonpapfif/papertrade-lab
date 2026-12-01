@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import fcntl
 import math
-from collections import defaultdict
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -16,9 +15,8 @@ from papertrade.jsonio import atomic_json, read_json
 from tools.adaptive_journal import AdaptiveJournal, JournalError
 from tools.paper_campaign.evidence import compact_rows
 from tools.paper_campaign.schedule_paths import run_status_path
-from tools.paper_market import KR, US
+from tools.paper_market import KR
 from tools.source_identity import file_digest
-from tools.upstream_paper_accounts import reward_risk_profiles
 
 SLOT = "rebound-entry-cost"
 ROLES = ("incumbent", "candidate")
@@ -28,7 +26,6 @@ def decide(
     incumbent: float | None, candidate: float | None, *, complete: bool, traded: bool,
     incumbent_range: tuple[float, float | None] | None = None,
     candidate_range: tuple[float, float | None] | None = None,
-    fill_eligible: bool = True,
 ) -> dict[str, Any]:
     if not complete or candidate is None and candidate_range is None:
         return {"decision": "repair_evidence", "reason": "Incomplete or unmarkable comparison"}
@@ -51,8 +48,6 @@ def decide(
         action, detail = "revise", "No net profit under the recorded fill model."
     elif lo <= 0:
         action, detail = "hold_for_new_hypothesis", "The closing result is inconclusive."
-    elif not fill_eligible:
-        action, detail = "hold_for_new_hypothesis", "US sell-fill eligibility is unverified."
     elif incumbent_low is None:
         action, detail = "hold_for_new_hypothesis", "No comparable incumbent value."
     else:
@@ -86,9 +81,9 @@ def decide(
     }
 
 
-def return_range(market: str, row: dict[str, Any]) -> tuple[float, float | None] | None:
+def return_range(row: dict[str, Any]) -> tuple[float, float | None] | None:
     interval = row.get("closing_liquidation_range") or {}
-    seed = row.get("initial_equity" if market == "KR" else "seed_usd")
+    seed = row.get("initial_equity")
     if interval.get("low") is None or seed is None or _money(seed) <= 0:
         return None
     start = _money(seed)
@@ -101,27 +96,18 @@ def return_range(market: str, row: dict[str, Any]) -> tuple[float, float | None]
 
 
 def account_decision(
-    market: str, a: dict[str, Any], b: dict[str, Any], complete: bool, traded: bool
+    a: dict[str, Any], b: dict[str, Any], complete: bool, traded: bool
 ) -> dict[str, Any]:
     if not complete:
         return decide(None, None, complete=False, traded=traded)
-    us = market == "US"
-    incumbent_usable = not us or (
-        type(a.get("multi_fill_positions")) is int and a["multi_fill_positions"] == 0
-        and a.get("retest_fill_eligible") is True
-    )
     for row in (a, b):
         if (row.get("closing_liquidation_range") or {}).get("ineligible_quote"):
             return decide(None, None, complete=False, traded=traded)
     result = decide(
-        net_return(market, a) if incumbent_usable else None, net_return(market, b),
+        net_return(a), net_return(b),
         complete=True, traded=traded,
-        incumbent_range=return_range(market, a) if incumbent_usable else None,
-        candidate_range=return_range(market, b),
-        fill_eligible=not us or (
-            type(b.get("multi_fill_positions")) is int and b["multi_fill_positions"] == 0
-            and b.get("retest_fill_eligible") is True
-        ),
+        incumbent_range=return_range(a),
+        candidate_range=return_range(b),
     )
     unavailable = (b.get("closing_liquidation_range") or {}).get("reason")
     if result["decision"] == "repair_evidence" and unavailable in {
@@ -131,56 +117,27 @@ def account_decision(
             decision="hold_for_new_hypothesis",
             reason=f"Candidate closing range unavailable ({unavailable}). Gap unavailable.",
         )
-    if us:
-        for role, row in (("Candidate", b), ("Incumbent", a)):
-            count = row.get("multi_fill_positions")
-            if type(count) is int and count > 0:
-                result["reason"] += (
-                    f" {role} had {count} position(s) with multiple sell fills. "
-                    "Displayed liquidity may have been reused."
-                )
-            elif count is None:
-                result["reason"] += f" {role} lacks position-level sell-fill evidence."
-            elif (row.get("closing_liquidation_range") or {}).get("positions") and any(
-                item.get("earlier_sell")
-                for item in row["closing_liquidation_range"]["positions"].values()
-            ):
-                result["reason"] += f" {role} holds shares after a partial sale."
     return result
 
 
-def net_return(market: str, row: dict[str, Any]) -> float | None:
+def net_return(row: dict[str, Any]) -> float | None:
     if (row.get("closing_liquidation_range") or {}).get("point_eligible") is False:
         return None
-    if market == "KR":
-        seed = row.get("initial_equity")
-        equity = row.get("estimated_bid_liquidation_equity")
-        if equity is None and row.get("open_positions") == 0:
-            equity = row.get("equity")
-        if equity is None or seed is None or _money(seed) <= 0:
-            return None
-        pnl = _money(equity) - _money(seed)
-    else:
-        seed = row.get("seed_usd")
-        value = row.get("net_pnl_usd")
-        if seed is None or value is None or _money(seed) <= 0:
-            return None
-        equity = row.get("liquidation_equity_usd")
-        if equity is None and row.get("positions"):
-            return None
-        pnl = _money(value)
-        if equity is not None:
-            pnl = _money(equity) - _money(seed)
+    seed = row.get("initial_equity")
+    equity = row.get("estimated_bid_liquidation_equity")
+    if equity is None and row.get("open_positions") == 0:
+        equity = row.get("equity")
+    if equity is None or seed is None or _money(seed) <= 0:
+        return None
+    pnl = _money(equity) - _money(seed)
     return float(pnl / _money(seed) * 100)
 
 
-def valuation_fields(market: str, account: dict[str, Any]) -> dict[str, Any]:
-    point = net_return(market, account)
+def valuation_fields(account: dict[str, Any]) -> dict[str, Any]:
+    point = net_return(account)
     interval = account.get("closing_liquidation_range") or {}
     if point is None:
         basis = "closing_range" if interval.get("low") is not None else "unavailable"
-    elif market == "US":
-        basis = "net_liquidation_usd"
     elif account.get("estimated_bid_liquidation_equity") is not None:
         basis = "estimated_bid_liquidation_equity"
     else:
@@ -206,9 +163,7 @@ def run_artifact(run: Path, path: Path) -> Path:
     return resolved
 
 
-def result_path_for(run: Path, market: str) -> Path:
-    if market == "US":
-        return run_artifact(run, run / "session" / "comparison.json")
+def result_path_for(run: Path) -> Path:
     schedule = run / "schedule"
     status = read_json(run_artifact(run, schedule / "status.json"))
     restarts = status.get("restarts")
@@ -222,155 +177,6 @@ def _money(value: Any) -> Decimal:
     if not number.is_finite():
         raise ValueError("Invalid realized or marked amount")
     return number
-
-
-def _reward_risk(sizing: dict[str, Any]) -> Decimal:
-    entry = _money(sizing["entry"])
-    stop = _money(sizing["stop"])
-    if entry <= stop:
-        raise ValueError("US fill has an invalid reward/risk basis")
-    return (_money(sizing["target"]) - entry) / (entry - stop)
-
-
-def _us_review(
-    journal_path: Path, plan: dict[str, Any], report: dict[str, Any]
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    thresholds = {role: plan["strategies"][role]["min_reward_risk"] for role in ROLES}
-    profiles = reward_risk_profiles(*[thresholds[role] for role in ROLES])
-    names = dict(zip(ROLES, profiles, strict=True))
-    symbols: dict[str, dict[str, Any]] = {role: {} for role in ROLES}
-    blocked: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    with AdaptiveJournal.read_completed(journal_path, report["chain_sha256"]) as journal:
-        identity = journal.identity
-        if (
-            identity["day"] != plan["day"]
-            or identity["min_reward_risk_by_profile"] != profiles
-            or journal.evidence()
-            != {key: report[key] for key in ("records", "cursor", "chain_sha256")}
-        ):
-            raise ValueError("US journal does not match the frozen comparison")
-        for event in journal.events():
-            for role, profile in names.items():
-                for trade in event["outputs"].get("accounts", {}).get(profile, []):
-                    kind, status = trade["kind"], trade["status"]
-                    sizing = trade.get("sizing", {})
-                    fill = (
-                        kind in {"entry_confirmation", "exit_confirmation"} and status == "filled"
-                    )
-                    refusal = sizing.get("refusal")
-                    threshold_refusal = (
-                        role == "candidate"
-                        and kind in {"entry_decision", "entry_confirmation"}
-                        and status in {"blocked", "cancelled"}
-                        and isinstance(refusal, str)
-                        and refusal.startswith("reward:risk ")
-                        and "is under your minimum 2," in refusal
-                    )
-                    if not fill and not threshold_refusal:
-                        continue
-                    symbol = trade["symbol"]
-                    row = {
-                        "event": event["index"],
-                        "completed_at": event.get("completed_at"),
-                        **{
-                            key: trade[key]
-                            for key in (
-                                "kind",
-                                "status",
-                                "quantity",
-                                "price",
-                                "reason",
-                                "realized_usd",
-                                "remaining",
-                                "quote_source",
-                                "quote_received",
-                            )
-                            if key in trade
-                        },
-                    }
-                    if sizing:
-                        row["sizing"] = {
-                            key: sizing[key]
-                            for key in (
-                                "entry_plan",
-                                "entry",
-                                "target",
-                                "stop",
-                                "reward_risk",
-                                "refusal",
-                            )
-                            if key in sizing
-                        }
-                    if threshold_refusal:
-                        blocked[symbol].append(row)
-                        continue
-                    fills = symbols[role].setdefault(symbol, {"entries": [], "exits": []})
-                    fills["entries" if kind == "entry_confirmation" else "exits"].append(row)
-    accounts = {
-        role: {**report["accounts"][profile], "symbols": symbols[role]}
-        for role, profile in names.items()
-    }
-    for account in accounts.values():
-        realized = []
-        entry_count = exit_count = closed_positions = 0
-        for details in account["symbols"].values():
-            entry_count += len(details["entries"])
-            exit_count += len(details["exits"])
-            closed_positions += sum(fill["remaining"] == 0 for fill in details["exits"])
-            amounts = [_money(fill["realized_usd"]) for fill in details["exits"]]
-            realized.extend(amounts)
-            details["realized_usd"] = str(sum(amounts, Decimal(0)))
-            details["loss_fills"] = [
-                fill["event"]
-                for fill, amount in zip(details["exits"], amounts, strict=True)
-                if amount < 0
-            ]
-        account["closed_positions"] = closed_positions
-        if "multi_fill_positions" in account or "retest_fill_eligible" in account:
-            multi = sum(len(details["exits"]) > 1 for details in account["symbols"].values())
-            if (type(account.get("multi_fill_positions")) is not int
-                    or account["multi_fill_positions"] != multi
-                    or account.get("retest_fill_eligible") is not (multi == 0)):
-                raise ValueError("US sell-fill evidence does not reconcile with the journal")
-        counts = account["counts"]
-        if (
-            entry_count != counts.get("entry_confirmation:filled", 0)
-            or exit_count != counts.get("exit_confirmation:filled", 0)
-            or abs(sum(realized, Decimal(0)) - _money(account["realized_usd"])) > Decimal("1e-12")
-        ):
-            raise ValueError("US journal fills do not reconcile with terminal account metrics")
-    supported = []
-    for symbol, fills in symbols["incumbent"].items():
-        position: dict[str, Any] | None = None
-        exits: list[dict[str, Any]] = []
-        for fill in sorted(fills["entries"] + fills["exits"], key=lambda row: row["event"]):
-            if fill["kind"] == "entry_confirmation":
-                position, exits = fill, []
-                continue
-            exits.append(fill)
-            if position is None or fill["remaining"] != 0:
-                continue
-            sizing = position["sizing"]
-            profit = sum((_money(row["realized_usd"]) for row in exits), Decimal(0))
-            if profit > 0 and Decimal("1.5") <= _reward_risk(sizing) < 2:
-                for refusal in blocked.get(symbol, ()):
-                    if refusal["event"] == position["event"] and all(
-                        refusal["sizing"][key] == sizing[key]
-                        for key in ("entry_plan", "entry", "target", "stop")
-                    ):
-                        supported.append(
-                            {
-                                "symbol": symbol,
-                                "entry_event": position["event"],
-                                "refusal_event": refusal["event"],
-                                "candidate_refusal": refusal,
-                                "exit_events": [exit_fill["event"] for exit_fill in exits],
-                                "observed_net_realized_usd": str(profit),
-                                "observed_reward_risk": str(_reward_risk(sizing)),
-                            }
-                        )
-            position = None
-    return accounts, supported
 
 
 def _kr_review(
@@ -435,15 +241,14 @@ def _kr_review(
 
 
 def _recommend(
-    market: str, strategies: dict[str, Any], review: dict[str, Any], complete: bool
+    review: dict[str, Any], complete: bool
 ) -> tuple[str, str]:
     if not complete:
         return "repair_evidence", "Repair the incomplete or unmarkable paired comparison."
     accounts = review["accounts"]
-    key = "closed" if market == "KR" else "closed_positions"
     result = account_decision(
-        market, accounts.get("incumbent", {}), accounts.get("candidate", {}), complete,
-        accounts.get("candidate", {}).get(key, 0) > 0,
+        accounts.get("incumbent", {}), accounts.get("candidate", {}), complete,
+        accounts.get("candidate", {}).get("closed", 0) > 0,
     )
     return result["decision"], result["reason"]
 
@@ -475,54 +280,31 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             decision["day"],
         ) != (market, plan["day"]):
             raise ValueError("Terminal decision does not match its frozen market plan")
-        result_path = result_path_for(run, market)
+        result_path = result_path_for(run)
         artifacts["result"] = _artifact(result_path, run)
         if decision["result_sha256"] != artifacts["result"]["sha256"]:
             raise ValueError("Terminal result digest does not match its decision")
         report = read_json(result_path)
         review["terminal_state"] = report["state"]
-        journal = (
-            result_path.with_name("journal.sqlite3")
-            if market == "US"
-            else run / "schedule" / "journal.sqlite3"
-        )
+        journal = run / "schedule" / "journal.sqlite3"
         if journal.is_file():
             artifacts["journal"] = _artifact(journal, run)
-        if market == "KR":
-            accounts, limitations, journal_complete = _kr_review(report, journal)
-            review.update(accounts=accounts, limitations=limitations)
-            a, b = (accounts[role] for role in ROLES)
-            complete = (
-                journal_complete
-                and report.get("state") == "complete"
-                and report["shared_feed"]["complete"] is True
-                and a["initial_equity"] == b["initial_equity"] == plan["capital"]
-                and bool(a["input_sha256"])
-                and a["input_sha256"] == b["input_sha256"]
-                and a["comparison_eligible"]
-                and b["comparison_eligible"]
-                and len(report["shared_slots"]) == 1
-            )
-        else:
-            review["limitations"] = report.get("limitations", []).copy()
-            profiles = reward_risk_profiles(
-                plan["strategies"]["incumbent"]["min_reward_risk"],
-                plan["strategies"]["candidate"]["min_reward_risk"],
-            )
-            review["accounts"] = {
-                role: report["accounts"].get(profile, {})
-                for role, profile in zip(ROLES, profiles, strict=True)
-            }
-            accounts, supported = _us_review(journal, plan, report)
-            review.update(accounts=accounts, supported_threshold_observations=supported)
-            a, b = (accounts[role] for role in ROLES)
-            complete = (
-                report["state"] == "closed"
-                and report["comparison_quality"] == "observed"
-                and _money(a["seed_usd"]) == _money(b["seed_usd"]) == _money(plan["capital"])
-            )
+        accounts, limitations, journal_complete = _kr_review(report, journal)
+        review.update(accounts=accounts, limitations=limitations)
+        a, b = (accounts[role] for role in ROLES)
+        complete = (
+            journal_complete
+            and report.get("state") == "complete"
+            and report["shared_feed"]["complete"] is True
+            and a["initial_equity"] == b["initial_equity"] == plan["capital"]
+            and bool(a["input_sha256"])
+            and a["input_sha256"] == b["input_sha256"]
+            and a["comparison_eligible"]
+            and b["comparison_eligible"]
+            and len(report["shared_slots"]) == 1
+        )
         for row in (a, b):
-            row.update(valuation_fields(market, row))
+            row.update(valuation_fields(row))
         review["return_basis"] = "Estimated liquidation after costs"
         complete = (
             complete
@@ -530,7 +312,7 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         )
         if complete:
             verdict = account_decision(
-                market, a, b, complete, b["closed" if market == "KR" else "closed_positions"] > 0
+                a, b, complete, b["closed"] > 0
             )
             review.update(verdict)
             complete = verdict["decision"] != "repair_evidence"
@@ -554,7 +336,9 @@ def _phase(output: Path, phase: str) -> None:
 def _next_window(
     run: Path, plan: dict[str, Any], next_day: str, calendar: dict[str, Any] | None
 ) -> tuple[datetime, datetime, dict[str, Any]]:
-    market = KR if plan["market"] == "KR" else US
+    if plan["market"] != "KR":
+        raise ValueError("Paired review supports KR only")
+    market = KR
     prior_calendar = read_json(run / "calendar.json")
     next_business_day = prior_calendar["nextBusinessDay"]
     if (
@@ -577,12 +361,16 @@ def write_handoff(
     calendar: dict[str, Any] | None = None,
 ) -> bool:
     """Write the post-session review and return whether the frozen plan can run."""
+    plan = read_json(run / "plan.json")
+    if plan["market"] != "KR":
+        raise ValueError("Paired review supports KR only")
     output = run if output_dir is None else output_dir
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (output / "handoff.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if read_json(run / "plan.json") != plan:
+            raise ValueError("Previous plan changed before the handoff lock was acquired")
         next_path = output / "next_plan.json"
-        plan = read_json(run / "plan.json")
         if next_path.exists():
             existing = read_json(next_path)
             if (
@@ -614,7 +402,7 @@ def write_handoff(
             review["limitations"].append(str(error))
             complete = False
         strategies = plan["strategies"].copy()
-        action, reason = _recommend(plan["market"], strategies, review, complete)
+        action, reason = _recommend(review, complete)
         saved = review["saved_decision"]
         review["recomputed_decision"] = action
         if saved != action:
@@ -644,11 +432,6 @@ def write_handoff(
                 observed = review["previous_artifacts"].get(name)
                 if observed and file_digest(archive) != observed["sha256"]:
                     raise ValueError(f"Prior {name} changed during review")
-        if executable and plan["market"] == "US":
-            copied = output / "prior-result.json"
-            copyfile(result_path_for(run, "US"), copied)
-            if file_digest(copied) != review["previous_artifacts"]["result"]["sha256"]:
-                raise ValueError("US terminal report changed during review")
         prior_decision = output / "prior-decision.json"
         atomic_json(
             next_path,
@@ -689,6 +472,8 @@ def _linked(path: Path, link: dict[str, str], name: str) -> Path:
 
 def load_next_plan(path: Path, market: str, day: str) -> dict[str, Any]:
     plan = read_json(path)
+    if market != "KR" or plan["market"] != "KR":
+        raise ValueError("Paired review supports KR only")
     if (plan["market"], plan["day"]) != (market, day) or plan["executable"] is not True:
         raise ValueError("Next-session plan is blocked or intended for another market/date")
     if plan["action"] != "retest":
@@ -716,40 +501,14 @@ def load_next_plan(path: Path, market: str, day: str) -> dict[str, Any]:
         or review["action"] != plan["action"]
     ):
         raise ValueError("Next-session plan does not reconcile with its evidence")
-    if market == "US":
-        saved = path.with_name("prior-result.json")
-        if not saved.is_file() or file_digest(saved) != decision["result_sha256"]:
-            raise ValueError("Stale executable US plan lacks its verified terminal report")
-        report = read_json(saved)
-        if report.get("state") != "closed" or report.get("comparison_quality") != "observed":
-            raise ValueError("US terminal report is incomplete")
-        profiles = reward_risk_profiles(
-            prior["strategies"]["incumbent"]["min_reward_risk"],
-            prior["strategies"]["candidate"]["min_reward_risk"],
-        )
-        for role, profile in zip(ROLES, profiles, strict=True):
-            source = report["accounts"][profile]
-            account = review["accounts"][role]
-            if _money(source["seed_usd"]) != _money(prior["capital"]):
-                raise ValueError("US terminal account does not match the frozen capital")
-            for field in (
-                "multi_fill_positions", "retest_fill_eligible", "closing_liquidation_range",
-                "net_pnl_usd", "liquidation_equity_usd", "seed_usd", "counts", "positions",
-            ):
-                if account.get(field) != source.get(field):
-                    raise ValueError("US review differs from its verified terminal report")
-            if account["closed_positions"] != (
-                source["counts"].get("entry_confirmation:filled", 0) - len(source["positions"])
-            ):
-                raise ValueError("US completed positions differ from the verified report")
     strategies = prior["strategies"].copy()
-    action, _ = _recommend(market, strategies, review, True)
+    action, _ = _recommend(review, True)
     if action != "retest":
         raise ValueError(f"Stale executable plan: the net liquidation rule requires {action}")
     if plan["strategies"] != strategies:
         raise ValueError("Next-session strategy settings do not match the reviewed decision")
     start, end = (datetime.fromisoformat(plan[field]) for field in ("start", "end"))
-    venue = KR if market == "KR" else US
+    venue = KR
     if (start, end) != venue.session(read_json(calendar_path), day):
         raise ValueError("Next-session plan has an invalid market window")
     plan["previous_decision"]["path"] = str(decision_path.resolve())
