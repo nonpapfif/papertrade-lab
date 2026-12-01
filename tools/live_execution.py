@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -92,7 +93,7 @@ class ExecutionContext:
 
 EXECUTION_LIQUIDITY_VERSION = 1
 Depth = dict[float, tuple[int, int]]
-SideState = tuple[datetime, Depth]
+SideState = tuple[datetime, Depth, bytes]
 
 
 @dataclass
@@ -140,6 +141,10 @@ class ExecutionBook(Book):
     def __setstate__(self, saved: tuple[dict[str, Any], dict[str, Any]]) -> None:
         state, slots = saved
         if "liquidity" not in state or "depth_used" in state or "depth_at" in state:
+            raise ValueError("Legacy liquidity checkpoint requires the executed historical commit")
+        if any(
+            len(side) != 3 for sides in state["liquidity"].values() for side in sides.values()
+        ):
             raise ValueError("Legacy liquidity checkpoint requires the executed historical commit")
         vars(self).update(state)
         for name, value in slots.items():
@@ -247,7 +252,7 @@ class ExecutionBook(Book):
 
     def _depth(
         self, symbol: int, side: str, snapshot: dict[str, Any], at: str, received: str | None
-    ) -> SideState:
+    ) -> tuple[SideState, dict[float, int]]:
         source = datetime.fromisoformat(snapshot["timestamp"])
         age = (datetime.fromisoformat(at) - source).total_seconds()
         if age < 0 or received is not None and source > datetime.fromisoformat(received):
@@ -275,21 +280,24 @@ class ExecutionBook(Book):
             whole = math.floor(volume)
             if whole:
                 displayed[price] = displayed.get(price, 0) + whole
+        fingerprint = hashlib.sha256(repr(sorted(displayed.items())).encode("ascii")).digest()
         if previous and source == previous[0]:
-            if displayed != {key: value[0] for key, value in old.items()}:
+            if fingerprint != previous[2]:
                 raise ValueError("quote_conflict")
-            return previous
-        depth = {}
-        for key, quantity in displayed.items():
-            prior, left = old.get(key, (0, 0))
-            depth[key] = quantity, min(quantity, left + max(0, quantity - prior))
-        return source, depth
+            return previous, displayed
+        depleted = {}
+        for price, (prior, left) in old.items():
+            quantity = displayed.get(price, 0)
+            available = left + max(0, quantity - prior)
+            if available < quantity:
+                depleted[price] = quantity, available
+        return (source, depleted, fingerprint), displayed
 
     def _observed_side(
         self, symbol: int, side: str, snapshot: dict[str, Any], at: str, received: str | None
     ) -> SideState | None:
         try:
-            return self._depth(symbol, side, snapshot, at, received)
+            return self._depth(symbol, side, snapshot, at, received)[0]
         except (KeyError, TypeError, ValueError, OverflowError):
             return None
 
@@ -298,10 +306,13 @@ class ExecutionBook(Book):
     ) -> None:
         if self.context.probing or self.training_proxy or self.context.mode != "quotes":
             return
+        sides = self.liquidity.get(symbol, {}).copy()
         for side in ("BUY", "SELL"):
             observed = self._observed_side(symbol, side, snapshot, at, received)
             if observed is not None:
-                self.liquidity.setdefault(symbol, {})[side] = observed
+                sides[side] = observed
+        if sides:
+            self.liquidity[symbol] = sides
 
     def observe_frame(self, frame: dict[str, Any]) -> None:
         for field_name, at in (
@@ -350,12 +361,13 @@ class ExecutionBook(Book):
         else:
             try:
                 source = snapshot["timestamp"]
-                state = self._depth(
+                state, displayed = self._depth(
                     symbol, side, snapshot, at,
                     frame.get("confirmation_received_at", {}).get(symbol)
                 )
                 levels = sorted(
-                    ((price, left) for price, (_, left) in state[1].items() if left),
+                    ((price, left) for price, quantity in displayed.items()
+                     if (left := state[1].get(price, (quantity, quantity))[1])),
                     reverse=side == "SELL",
                 )
                 if levels:
@@ -396,12 +408,12 @@ class ExecutionBook(Book):
         levels, source, state = view
         if partial:
             quantity = min(quantity, sum(volume for _, volume in levels))
-        updated = (state[0], state[1].copy()) if consume and state is not None else None
+        updated = (state[0], state[1].copy(), state[2]) if consume and state is not None else None
         remaining, notional = quantity, 0.0
         for price, volume in levels:
             take = min(remaining, volume)
             if updated is not None:
-                updated[1][price] = updated[1][price][0], volume - take
+                updated[1][price] = updated[1].get(price, (volume, volume))[0], volume - take
             notional += take * price
             remaining -= take
             if remaining == 0:
@@ -648,7 +660,7 @@ class ExecutionBook(Book):
                 else None
             )
         if plan.remaining:
-            self.liquidity.setdefault(symbol, {}).update(plan.remaining)
+            self.liquidity[symbol] = {**self.liquidity.get(symbol, {}), **plan.remaining}
         if entry:
             requested = max(count, self.entry_requested.pop(symbol, count))
         self._attempt(symbol, side, requested, count)

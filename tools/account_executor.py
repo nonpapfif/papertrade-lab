@@ -19,6 +19,7 @@ from typing import Any, Literal, cast
 
 from tools.async_layered_paper import AsyncLayeredPaper, Intent
 from tools.layered_paper import Feature
+from tools.live_execution import SideState
 from tools.runtime_audit import RuntimeAudit, RuntimeAuditError
 from tools.search_portfolios import Position
 
@@ -160,6 +161,41 @@ class _Command:
     options: tuple[str, str, str, int]
 
 
+def _valid_liquidity(state: Any) -> bool:
+    return (
+        isinstance(state, dict) and bool(state) and state.keys() <= {"BUY", "SELL"}
+        and all(
+            isinstance(side, tuple) and len(side) == 3
+            and isinstance(side[0], datetime) and side[0].tzinfo is not None
+            and isinstance(side[2], bytes) and len(side[2]) == 32
+            and isinstance(side[1], dict) and all(
+                _finite_amount(price) and price > 0 and isinstance(pair, tuple)
+                and len(pair) == 2 and all(type(v) is int for v in pair)
+                and 0 <= pair[1] < pair[0] for price, pair in side[1].items()
+            )
+            for side in state.values()
+        )
+    )
+
+
+LiquidityDelta = dict[int, dict[str, SideState] | None]
+
+
+def _liquidity_before(account: AsyncLayeredPaper, action: AccountAction) -> LiquidityDelta:
+    # An action can expire other pending intents as well as update its own symbol.
+    symbols = set(account.pending)
+    if isinstance(action.payload, dict):
+        symbols.add(action.payload["symbol"])
+    return {symbol: account.book.liquidity.get(symbol) for symbol in symbols}
+
+
+def _liquidity_delta(account: AsyncLayeredPaper, before: LiquidityDelta) -> LiquidityDelta:
+    return {
+        symbol: current for symbol, prior in before.items()
+        if (current := account.book.liquidity.get(symbol)) != prior
+    }
+
+
 @dataclass(frozen=True)
 class _Patch:
     account: dict[str, Any]
@@ -179,13 +215,15 @@ class _Patch:
         action: AccountAction,
         account_offsets: dict[str, int],
         book_offsets: dict[str, int],
+        liquidity: LiquidityDelta,
     ) -> _Patch:
         payload = action.payload
         symbol = payload["symbol"] if isinstance(payload, dict) else None
         event_id = payload["id"] if isinstance(payload, dict) else None
         return cls(
             {key: value for key, value in vars(account).items() if key not in ACCOUNT_EXCLUDED},
-            {key: getattr(account.book, key) for key in _book_fields(account)},
+            {key: liquidity if key == "liquidity" else getattr(account.book, key)
+             for key in _book_fields(account)},
             {key: value for key, value in vars(account.context).items() if key != "market"},
             symbol,
             {
@@ -226,9 +264,33 @@ class _Patch:
             or type(self.processed) is not bool
         ):
             raise AccountProtocolError("Malformed account state patch")
-        self._check_values(account)
+        self._check_values(account, action)
 
-    def _check_values(self, account: AsyncLayeredPaper) -> None:
+    def _valid_deletion(
+        self, symbol: int, account: AsyncLayeredPaper, action: AccountAction
+    ) -> bool:
+        prior = account.book.liquidity.get(symbol)
+        if not prior or symbol in self.account["pending"] or symbol in self.book["positions"]:
+            return False
+        if symbol != self.symbol and symbol not in account.pending:
+            return False
+        for side, (_, depleted, _) in prior.items():
+            if not depleted:
+                continue
+            event = action.payload
+            if (
+                symbol != self.symbol or not isinstance(event, dict) or not self.processed
+                or self.symbol_values.get("_books") != event["book"]
+            ):
+                return False
+            observed = account.book._observed_side(
+                symbol, side, event["book"], event["received_at"], event.get("source_received_at")
+            )
+            if observed is None or observed[1]:
+                return False
+        return True
+
+    def _check_values(self, account: AsyncLayeredPaper, action: AccountAction) -> None:
         pending, owners = self.account["pending"], self.account["owners"]
         versions = self.account["owner_policy_versions"]
         positions = self.book["positions"]
@@ -261,17 +323,9 @@ class _Patch:
             )
             or not isinstance(depth, dict)
             or not all(
-                type(symbol) is int and isinstance(state, dict)
-                and bool(state) and state.keys() <= {"BUY", "SELL"} and all(
-                    isinstance(observation, tuple) and len(observation) == 2
-                    and isinstance(observation[0], datetime) and observation[0].tzinfo is not None
-                    and isinstance(observation[1], dict) and all(
-                        _finite_amount(price) and price > 0 and isinstance(pair, tuple)
-                        and len(pair) == 2 and all(type(value) is int for value in pair)
-                        and 0 <= pair[1] <= pair[0]
-                        for price, pair in observation[1].items()
-                    )
-                    for observation in state.values()
+                type(symbol) is int and (
+                    self._valid_deletion(symbol, account, action) if state is None
+                    else symbol == self.symbol and _valid_liquidity(state)
                 )
                 for symbol, state in depth.items()
             )
@@ -346,7 +400,14 @@ class _Patch:
     def apply(self, account: AsyncLayeredPaper) -> None:
         vars(account).update(self.account)
         for key, value in self.book.items():
-            setattr(account.book, key, value)
+            if key == "liquidity":
+                for symbol, state in value.items():
+                    if state is None:
+                        account.book.liquidity.pop(symbol, None)
+                    else:
+                        account.book.liquidity[symbol] = state
+            else:
+                setattr(account.book, key, value)
         account.book.position_net_usd = account.book.position_net
         vars(account.context).update(self.context)
         if self.symbol is not None:
@@ -451,6 +512,7 @@ async def _evaluate(account: AsyncLayeredPaper, command: _Command) -> AccountRes
     started_ns, cpu_start = time.perf_counter_ns(), time.process_time_ns()
     payload = action.payload
     previous = None
+    liquidity = _liquidity_before(account, action)
     if action.kind == "book" and isinstance(payload, dict):
         previous = account._books.get(payload["symbol"])
         await account.submit(payload)
@@ -460,7 +522,9 @@ async def _evaluate(account: AsyncLayeredPaper, command: _Command) -> AccountRes
         await account.cancel_pending(payload)
     else:
         raise AccountProtocolError("Malformed account action")
-    patch = _Patch.capture(account, action, account_offsets, book_offsets)
+    patch = _Patch.capture(
+        account, action, account_offsets, book_offsets, _liquidity_delta(account, liquidity)
+    )
     accepted_mark = patch.accepted_mark(action, previous)
     cpu_ns = time.process_time_ns() - cpu_start
     return AccountResult(
@@ -786,7 +850,10 @@ class AccountExecutor:
                 account_offsets = _offsets(account, ACCOUNT_HISTORY)
                 book_offsets = _offsets(account.book, BOOK_HISTORY)
                 self._rollback[name] = (
-                    _Patch.capture(account, actions[name], account_offsets, book_offsets),
+                    _Patch.capture(
+                        account, actions[name], account_offsets, book_offsets,
+                        {s: account.book.liquidity.get(s) for s in result.patch.book["liquidity"]},
+                    ),
                     account_offsets,
                     book_offsets,
                 )
