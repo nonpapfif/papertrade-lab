@@ -56,7 +56,7 @@ class ConstrainedUsTests(unittest.IsolatedAsyncioTestCase):
 
     async def publish(self, at: datetime, kind: str, payload: Any) -> None:
         with patch("tools.run_async_live_validation.now", return_value=at.isoformat()):
-            self.runtime.publish(kind, payload)
+            self.runtime.publish(kind, payload, received=at.isoformat())
             await asyncio.wait_for(self.runtime.queue.join(), 1)
             if self.consumer.done():
                 self.consumer.result()

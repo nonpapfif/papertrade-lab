@@ -323,5 +323,6 @@ Each worker action sends changed liquidity entries and explicit deletions. Only 
 symbol and symbols with pending intents can change during an action. Rollback saves the
 pre-action values for the transmitted keys. A bootstrapped worker receives the committed mirror.
 
-The journal identity records execution contract version 2 in `execution_liquidity_version`.
+The journal identity records execution contract version 3, including the wall-receipt
+confirmation delay, in `execution_liquidity_version`.
 Ordinary resume requires the matching version and source identity. Replay historical fills under their executed historical commits.

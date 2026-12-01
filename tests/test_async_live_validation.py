@@ -174,7 +174,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rest_delay_does_not_block_market_consumer(self) -> None:
         pending = asyncio.create_task(asyncio.to_thread(time.sleep, 0.15))
-        self.runtime.publish("book", ("A", self.book(self.at)))
+        self.runtime.publish("book", ("A", self.book(self.at)), received=self.at.isoformat())
         await self.drain()
         self.assertEqual(self.runtime.counts["book_events"], 1)
         self.assertFalse(pending.done())
@@ -189,7 +189,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                         0.01, 0.02, 9, 9, 0.8)
         with patch("tools.run_async_live_validation.now", return_value=start):
             runtime.publish("selection", ["A"])
-            runtime.publish("book", ("A", self.book(self.at)))
+            runtime.publish("book", ("A", self.book(self.at)), received=self.at.isoformat())
             await self.drain()
         before = runtime.checkpoint()
         deliveries = runtime.book_delivered.copy()
@@ -198,7 +198,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         source = cutoff - timedelta(microseconds=1)
         for when in (cutoff, cutoff + timedelta(seconds=1)):
             with patch("tools.run_async_live_validation.now", return_value=when.isoformat()):
-                runtime.publish("book", ("A", self.book(source)))
+                runtime.publish("book", ("A", self.book(source)), received=when.isoformat())
                 await self.drain()
         self.assertEqual(runtime.counts["after_experiment_cutoff"], 2)
         self.assertEqual(runtime.checkpoint(), before)
@@ -208,8 +208,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.status(cutoff.isoformat())["paper"]["pending_intents"], 1)
 
     async def test_late_rest_snapshot_does_not_overwrite_newer_stream_book(self) -> None:
-        self.runtime.publish("book", ("A", self.book(self.at)))
-        self.runtime.publish("book", ("A", self.book(self.at - timedelta(seconds=1), 9)))
+        self.runtime.publish("book", ("A", self.book(self.at)), received=self.at.isoformat())
+        older = self.book(self.at - timedelta(seconds=1), 9)
+        self.runtime.publish("book", ("A", older), received=self.at.isoformat())
         await self.drain()
         self.assertEqual(self.runtime.books["A"]["asks"][0]["price"], "10")
         self.assertEqual(self.runtime.counts["old_snapshot_ignored"], 1)
@@ -221,7 +222,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r = self.runtime
         r.features["A"] = Feature(r.identifier("A"), 10, at, at, 0.01, 0.02, 9, 9, 0.8)
         r.publish("selection", ["A"])
-        r.publish("book", ("A", self.book(self.at)))
+        r.publish("book", ("A", self.book(self.at)), received=self.at.isoformat())
         await self.drain()
         self.assertEqual(len(r.account.pending), 1)
         r.publish("selection", ["B"])
@@ -229,9 +230,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("A", r.desired)
         later = self.at + timedelta(seconds=2)
         with patch("tools.run_async_live_validation.now", return_value=later.isoformat()):
-            r.publish("book", ("A", self.book(later)))
+            r.publish("book", ("A", self.book(later)), received=later.isoformat())
             await self.drain()
-            r.publish("book", ("A", self.book(later)))
+            r.publish("book", ("A", self.book(later)), received=later.isoformat())
             await self.drain()
         self.assertEqual(r.account.book.opened, 1)
         self.assertEqual(len(r.account.book.order_attempts), 1)
@@ -240,7 +241,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_delayed_feature_cannot_be_used_before_it_is_published(self) -> None:
         r = self.runtime
         r.publish("selection", ["A"])
-        r.publish("book", ("A", self.book(self.at)))
+        r.publish("book", ("A", self.book(self.at)), received=self.at.isoformat())
         await self.drain()
         self.assertEqual(r.account.intents, [])
         self.assertEqual(r.counts["unusable_features"], 1)
@@ -359,7 +360,7 @@ class ComparisonTests(RuntimeTests):
     async def publish_at(self, offset: float, kind: str, payload: Any) -> None:
         at = (self.at + timedelta(seconds=offset)).isoformat()
         with patch("tools.run_async_live_validation.now", return_value=at):
-            self.runtime.publish(kind, payload)
+            self.runtime.publish(kind, payload, received=at)
             await self.drain()
 
     async def test_rest_rate_limit_wait_preserves_paired_book_delivery(self) -> None:
@@ -490,7 +491,7 @@ class ComparisonTests(RuntimeTests):
         await self.publish_at(0, "selection", ["A"])
         book = self.book(self.at)
         with patch("tools.run_async_live_validation.now", return_value=self.at.isoformat()):
-            r.publish("book", ("A", book))
+            r.publish("book", ("A", book), received=self.at.isoformat())
             book["asks"][0]["price"] = "500"
             await self.drain()
         self.assertTrue(all(a.intents[0].limit == 10 for a in r.accounts.values()))

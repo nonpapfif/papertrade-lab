@@ -76,11 +76,28 @@ quote-age threshold, including equivalent timestamps in different timezones. A f
 
 ### Receipt delay in recorded confirmations
 
-The documented delay starts at the intent decision and ends when a later quote is received.
-The shared Runtime passes processing time as the account event's received_at. It records
-publication time separately and omits source_received_at, so the account checks processing
-time. Queueing can therefore permit an earlier receipt to confirm. Version 2 retains that
-behavior.
+Version 3 checks the same quote's local wall receipt against the intent's wall decision time.
+A difference exactly equal to the configured delay passes. A smaller difference leaves the
+intent pending until its normal expiry or another eligible quote. An otherwise valid early
+book can still update marks and displayed liquidity. The source must be after the decision
+and no later than receipt. Processing must be at or after receipt, within the quote age limit.
+
+The stream stamps the frame after the WebSocket library returns it. Earlier arrival in the
+library or operating system is unobservable. REST stamps the completed response before
+dispatch. A gateway cache hit retains its original stamp and does not publish a new book.
+Runtime carries that same stamp as `source_received_at` in account submissions and the
+common delivery digest. The account event's `received_at` remains the processing time.
+A direct synchronous producer using a single timestamp supplies the original receipt there.
+
+This comparison measures the recorded host wall-clock difference. Forward and backward
+steps remain possible, including across restart. A five-second forward step can pass the
+one-second check even when less than a second passed in real time. Receipts of filtered
+frames do not participate in execution. Queued transport deliveries can arrive out of
+receipt order. Source ordering and processing-clock protections continue to apply.
+These records alone cannot establish physical elapsed time or broker latency.
+
+Version 2 used processing time in the live account path. Its queue wait could let a quote
+received too early confirm an intent.
 
 In the kr-1123 journal, candidate SELL sequence 412305 filled 42 shares. The quote arrived
 0.999638 seconds after the decision and was processed after 1.000104 seconds. Two candidate
@@ -94,3 +111,9 @@ contained 188 incumbent and 64 candidate expiries.
 Those counts apply only to kr-1123. Deferring a fill could change later account state.
 The recorded verdict remains revise. The recorded result does not establish compliance
 with the documented receipt delay.
+
+Stream replay reads the outer frame receipt from the recorded collector. The manifest must
+identify a known revision of the historical `validate_toss_stream.py` collector. Its loop
+stamped each message after WebSocket receive and JSON decoding. Fields inside provider data
+cannot override that stamp. The recorded source hash identifies the collector claimed by the
+manifest. It does not independently authenticate the recording or the host clock.

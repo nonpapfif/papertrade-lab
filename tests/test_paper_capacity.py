@@ -201,6 +201,24 @@ class CapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(measured["observed_seconds"], 2)
         self.assertGreater(measured["processing_seconds"], 0)
 
+    async def test_legacy_journal_timing_is_usable_for_load_only(self) -> None:
+        identity = {"market": "US", "currency": "USD", "profile": "broker-constrained",
+                    "execution_liquidity_version": 1}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.sqlite3"
+            with AdaptiveJournal.open(path, identity, resume=False) as journal:
+                for row in actionable_feed():
+                    journal.append(row)
+                journal.complete()
+            rows, digest = workload(path, 10, "US")
+        with patch("tools.paper_capacity.strategies", return_value=strategies()[:1]):
+            report = await CapacityBenchmark("US", 1000, 10).run(rows, digest, "a" * 64)
+        self.assertEqual(report["max_slots"], assess(report["measurements"], 10))
+        self.assertIn(
+            "Legacy journal queue times simulate load only; decisions, fills and valuations "
+            "are not execution or receipt-contract evidence.", report["limits"]
+        )
+
     async def test_no_valid_features_or_no_accepted_books_yields_no_capacity(self) -> None:
         benchmark = CapacityBenchmark("US", 1000, 1)
         rows = [row for row in actionable_feed() if row["kind"] != "feature"]

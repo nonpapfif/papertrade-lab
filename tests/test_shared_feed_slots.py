@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import pickle
 import tempfile
 import time
 import unittest
@@ -201,6 +202,72 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
             ),
             offset,
         )
+
+    async def test_publish_refuses_invalid_book_receipts_without_changing_state(self) -> None:
+        await self.seed()
+        await self.command(add("one", 100))
+        await self.book("A", 1)
+        run = self.slots.slots["one"].runtime
+        at = (START + timedelta(seconds=1)).isoformat()
+
+        def snapshot() -> tuple[Any, ...]:
+            return (
+                self.slots.sequence, self.slots.queue.qsize(), self.slots.max_queue,
+                self.slots.status(at), run.counts.copy(), run.book_delivered.copy(),
+                run.checkpoint(), pickle.dumps(run.accounts),
+                read_status(self.path), list(self.journal.events()),
+            )
+
+        before = snapshot()
+        for args, message in (
+            ({}, "Book publication requires its observation receipt"),
+            ({"received": "malformed"}, "Invalid isoformat string: 'malformed'"),
+            ({"received": "2026-11-04T15:00:01"}, "Timestamp requires timezone"),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError) as caught:
+                    self.slots.publish("book", ("A", run.books["A"]), **args)
+                self.assertEqual(str(caught.exception), message)
+                self.assertEqual(snapshot(), before)
+
+    async def test_publish_preserves_book_receipt_through_paired_dispatch(self) -> None:
+        await self.seed()
+        await self.command(add("one", 100))
+        await self.book("A", 1)
+        run = self.slots.slots["one"].runtime
+        receipt = (START + timedelta(seconds=2)).isoformat()
+        processing = (START + timedelta(seconds=3)).isoformat()
+        book = {**run.books["A"], "timestamp": receipt}
+        with (
+            patch("tools.shared_feed_slots.now", return_value=processing),
+            patch.object(run, "_apply_accounts", wraps=run._apply_accounts) as dispatch,
+        ):
+            self.slots.publish("book", ("A", book), received=receipt)
+            sequence = self.slots.sequence
+            self.slots.publish("clock", None)
+            consumer = asyncio.create_task(self.slots.consume())
+            try:
+                await asyncio.wait_for(self.slots.queue.join(), 3)
+            finally:
+                consumer.cancel()
+                await asyncio.gather(consumer, return_exceptions=True)
+        observed, clock = list(self.journal.events())[-2:]
+        self.assertEqual((observed["kind"], observed["sequence"], observed["payload"]),
+                         ("book", sequence, ["A", book]))
+        self.assertEqual((observed["received"], observed["at"]), (receipt, processing))
+        self.assertEqual((clock["kind"], clock["received"]), ("clock", processing))
+        roles = []
+        for dispatched in dispatch.await_args_list:
+            seq, actions = dispatched.args
+            if seq == sequence:
+                for role, action in actions.items():
+                    roles.append(role)
+                    self.assertEqual(action.kind, "book")
+                    self.assertEqual(action.published_at, receipt)
+                    self.assertEqual(action.payload["book"], book)
+                    self.assertEqual(action.payload["source_received_at"], receipt)
+                    self.assertEqual(action.payload["received_at"], processing)
+        self.assertCountEqual(roles, ["incumbent", "candidate"])
 
     async def test_clock_rollback_skips_book_and_preserves_shared_replay(self) -> None:
         await self.seed()
@@ -531,7 +598,7 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
         prior_path = root / "prior.sqlite"
         prior_identity = {
             **self.identity,
-            "execution_liquidity_version": 2,
+            "execution_liquidity_version": 3,
             "campaign_seeds": {},
             "end_epoch": (START + timedelta(hours=1)).timestamp(),
         }

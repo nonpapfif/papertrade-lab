@@ -300,6 +300,8 @@ class CapacityBenchmark:
             "real_orders": False,
             "limits": [
                 "Recorded workload only; live coverage and arrival rate may differ.",
+                ("Legacy journal queue times simulate load only; decisions, fills and valuations "
+                 "are not execution or receipt-contract evidence."),
                 "RSS reports separate process-lifetime parent and reaped-child high-water marks.",
                 "The sum is not a simultaneous whole-runtime memory measurement.",
                 "Two independent paper accounts per slot; not a broker execution test.",

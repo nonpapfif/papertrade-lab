@@ -161,7 +161,7 @@ class ReplayAttributionTests(unittest.TestCase):
 
 class SealedReplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_loss_replay_refuses_old_execution_identity(self) -> None:
-        for version in (None, 1, -1, 2):
+        for version in (None, 1, 2, -1, 3):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
                 (root / "run").mkdir()
@@ -170,7 +170,7 @@ class SealedReplayTests(unittest.IsolatedAsyncioTestCase):
                     del identity["execution_liquidity_version"]
                 else:
                     identity["execution_liquidity_version"] = version
-                if version == 2:
+                if version == 3:
                     source = identity["source_sha256"]
                     source[next(iter(source))] = "0" * 64
                 path = root / "journal.sqlite3"
@@ -182,7 +182,7 @@ class SealedReplayTests(unittest.IsolatedAsyncioTestCase):
                 recorded.write_text(json.dumps(status))
                 original = recorded.read_bytes()
                 before = path.read_bytes()
-                reason = "matching frozen source" if version == 2 else "executed historical commit"
+                reason = "matching frozen source" if version == 3 else "executed historical commit"
                 with self.assertRaisesRegex(JournalError, reason):
                     await replay(root, root / "report.json")
                 self.assertEqual(path.read_bytes(), before)
@@ -284,6 +284,36 @@ class SealedReplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(preserved["verified"])
             self.assertIn("control", preserved["shadows"]["candidate"])
             self.assertEqual(journal_path.read_bytes(), snapshot)
+
+    async def test_replayed_shadow_decisions_wait_for_the_same_receipt(self) -> None:
+        runtime = LossRuntime(10_000, lambda *_a, **_kw: None, {
+            "profile": "broker-constrained", "end_epoch": seconds(START) + 1800,
+        })
+        self.addAsyncCleanup(runtime.close)
+        runtime.regular_window = (seconds(START), seconds(START) + 1800)
+        runtime.candidates = ["005930"]
+        runtime.desired = ["005930"]
+        runtime.features["005930"] = FEATURE
+        for name, account in runtime.accounts.items():
+            account.policy = "rebound"
+            runtime.configurations[name]["policy"] = "rebound"
+        for seq, (source, receipt, processing) in enumerate((
+            (START, START, START),
+            ("2026-11-09T02:00:00.5+00:00", "2026-11-09T02:00:00.9+00:00",
+             "2026-11-09T02:00:02+00:00"),
+            ("2026-11-09T02:00:03+00:00", "2026-11-09T02:00:03+00:00",
+             "2026-11-09T02:00:04+00:00"),
+        ), 1):
+            book = {**event(0, 995, 996)["book"], "timestamp": source}
+            await runtime._consume_event({
+                "sequence": seq, "kind": "book", "payload": ["005930", book],
+                "at": processing, "received": receipt,
+            }, 0, replaying=True)
+            for name, baseline in runtime.accounts.items():
+                shadow = runtime.experiments[name]["control"]
+                self.assertEqual(baseline.outcomes, shadow.outcomes)
+                self.assertEqual(bool(shadow.pending), seq < 3)
+                self.assertEqual(len(shadow.book.trades), int(seq == 3))
 
     async def test_clock_expires_shadow_orders_and_equal_allocation_keeps_other_policy(
         self,

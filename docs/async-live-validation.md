@@ -40,6 +40,9 @@ is the union of both accounts' held and pending symbols. Accounts do not share c
 In comparison mode, `status.json` adds a `comparison` section while `paper` still denotes the
 incumbent. Intent/outcome log records identify the account. `comparison_observation` records
 publication sequence, receipt/decision time and the common book-input digest.
+Version 3 copies that observation's post-response or post-WebSocket-receive wall time to
+`source_received_at` in the account submission and common hashed delivery. Recovery and loss
+shadows reuse the journal event. Version 1 and 2 sessions require their original source.
 Per-account delivery counts/hashes include accepted books and idle clock events. They detect
 incomplete fanout; they are not a complete exact-live-replay trace format.
 
