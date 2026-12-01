@@ -17,6 +17,8 @@ The ordinary `Finance/` checkout was on an unmerged development branch at inspec
 The local `master` worktree is `Finance/state/runtime/paper-repair-master/`. The historical
 tasks above used the specific checkouts and revisions in the table.
 
+The [approval-gated bar-history probe](bar-history-probe.md) is an on-demand CLI with a dry-run default.
+
 ## Background operation
 
 ### KR paired review
