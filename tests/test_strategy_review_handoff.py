@@ -270,17 +270,17 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         self.close("KR", path, "retest" if pnl >= 0 else "revise")
         return start
 
-    def test_us_revision_needs_a_matching_profitable_fill_and_threshold_refusal(self) -> None:
+    def test_us_incumbent_profit_does_not_schedule_an_untraded_candidate(self) -> None:
         when = self.make_us()
         before = file_digest(self.prior / "decision.json")
-        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
-        result = load_next_plan(self.output / "next_plan.json", "US", NEXT_DAY)
-        self.assertEqual(result["strategies"]["candidate"], {"min_reward_risk": 1.5})
+        self.assertFalse(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
+        result = read_json(self.output / "next_plan.json")
+        self.assertEqual(result["strategies"]["candidate"], {"min_reward_risk": 2.0})
         review = read_json(self.output / "review.json")
         self.assertEqual(review["supported_threshold_observations"][0]["exit_events"], [2])
         self.assertEqual(file_digest(self.prior / "decision.json"), before)
         self.assertFalse((self.prior / "lifecycle.json").exists())
-        self.assertEqual(read_json(self.output / "lifecycle.json")["phase"], "next_plan_ready")
+        self.assertEqual(read_json(self.output / "lifecycle.json")["phase"], "blocked")
 
     def test_us_underperformance_with_unrelated_refusal_holds(self) -> None:
         when = self.make_us(refusal=False, profitable=False)
@@ -306,19 +306,34 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "prior-decision.json"):
             load_next_plan(path, "KR", NEXT_DAY)
 
-    def test_kr_unfavorable_comparison_holds_for_a_new_hypothesis(self) -> None:
+    def test_kr_loss_requires_revision(self) -> None:
         when = self.make_kr(pnl=-5)
         self.assertFalse(write_handoff(self.prior, NEXT_DAY, when))
         self.assertEqual(
-            read_json(self.prior / "next_plan.json")["action"], "hold_for_new_hypothesis"
+            read_json(self.prior / "next_plan.json")["action"], "revise"
         )
 
-    def test_kr_zero_closed_trades_retests_for_new_evidence(self) -> None:
+    def test_kr_zero_closed_trades_requires_human_review(self) -> None:
         when = self.make_kr(closed=0)
-        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when))
+        self.assertFalse(write_handoff(self.prior, NEXT_DAY, when))
         plan = read_json(self.prior / "next_plan.json")
-        self.assertEqual(plan["action"], "retest")
-        self.assertIn("no closed-fill performance difference", plan["reason"])
+        self.assertEqual(plan["action"], "hold_for_new_hypothesis")
+        self.assertIn("No completed candidate round trip", plan["reason"])
+
+    def test_old_executable_losing_handoff_is_refused(self) -> None:
+        when = self.make_kr(pnl=-5)
+        self.assertFalse(write_handoff(self.prior, NEXT_DAY, when))
+        path = self.prior / "next_plan.json"
+        plan = read_json(path)
+        review_path = self.prior / "review.json"
+        review = read_json(review_path)
+        review.update(action="retest", executable=True)
+        atomic_json(review_path, review)
+        plan.update(action="retest", executable=True)
+        plan["review"]["sha256"] = file_digest(review_path)
+        atomic_json(path, plan)
+        with self.assertRaisesRegex(ValueError, "Stale executable plan"):
+            load_next_plan(path, "KR", NEXT_DAY)
 
     def test_kr_missing_journal_blocks_the_handoff(self) -> None:
         when = self.make_kr(missing_journal=True)
