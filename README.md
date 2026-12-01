@@ -92,7 +92,6 @@ tests.
 | [Event-driven validation supervisor](docs/autotest-supervisor.md) | Existing automated test and publication workflow |
 | [Market-day download](docs/market-day-download.md) | Coverage, pacing, checkpoints, raw data, and errors |
 | [Reverse monthly collection](docs/month-download.md) | Shared-rate parallel downloads, descending dates, and independent holidays |
-| [Event-source archive](docs/event-sources.md) | Macro/earnings schedules, numerical results and source provenance |
 | [Five-minute replay](docs/five-minute-replay.md) | Isolated predictors and planned AI-call measurement |
 | [Upward-candle search](docs/up-candle-search.md) | Fixed rule grid and chronological selection |
 | [Weekly hypothesis experiment](docs/week-hypotheses.md) | Parallel fixed, cold-start and cumulative selectors over October 26-30 |
@@ -100,7 +99,6 @@ tests.
 | [Whole-share capital sweep](docs/whole-share-capitals.md) | Cash-only USD 50/100/200/500 accounts with integer shares and explicit FX |
 | [Parallel live paper accounts](docs/live-parallel.md) | 59 independent accounts and one USD 100 combined allocation account, partial fills, fees and taxes |
 | [Portfolio return search](docs/portfolio-search.md) | Diverse virtual accounts, return rankings, and trade evidence |
-| [Round review](docs/round-review.md) | Trade attribution and ledger reconciliation |
 | [Error audit](ERROR_AUDIT.md) | Technical recovery history and diagnostic commands |
 | [Historical v2 guide](docs/history/README-v2.md) | Superseded strategy and operational behavior |
 | [Contributor instructions](AGENTS.md) | Experiment boundaries and repository workflow |

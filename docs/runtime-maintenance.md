@@ -35,8 +35,6 @@ orchestrator to invoke that review. Type-only references are not execution depen
 | Historical SQLite metadata | `tools/research_metadata.py` | Caller encoding and missing-value policy |
 | Supported strategy configurations | `tools/strategy_catalog.py` | Existing options and ordering |
 | Recorded capacity admission | `tools/capacity_admission.py` | Existing validity and latency requirements |
-| Legacy KR account state | `tools/kr_comparison_account.py` | Independent of comparison orchestration |
-| Legacy KR event output | `tools/kr_comparison_events.py` | Existing event fields and output ordering |
 | Runtime diagnostics and health | `tools/runtime_audit.py` | Sanitized incidents, explicit recovery and independent monitoring |
 
 Different JSON profiles are intentional. Changing Unicode escaping, field ordering, numeric
