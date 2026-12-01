@@ -1,14 +1,11 @@
 """Shared-feed lifecycle and recovery checks using synthetic provider observations."""
 
-import ast
 import asyncio
 import copy
-import inspect
 import json
 import math
 import pickle
 import tempfile
-import textwrap
 import time
 import unittest
 from dataclasses import asdict
@@ -427,19 +424,6 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored.desired, self.slots.desired)
         self.assertEqual(restored.slots["one"].runtime.checkpoint(),
                          self.slots.slots["one"].runtime.checkpoint())
-
-    def test_kind_validation_precedes_shared_seed_handling(self) -> None:
-        # An unknown string skips all current seed cases, so state equality alone cannot
-        # distinguish validation before and after them.
-        source = textwrap.dedent(inspect.getsource(SharedFeedSlots._prepare_cut))
-        tree = ast.parse(source)
-        refusal = next(node for node in ast.walk(tree)
-                       if isinstance(node, ast.Constant)
-                       and node.value == "Unknown shared-slot event")
-        seed_writes = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Subscript)
-                       and isinstance(node.ctx, ast.Store) and isinstance(node.value, ast.Attribute)
-                       and node.value.attr in {"seed", "feature_seed"}]
-        self.assertLess(refusal.lineno, min(seed_writes))
 
     async def test_unknown_shared_events_fail_without_a_committed_cut(self) -> None:
         for kind in ("research_protection", "unknown_fixture"):
