@@ -7,9 +7,10 @@ paired-review smoke check. Use `python3.12 -m unittest discover -s tests` for fu
 with the WebSocket dependency installed.
 
 Run `python3.12 -m unittest discover -s toss_tests` for Toss Trading Lab. Its
-`tosslab/pyproject.toml` defines a separate distribution. The files linked into `tosslab/`
-from `papertrade/research/` are shared source. Verify both applications after changing
-those files.
+`apps/toss-trading-lab/pyproject.toml` defines a separate distribution. From that directory or an
+unpacked Toss source distribution, run `python3.12 -m unittest discover -s tests`. The files
+linked into `tosslab/` from `papertrade/research/` are shared source. Verify both applications
+after changing those files.
 
 ## Project direction
 

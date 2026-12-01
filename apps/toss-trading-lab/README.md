@@ -7,24 +7,25 @@ and [research inputs](docs/research-inputs.md).
 
 ## Setup
 
-Run the following commands from the Finance checkout root. Install the base Toss package for
-replay and paper execution, the `research` extra for the pinned upstream TradingAgents graph,
-or the `stream` extra for WebSocket observations. Research on macOS uses the existing Codex
-CLI login.
+Run the following commands from `apps/toss-trading-lab` in the Finance checkout or from the
+root of an unpacked Toss source distribution. Install the base Toss package for replay and
+paper execution, the `research` extra for the pinned upstream TradingAgents graph, or the
+`stream` extra for WebSocket observations. Research on macOS uses the existing Codex CLI login.
 
 ```sh
 python3.12 -m venv .venv
 . .venv/bin/activate
-python -m pip install -e './tosslab[research]'
-python -m unittest discover -s toss_tests
+python -m pip install -e '.[research]'
+python -m unittest discover -s tests
 python -m tosslab.cli --help
 ```
 
 The independent full upstream clone is useful for source review. The package uses the commit
-pinned in [its package metadata](../../tosslab/pyproject.toml). Both applications build the
-shared research modules from [one source directory](../../papertrade/research). Historical
-market-data archives are optional benchmark inputs. Use the original ledger, report, and audit
-paths explicitly when reopening an existing Toss experiment from the combined checkout.
+pinned in [its package metadata](pyproject.toml). In the Finance checkout, links expose the
+top-level Toss package and tests from this directory. The source distribution includes the
+package, shared research modules, and tests as regular files. Historical market-data archives
+are optional benchmark inputs. Use the original ledger, report, and audit paths explicitly when
+reopening an existing Toss experiment from the combined checkout.
 
 ## Run modes
 

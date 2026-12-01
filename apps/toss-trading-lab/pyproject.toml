@@ -18,9 +18,8 @@ research = [
 ]
 stream = ["websockets>=15,<18"]
 
-[tool.setuptools]
-packages = ["tosslab"]
-package-dir = {tosslab = "."}
+[tool.setuptools.packages.find]
+include = ["tosslab*"]
 
 [tool.ruff]
 line-length = 100
