@@ -222,8 +222,13 @@ async def receive_market_stream(
                                     "book", (symbol, observation.payload), received=received
                                 )
                         raw.write(json.dumps(frame) + "\n")
-                    else:
+                    elif kind == "error" or not isinstance(kind, str) or not kind:
                         raise rejected_frame(wire, received, "unknown_type")
+                    else:
+                        count = stats.get("unknown_frames", 0) + 1
+                        stats["unknown_frames"] = count
+                        if count == 1:
+                            rejected_frame(wire, received, "unknown_type")
                 transport = True
         except InvalidStatus as error:
             status = error.response.status_code

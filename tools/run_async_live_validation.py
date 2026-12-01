@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
 
-from papertrade.api import SYMBOL, ApiError, MarketClient
+from papertrade.api import SYMBOL, ApiError, MarketClient, retryable_feed_failure
 from papertrade.clock import utc_iso as now
 from papertrade.core import SafetyError, Settings
 from papertrade.jsonio import journal_json as encode
@@ -47,7 +47,7 @@ from tools.layered_paper import (
 from tools.live_execution import DEFAULT_FEES, KR_FEES
 from tools.live_feed import MAX_AGE_SECONDS, LiveFeed
 from tools.market_data_adapter import MarketDataAdapter
-from tools.market_data_gateway import MarketDataGateway
+from tools.market_data_gateway import DataResult, MarketDataGateway
 from tools.market_data_repository import DataRecord, DataRequest, MarketDataRepository
 from tools.market_stream import receive_market_stream
 from tools.paper_campaign.recovery import require_approved_restart
@@ -1605,6 +1605,49 @@ def write_comparison(
     return result
 
 
+async def collect_price_batches(
+    gateway: MarketDataGateway,
+    market: str,
+    universe: list[str],
+    deadline: float,
+    recover_held: Callable[[], Awaitable[None]],
+    record: Callable[..., None],
+) -> list[tuple[list[str], DataResult]] | None:
+    batches: dict[int, DataResult] = {}
+    offsets = range(0, len(universe), 200)
+    pending = list(reversed(offsets))
+    while pending:
+        offset = pending.pop()
+        await recover_held()
+        if time.monotonic() >= deadline:
+            return None
+        result = await gateway.prices(market, universe[offset : offset + 200])
+        delays = []
+        for failure in result.failures:
+            if failure.code == "invalid_payload":
+                continue
+            if retryable_feed_failure(failure.status, failure.code):
+                delays.append(failure)
+            else:
+                raise failure.as_error()
+        if not delays:
+            batches[offset] = result
+            continue
+        failure = max(delays, key=lambda item: item.retry_at or 0)
+        retry_at = failure.retry_at or time.time()
+        record("price_sweep_delay", offset=offset, status=failure.status,
+               code=failure.code, retry_at=failure.retry_at)
+        while (remaining := min(retry_at - time.time(), deadline - time.monotonic())) > 0:
+            await asyncio.sleep(min(1.0, remaining))
+            if time.monotonic() < deadline:
+                await recover_held()
+        # Retry the failed batch first. Ranking needs fresh observations for all other batches.
+        batches.clear()
+        pending = [other for other in reversed(offsets) if other != offset]
+        pending.append(offset)
+    return [(universe[offset : offset + 200], batches[offset]) for offset in offsets]
+
+
 async def wait_for_rest_cooldown(
     error: ApiError,
     deadline: float,
@@ -2258,13 +2301,12 @@ async def _campaign(
                 rows: list[dict[str, Any]] = []
                 price_observations: list[dict[str, Any]] = []
                 missing_prices: list[str] = []
-                for offset in range(0, len(universe), 200):
-                    await recover_held()
-                    if time.monotonic() >= deadline:
-                        return
-                    # Each scheduled scan needs a new provider observation for movement ranking.
-                    symbols = universe[offset : offset + 200]
-                    price_result = await shared_gateway.prices(market.code, symbols)
+                batches = await collect_price_batches(
+                    shared_gateway, market.code, universe, deadline, recover_held, record,
+                )
+                if batches is None:
+                    return
+                for symbols, price_result in batches:
                     records = [observation.payload for observation in price_result.records]
                     if market is KR:
                         record_feed(
@@ -2276,8 +2318,6 @@ async def _campaign(
                             },
                         )
                     for failure in price_result.failures:
-                        if failure.code != "invalid_payload":
-                            raise failure.as_error()
                         missing_prices.append(failure.symbol)
                     missing_prices.extend(price_result.missing)
                     rows.extend(records)

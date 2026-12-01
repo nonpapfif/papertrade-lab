@@ -660,7 +660,7 @@ class ComparisonTests(RuntimeTests):
                 )
                 before = time.time()
                 with (
-                    patch("websockets.asyncio.client.connect", return_value=connection),
+                    patch("tools.market_stream.connect_market_stream", return_value=connection),
                     patch.object(Runtime, "consume", new=select_and_consume),
                     patch(f"{runner}.DeadlineMarketClient") as client,
                     patch(f"{runner}.LiveFeed") as feed,

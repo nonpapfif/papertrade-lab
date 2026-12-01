@@ -41,6 +41,12 @@ GET_PATHS = frozenset(
 SYMBOL = re.compile(r"[A-Za-z0-9.\-]{1,24}\Z")
 
 
+def retryable_feed_failure(status: int | None, code: str | None) -> bool:
+    return status in (429, 500, 502, 503, 504) or (
+        status is None and code in ("transport_error", "cooldown")
+    )
+
+
 class ApiError(Exception):
     """A sanitized, classified transport failure with a durable retry time."""
 
