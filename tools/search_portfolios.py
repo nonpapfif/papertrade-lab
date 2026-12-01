@@ -12,7 +12,6 @@ import math
 import os
 import random
 import sqlite3
-import subprocess
 import sys
 import time
 from bisect import bisect_left
@@ -29,6 +28,14 @@ if __package__ in (None, ""):
 
 from papertrade.clock import utc_iso
 from papertrade.jsonio import canonical_json as encode
+from tools.replay_market_day import (
+    close_worker,
+    probe_isolation,
+    read_worker_message,
+    sandbox_profile,
+    start_worker,
+    write_worker_message,
+)
 from tools.research_metadata import read_metadata as meta
 from tools.research_metadata import write_metadata
 from tools.source_identity import file_digest as digest
@@ -535,8 +542,7 @@ def regular(at: str, market: str, scope: dict[str, Any]) -> bool:
 
 
 def send(value: Any, target: IO[str] = sys.stdout) -> None:
-    target.write(encode(value) + "\n")
-    target.flush()
+    write_worker_message(value, target, encode)
 
 
 def emit_books(
@@ -588,33 +594,7 @@ def worker_loop(source: IO[str] = sys.stdin, target: IO[str] = sys.stdout) -> No
         request = json.loads(line)
         kind = request["kind"]
         if kind == "probe":
-            checks = {}
-            for path in request["paths"]:
-                try:
-                    with open(path, "rb") as stream:
-                        stream.read(1)
-                except PermissionError:
-                    checks[path] = True
-                else:
-                    checks[path] = False
-            import socket
-
-            try:
-                with socket.socket() as connection:
-                    connection.connect(("127.0.0.1", 1))
-            except PermissionError:
-                checks["network"] = True
-            except OSError:
-                checks["network"] = False
-            else:
-                checks["network"] = False
-            try:
-                subprocess.run(["/usr/bin/true"], check=False, capture_output=True)
-            except PermissionError:
-                checks["exec"] = True
-            else:
-                checks["exec"] = False
-            send({"kind": "ack", "isolation": checks}, target)
+            send({"kind": "ack", "isolation": probe_isolation(request["paths"])}, target)
             continue
         if kind == "init":
             scopes, configs = request["scopes"], request["configs"]
@@ -693,43 +673,24 @@ def worker_loop(source: IO[str] = sys.stdin, target: IO[str] = sys.stdout) -> No
 
 class Worker:
     def __init__(self, dataset: Path, output: Path) -> None:
-        from tools.replay_market_day import sandbox_profile
-
         script = Path(__file__).resolve()
-        self.process = subprocess.Popen(
-            [
-                "/usr/bin/sandbox-exec",
-                "-p",
-                sandbox_profile(
-                    script, dataset, output, source_dependencies=("tools/research_metadata.py",)
-                ),
-                str(Path(sys.executable).resolve()),
-                "-I",
-                "-B",
-                str(script),
-                "--worker",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
-            cwd=output,
+        profile = sandbox_profile(
+            script, dataset, output,
+            source_dependencies=("tools/research_metadata.py", "tools/replay_market_day.py"),
         )
-        if self.process.stdin is None or self.process.stdout is None:
-            raise RuntimeError("Worker pipes unavailable")
-        self.target, self.source = self.process.stdin, self.process.stdout
+        self.process, self.target, self.source = start_worker(
+            script, profile, output, "Worker pipes unavailable"
+        )
 
     def exchange(
         self, request: dict[str, Any], db: sqlite3.Connection, details: bool = False
     ) -> dict[str, Any]:
         send(request, self.target)
         while True:
-            line = self.source.readline()
-            if not line:
-                error = self.process.stderr.read() if self.process.stderr else ""
-                raise RuntimeError("Isolated portfolio worker stopped: " + error[-2000:])
-            response = json.loads(line)
+            response = read_worker_message(
+                self.source, "Isolated portfolio worker stopped: ",
+                stderr=self.process.stderr, tail=2000,
+            )
             if response["kind"] == "ack":
                 return response
             with db:
@@ -755,13 +716,9 @@ class Worker:
                         )
 
     def close(self) -> None:
-        self.target.close()
-        self.process.wait()
-        self.source.close()
-        if self.process.stderr:
-            self.process.stderr.close()
-        if self.process.returncode:
-            raise RuntimeError("Isolated portfolio worker exited unsuccessfully")
+        close_worker(
+            self.process, self.target, self.source, "Isolated portfolio worker exited unsuccessfully"
+        )
 
 
 def seal_frames(
@@ -1026,8 +983,6 @@ def run(dataset: Path, feature_cache: Path, output: Path) -> None:
             specs = signals()
             configs = configurations(len(specs))
             configs = [{**cfg, "entry": specs[cfg["signal"]]} for cfg in configs]
-            from tools.replay_market_day import sandbox_profile
-
             manifest = {
                 "dataset": str(dataset),
                 "dataset_sha256": old_manifest["dataset_sha256"],

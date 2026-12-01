@@ -29,6 +29,13 @@ if __package__ in (None, ""):
 from papertrade.clock import utc_iso
 from papertrade.jsonio import canonical_json as encode
 from papertrade.jsonio import save_canonical_json as save
+from tools.replay_market_day import (
+    probe_isolation,
+    read_worker_message,
+    sandbox_profile,
+    start_worker,
+    write_worker_message,
+)
 from tools.research_metadata import read_metadata
 from tools.source_identity import file_digest as digest
 
@@ -202,33 +209,7 @@ def load_worker_modules() -> Any:
 
 
 def probe(paths: list[str]) -> dict[str, bool]:
-    checks = {}
-    for path in paths:
-        try:
-            with open(path, "rb") as stream:
-                stream.read(1)
-        except PermissionError:
-            checks[path] = True
-        else:
-            checks[path] = False
-    import socket
-
-    try:
-        with socket.socket() as connection:
-            connection.connect(("127.0.0.1", 1))
-    except PermissionError:
-        checks["network"] = True
-    except OSError:
-        checks["network"] = False
-    else:
-        checks["network"] = False
-    try:
-        subprocess.run(["/usr/bin/true"], check=False, capture_output=True)
-    except PermissionError:
-        checks["exec"] = True
-    else:
-        checks["exec"] = False
-    return checks
+    return probe_isolation(paths)
 
 
 def worker_loop() -> None:
@@ -266,44 +247,26 @@ def worker_loop() -> None:
             response = engine.report()
         else:
             raise ValueError("Unknown weekly worker message")
-        print(encode(response), flush=True)
+        write_worker_message(response, sys.stdout, encode)
 
 
 class IsolatedWorker:
     def __init__(self, output: Path, result: Path, forbidden: list[Path], deadline: float) -> None:
-        from tools.replay_market_day import sandbox_profile
-
         script = Path(__file__).resolve()
         profile = sandbox_profile(
             script, forbidden[0], output,
-            source_dependencies=("tools/research_metadata.py", "tools/search_portfolios.py",
-                                 "tools/week_hypotheses.py"),
+            source_dependencies=(
+                "tools/research_metadata.py", "tools/search_portfolios.py",
+                "tools/week_hypotheses.py", "tools/replay_market_day.py",
+            ),
         )
         for path in forbidden:
             profile += "\n(deny file-read* (literal " + encode(str(path.resolve())) + "))"
         self.error = (result / "worker-stderr.log").open("a")
-        self.process = subprocess.Popen(
-            [
-                "/usr/bin/sandbox-exec",
-                "-p",
-                profile,
-                str(Path(sys.executable).resolve()),
-                "-I",
-                "-B",
-                str(script),
-                "--worker",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self.error,
-            text=True,
-            cwd=result,
-            env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
-            start_new_session=True,
+        self.process, self.input, self.output = start_worker(
+            script, profile, result, "Weekly worker pipes unavailable",
+            stderr=self.error, start_new_session=True,
         )
-        if self.process.stdin is None or self.process.stdout is None:
-            raise RuntimeError("Weekly worker pipes unavailable")
-        self.input, self.output = self.process.stdin, self.process.stdout
         self.expired = threading.Event()
         self.timer = None
         if math.isfinite(deadline):
@@ -322,12 +285,10 @@ class IsolatedWorker:
     def exchange(self, request: dict[str, Any]) -> dict[str, Any]:
         if self.expired.is_set():
             raise TimeoutError("Seven-hour experiment deadline reached")
-        self.input.write(encode(request) + "\n")
-        self.input.flush()
-        line = self.output.readline()
-        if not line:
-            raise RuntimeError("Isolated hypothesis worker stopped; inspect worker-stderr.log")
-        result = json.loads(line)
+        write_worker_message(request, self.input, encode)
+        result = read_worker_message(
+            self.output, "Isolated hypothesis worker stopped; inspect worker-stderr.log"
+        )
         if not isinstance(result, dict):
             raise TypeError("Invalid isolated worker response")
         return result
