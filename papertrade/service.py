@@ -20,10 +20,8 @@ from .clock import now_utc
 from .core import (
     SafetyError,
     Settings,
-    market_date,
     probable_regular,
     process_identity,
-    regular_session,
     stamp,
 )
 from .engine import Engine
@@ -111,13 +109,8 @@ def review_once(engine: Engine, owner: str) -> int:
     for item in candidates:
         try:
             at = now_utc()
-            session = regular_session(
-                item["market"],
-                engine.calendar(item["market"], market_date(item["market"], at), at)["today"],
-            )
-            if session and session.entry_allowed(
-                at, int(engine.settings.get("strategy", "entry_cutoff_minutes"))
-            ):
+            session = engine._regular_session(item["market"], at)
+            if session and engine._entry_allowed(session, at):
                 current.append(item)
             else:
                 store.finish_job(
@@ -141,21 +134,15 @@ def review_once(engine: Engine, owner: str) -> int:
     try:
         decisions = engine.reviewer.review(current, now_utc())
         for market in {item["market"] for item in current}:
-            at = now_utc()
-            session = regular_session(
-                market, engine.calendar(market, market_date(market, at), at)["today"]
-            )
+            session = engine._regular_session(market, now_utc())
             if session:
                 engine.enter_approved(
                     [item for item in current if item["market"] == market], decisions, session
                 )
         for item in current:
-            trade = store.db.execute(
-                "SELECT 1 FROM trades WHERE event_key=?", ("entry:" + item["signal_key"],)
-            ).fetchone()
             store.finish_job(
                 item["signal_key"],
-                "filled" if trade else "not_filled",
+                "filled" if store._has_trade("entry:" + item["signal_key"]) else "not_filled",
                 decisions.get(item["symbol"], {}),
             )
         engine.audit.recovered("ai")
@@ -172,9 +159,7 @@ def risk_once(engine: Engine) -> None:
         try:
             if not probable_regular(market, at):
                 continue
-            session = regular_session(
-                market, engine.calendar(market, market_date(market, at), at)["today"]
-            )
+            session = engine._regular_session(market, at)
             if session and session.contains(at):
                 engine.inspect_positions(market, session, at)
         except Exception as error:  # noqa: BLE001 - isolate and audit each work unit
@@ -188,8 +173,7 @@ def market_once(engine: Engine) -> None:
         if not probable_regular(market, started):
             continue
         try:
-            calendar = engine.calendar(market, market_date(market, started), started)
-            session = regular_session(market, calendar["today"])
+            session = engine._regular_session(market, started)
             if session is None or not session.contains(started):
                 continue
             calls = engine.client.calls
@@ -303,13 +287,9 @@ def run_worker(settings: Settings, store: Store, role: str) -> None:
                     retry = cycle_started + 60
                 elif role == "scan":
                     at = now_utc()
-                    if store.claim_tick(at):
-                        try:
+                    with store._tick_work(at) as claimed:
+                        if claimed:
                             simulation.propose() if simulation else engine.collect(at)
-                            store.finish_tick(at, "completed")
-                        except BaseException:
-                            store.finish_tick(at, "failed")
-                            raise
                     retry = time.time() + 15
                 elif role == "risk":
                     simulation.inspect() if simulation else risk_once(engine)
