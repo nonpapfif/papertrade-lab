@@ -2,7 +2,7 @@
 
 `tools.download_market_month` collects one historical date at a time, newest first. Within that
 date, four network workers paginate different symbols. One shared limiter spaces every actual
-HTTP request, including authentication requests, by rate-limit group. Database writes remain on
+HTTP request, by rate-limit group. Database writes remain on
 the controller thread. The existing daily collector and its default pacing remain unchanged.
 
 ```zsh
@@ -44,7 +44,7 @@ filled. Historical zero-volume prices remain source data and are not proof of ex
 
 The default chart dispatch target is five requests per second across all workers combined.
 The aggregate limiter respects lower header limits at no more than half the reported rate.
-Separate conservative intervals apply to calendars, listings, and authentication. Additional
+Separate conservative intervals apply to calendars and listings. Additional
 workers overlap response latency; they do not each receive an independent request allowance.
 A single month lock prevents duplicate controllers for the same run, and daily dataset locks
 prevent overlapping writers. Other collectors using this account must share the allowance or
@@ -53,19 +53,23 @@ remain stopped; this in-process limiter does not coordinate unrelated programs.
 - HTTP 429 globally pauses the affected group for at least 60 seconds or the server's longer
   cooldown and doubles its interval. Persist the slowdown and cooldown across restarts.
 - Transport/5xx failures retain the same symbol cursor and wait at least 15 seconds.
-- The first GET 401 for a revoked, expired, or invalid token permits the client's existing single
-  authentication retry. A second 401, any other 401, or a 403 stops new dispatches.
+- The first HTTP 401 or 403 stops admission for the entire collection process.
 - Unexpected client rejections stop for inspection. Symbol-level 404/unavailable responses remain
   visible as unavailable coverage.
 - Invalid raw pages remain in the audit as failures. They are not marked as valid bars.
 - `--resume-blocked` is required after inspecting and resolving a blocked job.
 - SIGTERM/Ctrl-C cancels waiting workers, drains request audits, and preserves committed cursors.
 
-Each request reads the shared token cache under the existing file lock after waiting for its
-dispatch slot. Workers therefore pick up another worker's refreshed token instead of continuing
-to trust their own in-memory copy. Token issuance remains serialized by that lock. In-flight
-requests can still encounter revocation during a refresh; their one authentication retry adopts
-the latest cache without deleting a replacement written by another worker.
+Collection requires a valid existing token for the configured client with more than 120 seconds
+remaining. Startup checks it before creating output. After the rate-limit wait each GET reads
+the cache again and checks the same expiry at admission. The downloader never writes, issues,
+invalidates or refreshes a token. Expiry or rejection requires operator attention. Status reads
+do not require authentication.
+
+Admission immediately before transport counts as sending. A worker admitted before a refusal
+may finish, even if its socket opens later. Other processes can replace or revoke the token
+between the cache read and the socket opening. The first 401 or 403 stops later admissions in
+this process. This guard does not coordinate authentication stops or rate limits across processes.
 
 At most one page per symbol is in flight. Page persistence rechecks its cursor, then reuses the
 existing atomic raw-page, normalized-bar, and continuation-cursor transaction. An interruption
