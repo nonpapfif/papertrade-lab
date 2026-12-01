@@ -180,6 +180,33 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(pending.done())
         await pending
 
+    async def test_fixed_end_rejects_confirmation_at_or_after_processing_cut(self) -> None:
+        runtime = self.runtime
+        cutoff = self.at + timedelta(seconds=3)
+        runtime.end_epoch = cutoff.timestamp()
+        start = self.at.isoformat()
+        runtime.features["A"] = Feature(runtime.identifier("A"), 10, start, start,
+                                        0.01, 0.02, 9, 9, 0.8)
+        with patch("tools.run_async_live_validation.now", return_value=start):
+            runtime.publish("selection", ["A"])
+            runtime.publish("book", ("A", self.book(self.at)))
+            await self.drain()
+        before = runtime.checkpoint()
+        deliveries = runtime.book_delivered.copy()
+        hashes = {k: v.digest() for k, v in runtime.delivery_hashes.items()}
+        self.assertTrue(runtime.account.pending)
+        source = cutoff - timedelta(microseconds=1)
+        for when in (cutoff, cutoff + timedelta(seconds=1)):
+            with patch("tools.run_async_live_validation.now", return_value=when.isoformat()):
+                runtime.publish("book", ("A", self.book(source)))
+                await self.drain()
+        self.assertEqual(runtime.counts["after_experiment_cutoff"], 2)
+        self.assertEqual(runtime.checkpoint(), before)
+        self.assertEqual(runtime.book_delivered, deliveries)
+        self.assertEqual({k: v.digest() for k, v in runtime.delivery_hashes.items()}, hashes)
+        await runtime.mark_advance("final_advance", cutoff.isoformat())
+        self.assertEqual(runtime.status(cutoff.isoformat())["paper"]["pending_intents"], 1)
+
     async def test_late_rest_snapshot_does_not_overwrite_newer_stream_book(self) -> None:
         self.runtime.publish("book", ("A", self.book(self.at)))
         self.runtime.publish("book", ("A", self.book(self.at - timedelta(seconds=1), 9)))
