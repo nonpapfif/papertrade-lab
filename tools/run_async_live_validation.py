@@ -1052,7 +1052,7 @@ class Runtime:
                 self.counts["books_skipped_clock_regression"] += 1
                 self._feed_incident("books_skipped_clock_regression", sequence, symbol)
                 return
-            if self.adaptive and self.end_epoch is not None and seconds(at) >= self.end_epoch:
+            if self.end_epoch is not None and seconds(at) >= self.end_epoch:
                 self.counts["after_experiment_cutoff"] += 1
                 return
             currency_mismatch = book.get("currency") != self.market.currency
