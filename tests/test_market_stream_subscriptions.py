@@ -38,10 +38,15 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         *,
         protected: set[str] | None = None,
         symbol: str = "A",
+        protect_on_publish: str | None = None,
     ) -> None:
-        tick = 100
+        tick = 100.0
         self.target = Mock(desired=[symbol])
         self.target.protected.return_value = protected or set()
+        if protect_on_publish:
+            self.target.publish.side_effect = lambda *args, **kwargs: (
+                self.target.protected.return_value.add(protect_on_publish)
+            )
         self.gateway = Mock()
         self.gateway.ingest_book.return_value = SimpleNamespace(
             payload={},
@@ -65,6 +70,8 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 desired, item = item
                 if isinstance(desired, int):
                     tick += desired
+                elif isinstance(desired, set):
+                    self.target.protected.return_value = desired
                 else:
                     self.target.desired = desired
             if isinstance(item, int):
@@ -73,11 +80,12 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
             return json.dumps(item)
 
         conn = AsyncMock()
-        conn.__aenter__.return_value = Mock(send=self.sent, recv=recv)
+        self.recv = AsyncMock(side_effect=recv)
+        conn.__aenter__.return_value = Mock(send=self.sent, recv=self.recv, close=AsyncMock())
 
         async def backoff(delay: float) -> None:
             nonlocal tick
-            tick += int(delay)
+            tick += delay
 
         with (
             patch("tools.market_stream.connect_market_stream", return_value=conn),
@@ -98,7 +106,7 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 record=Mock(),
                 resync=asyncio.Event(),
                 audit=self.audit,
-                clock=lambda: str(tick),
+                clock=lambda: f"{tick:g}",
             )
 
     def used(self) -> list[str]:
@@ -236,6 +244,46 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "subscription_id_mismatch"):
             await self.play([reply, reply])
         self.assertEqual(len(self.stats["acks"]), 1)
+
+    async def test_protection_after_failed_declarations(self) -> None:
+        a, b = topics("A"), topics("B")
+        for prefix, n, symbol in (([], 1, "A"), ([(["A", "B"], ack(1, a))], 2, "B")):
+            failure = {"type": "error", "id": f"req-{n}",
+                       "error": {"code": "no-codes", "message": "fixture"}}
+            for steps in ([({symbol}, failure)], [failure, ({symbol}, frame(a[1]))]):
+                with self.subTest(steps=steps), self.assertRaises(ApiError) as caught:
+                    await self.play(prefix + steps)
+                self.assertEqual(caught.exception.code, "protected_subscription_rejected")
+                self.assertEqual(self.used(), [])
+            for old in (ack(n, a), failure):
+                with self.subTest(old=old), self.assertRaises((ValueError, ApiError)):
+                    await self.play(prefix + [(["B", "C"], failure), old])
+                self.assertEqual(self.used(), [])
+        await self.play([(["A", "B"], ack(1, a)), ({"B"}, frame(a[0])), ack(2, a + b), frame(b[1])])
+        self.assertEqual(self.used(), [a[0], b[1]])
+
+    async def test_new_protection_after_partial_and_covered_failure(self) -> None:
+        a, b = topics("A"), topics("B")
+        denied = ack(2, a, b)
+        with self.assertRaises(ApiError):
+            await self.play([(["A", "B"], ack(1, a)), denied, ({"B"}, frame(a[1]))])
+        self.assertEqual(self.used(), [])
+        failure = {"type": "error", "id": "req-3",
+                   "error": {"code": "no-codes", "message": "fixture"}}
+        await self.play([(["A", "B"], ack(1, a)), (["A"], ack(2, a + b)),
+                         ({"A"}, failure), frame(a[1])])
+        self.assertIsNone(self.stats["stream_coverage_problem"])
+        self.assertEqual(self.used(), [a[1]])
+
+    async def test_protected_check_before_another_receive(self) -> None:
+        a = topics("A")
+        failed = {"type": "error", "id": "req-2",
+                  "error": {"code": "no-codes", "message": "fixture"}}
+        with self.assertRaises(ApiError):
+            await self.play([(["A", "B"], ack(1, a)), failed, frame(a[1]), frame(a[1])],
+                            protect_on_publish="B")
+        self.assertEqual(self.recv.await_count, 3)
+        self.assertEqual(self.used(), [a[1]])
 
     async def test_invalid_acknowledgements_and_private_topics(self) -> None:
         a = topics("A")

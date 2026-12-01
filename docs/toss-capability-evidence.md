@@ -174,7 +174,9 @@ connection. Status and comparison evidence contain the acknowledged symbol count
 `rejected_topics`, allowlisted `subscription_rejection_codes`, and `ignored_market_frames` by reason.
 The receiver records at most one sanitized diagnostic per ignored-frame reason per run.
 REST observations retain their source and timestamps. Stream coverage requires an acknowledged
-symbol and observed authorized market traffic. Replay historical journals with their executed
+symbol, observed authorized market traffic and no unresolved loss of coverage.
+`stream_symbols` is current and returns to zero when disconnected. `stream_usable_ack_seen`,
+`market_messages` and `stream_coverage_problem` describe the session across connections. Replay historical journals with their executed
 source. Older recordings may lack the ordering needed to check this contract retrospectively.
 
 Market streams favor latest state and may lose messages. No sequence is provided. Do not sum

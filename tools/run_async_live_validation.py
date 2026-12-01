@@ -1503,6 +1503,13 @@ class Runtime:
         return result
 
 
+def stream_covered(stats: dict[str, Any]) -> bool:
+    return (
+        stats.get("stream_usable_ack_seen") is True and stats.get("market_messages", 0) > 0
+        and stats.get("stream_coverage_problem") is None
+    )
+
+
 def write_comparison(
     output: Path, stats: dict[str, Any], runtime: Runtime
 ) -> dict[str, Any] | None:
@@ -1590,7 +1597,7 @@ def write_comparison(
         "observation_status": "observed_short_sample"
         if all(runtime.book_delivered.values()) and stats.get("checks", {}).get(
             "price_sweep_coverage", True,
-        ) and complete else "inconclusive",
+        ) and stats.get("checks", {}).get("stream_observed", stream_covered(stats)) else "inconclusive",
         "input_files_sha256": hashes,
         "freeze": manifest.get("comparison"),
         "symbol_ids": runtime.ids,
@@ -2030,6 +2037,8 @@ async def _campaign(
         },
         "connections": 0,
         "stream_symbols": 0,
+        "stream_usable_ack_seen": False,
+        "stream_coverage_problem": None,
         "rejected_topics": 0,
         "subscription_rejection_codes": {},
         "ignored_market_frames": {},
@@ -2590,7 +2599,7 @@ async def _campaign(
         )
         sweep = stats["price_sweeps"]
         coverage = sweep["successful"] > 0 and not sweep["replacement_pending"]
-        stream_coverage = stats.get("stream_symbols", 0) > 0 and stats.get("market_messages", 0) > 0
+        stream_coverage = stream_covered(stats)
         stats.update(state="complete" if coverage and stream_coverage else "incomplete",
                      at=report_at, ended_at=at, **runtime.status(report_at))
         checks = {
@@ -2607,7 +2616,7 @@ async def _campaign(
             "queue_p95_under_one_second": latency_summary(runtime.queue_delays).get("p95", math.inf)
             < 1,
             "subscription_replaced": len({tuple(a["symbols"]) for a in stats["acks"]}) >= 2,
-            "protected_subscription_retained": bool(stats["acks"]) and all(
+            "protected_subscription_retained": all(
                 set(a["protected"]) <= set(a["symbols"]) for a in stats["acks"]
             ),
             "cash_not_overreserved": all(

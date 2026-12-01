@@ -125,6 +125,16 @@ receiver waits for the next selection change before another attempt. Unidentifie
 the run. A protected symbol missing a channel after rejection ends the run with
 `protected_subscription_rejected`. REST can recover stale held quotes, but it cannot establish
 continuous exit monitoring or make a missed stream interval eligible for comparison.
+Queued books and REST books can create an intent or holding while the receiver waits. Between
+declarations it checks protection at loop entry and again before processing a received frame.
+
+Session coverage requires a usable acknowledgement, authorized market traffic and no outstanding
+coverage problem at cutoff. A first reconnect, disjoint replacement or empty desired selection
+can end normally after earlier coverage. A recoverable opening failure, disconnect before a
+usable acknowledgement, uncovered failed declaration, empty usable acknowledgement or expired
+acknowledgement leaves coverage unresolved. A later usable acknowledgement clears it. The
+acknowledgement expires strictly after 20 seconds, including when cancellation occurs at cutoff.
+An HTTP handshake rejection keeps its existing fatal or cooldown disposition.
 
 The November 12 KR frame was 85 bytes. Its SHA-256 was
 `9fee915e221b08ede9710e7e9d6c4a50610ea73950d7f2b2ebe7eae70f4e714e`, matching the compact
