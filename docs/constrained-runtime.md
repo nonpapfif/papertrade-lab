@@ -1,61 +1,15 @@
 # Explicit broker-constrained paper profiles
 
-The first runtime slice implements fresh KR whole-share accounts and a US regular-session
-trend baseline. It does not complete the full [market design](kr-us-strategy-design.md).
-Both commands require `--profile broker-constrained`. Omitting it preserves legacy behavior.
-Only market-data and stock-information endpoints are used. Real orders remain forbidden.
-
-## Market profiles and engine integration
-
-Both constrained runners use `tools.paper_market` for market identity, currency, local
-trading date, and the continuous-session window. The US profile reads the regular close.
-The KR profile reads the integrated regular session and stops before the closing auction.
-The profile module is included in the frozen source evidence for both runners.
+Use `--profile broker-constrained` for the layered profiles in the
+[market design](kr-us-strategy-design.md). The runner uses only market data and stock information.
 
 The shared layered runner selects one market per process with `--market US` or
 `--market KR`. Each campaign has its own output directory and optional adaptive journal.
 Capital, depth execution and account reporting use the selected market's currency.
-The KR last-trade diagnostic remains available as a separate historical comparison path.
 
 An additional market needs verified provider quotes, calendar, instrument eligibility,
 quantity units, tick rules and costs before its profile can be used for an experiment.
 A timezone and currency alone do not enable a market. There is no JP live adapter today.
-
-## KR diagnostic comparison
-
-```sh
-python -m tools.run_kr_paper_comparison \
-  --profile broker-constrained \
-  --output state/validation/kr-constrained-unique/run \
-  --until YYYY-MM-DDT15:30:00+09:00
-```
-
-This profile always creates four independent KRW 100,000 accounts: fixed and AI-approved
-signals at each of the 5% and 10% allocations. Accounts start empty, without historical replay
-seeds. Decisions, AI inputs, sizing and reporting use the same fee-inclusive account. Pending
-buys reserve cash, duplicate intents cannot reserve it twice, and entry includes commission.
-Whole-share purchases that cannot afford one share are skipped. Historical files are untouched.
-
-The provider's `today.integrated.regularMarket` establishes the regular opening and closing
-auction boundary. A missing boundary or mismatched date fails initialization. New decisions and
-assumed fills require source and receipt times inside the continuous window. The chosen policy
-stops before the closing auction, even though the observation deadline may be later. Positions
-remain open and are not automatically liquidated. The window is fixed for this single-day run.
-
-The universe remains observed, but only verified active ordinary common shares on KOSPI/KOSDAQ
-with known non-halted venue flags and no liquidation-trading flag can enter the comparison.
-Unknown classifications and unresolved ETF/ETN withholding are excluded. Metadata is frozen at
-initialization, not continuously certified. Venue eligibility can change after that snapshot.
-
-The manifest records instrument and session evidence, initial account state and execution-source
-hashes. KR commission 0.015% and ordinary-stock sale tax 0.20% remain dated, unrounded assumptions.
-Account-specific API commission, fee rounding and settlement buying power remain unverified.
-
-This is still the directional-signal diagnostic runner. Its fills use a newer sampled last trade,
-not bid/ask depth. It is not the finished KR layered engine. AI receives the causal sampled path,
-strength definition, eligibility, cash/reservations, cost assumptions and approval criteria.
-Insufficient inputs are recorded as `ai_context_unavailable` without invoking a model. Same-direction
-observations without a watch crossing do not generate another review merely as time passes.
 
 ## US layered baseline
 
@@ -93,8 +47,8 @@ python -m tools.run_async_live_validation \
 ```
 
 Capital is KRW. This mode sweeps the active KR listings and ranks fresh price moves.
-It selects only verified active ordinary KOSPI/KOSDAQ common shares with the same
-metadata requirements as the KR diagnostic. It uses `trade:kr` and `orderbook:kr` with
+It selects only verified active ordinary KOSPI/KOSDAQ common shares with verified trading
+status and eligibility metadata. It uses `trade:kr` and `orderbook:kr` with
 the provider's six-character symbols and keeps held and pending symbols subscribed.
 REST and streaming books share the same depth processing. FX is unnecessary for KRW.
 

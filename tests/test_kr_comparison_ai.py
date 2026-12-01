@@ -1,42 +1,37 @@
-"""Validate explicit and exhaustive KRW review dispositions."""
+"""Verify prerequisites for isolated model review."""
 
-import unittest
-from decimal import Decimal
-from typing import Any
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, Mock, patch
 
 from papertrade.core import SafetyError
-from tools.kr_comparison_ai import validate_review
+from tools.kr_comparison_ai import ASTRA, request_review
 
 
-class ReviewValidationTests(unittest.TestCase):
-    def test_approval_hold_and_escalation_cover_all_signals(self) -> None:
-        holds: dict[str, str] = {}
-        deferred: dict[str, str] = {}
-        approvals, watches = validate_review(
-            {
-                "approvals": [{"symbol": "A", "reason": "Momentum"}],
-                "holds": [{"symbols": ["B", "C"], "reason": "Weak move"}],
-                "deferred": [{"symbol": "D", "reason": "Conflicting data"}],
-                "watches": [{"symbol": "B", "price_krw": "100"}],
-            },
-            {"A", "B", "C", "D"},
-            holds=holds,
-            deferred=deferred,
-        )
-        self.assertEqual(approvals, {"A": "Momentum"})
-        self.assertEqual(holds, {"B": "Weak move", "C": "Weak move"})
-        self.assertEqual(deferred, {"D": "Conflicting data"})
-        self.assertEqual(watches, {"B": Decimal(100)})
+class ReviewTests(IsolatedAsyncioTestCase):
+    async def test_missing_binary_rejects_review(self) -> None:
+        settings = Mock(data={"ai": {"binary": "/missing/review-binary"}})
+        with self.assertRaisesRegex(SafetyError, "isolated reviews"):
+            await request_review(settings, {}, "", {}, ASTRA)
 
-    def test_omission_and_conflicting_decisions_are_rejected(self) -> None:
-        responses: list[dict[str, Any]] = [
-            {"approvals": [], "holds": [], "watches": []},
-            {
-                "approvals": [{"symbol": "A", "reason": "Momentum"}],
-                "holds": [{"symbols": ["A"], "reason": "Weak move"}],
-                "watches": [],
-            },
-        ]
-        for response in responses:
-            with self.subTest(response=response), self.assertRaises(SafetyError):
-                validate_review(response, {"A"})
+    async def test_tool_actions_in_review_output_are_rejected(self) -> None:
+        with TemporaryDirectory() as directory:
+            settings = Mock(
+                data={"ai": {"binary": sys.executable}},
+                secrets_dir=Path(directory),
+                state_dir=Path(directory),
+            )
+            process = Mock(returncode=0)
+            events = (
+                b'{"type":"item.completed","item":{"type":"agent_message","text":"{}"}}\n'
+                b'{"type":"item.completed","item":{"type":"command_execution"}}'
+            )
+            process.communicate = AsyncMock(return_value=(events, None))
+            with (
+                patch("tools.kr_comparison_ai.codex_environment", return_value={}),
+                patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)),
+                self.assertRaisesRegex(SafetyError, "tool-free"),
+            ):
+                await request_review(settings, {}, "", {}, ASTRA)
