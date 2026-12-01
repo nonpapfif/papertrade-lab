@@ -142,7 +142,6 @@ class AsyncLayeredPaper(LayeredPaper):
         self._last_enqueued = -math.inf
         self._queues: dict[int, asyncio.Queue] = {}
         self._workers: dict[int, asyncio.Task] = {}
-        self._mark_bases: dict[int, str] = {}
         self._source_times: dict[int, float] = {}
         self._receipts: dict[int, float] = {}
         self._processed: set[str] = set()
@@ -634,7 +633,11 @@ class AsyncLayeredPaper(LayeredPaper):
                 del self.owner_policy_versions[symbol]
         self.realized_by_strategy.setdefault(intent.strategy, 0.0)
         self.realized_by_strategy[intent.strategy] += self.book.realized - before
-        self._finish_confirmation(intent)
+        flags = {}
+        if (intent.side == "SELL" and intent.strategy == REBOUND_SPREAD_GUARDED
+                and book_spread_bps(quote) is None):
+            flags["exit_spread_unavailable"] = True
+        self._finish_confirmation(intent, **flags)
         if self.book.cash < -1e-9 or self.reserved_cash > self.book.cash + 1e-9:
             raise RuntimeError("Unfunded paper execution")
 
@@ -702,8 +705,6 @@ class AsyncLayeredPaper(LayeredPaper):
         result.update(health)
         result["account"].update(health)
         result["account"]["stale_open_positions"] = len(health["comparison_exclusions"])
-        for symbol, position in result["positions"].items():
-            position["mark_basis"] = self._mark_bases.get(int(symbol), "midpoint")
         result["account"]["mark_basis"] = (
             "per_position" if any(p["mark_basis"] == "best_bid" for p in result["positions"].values())
             else "book_midpoint_not_liquidated"

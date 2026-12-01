@@ -337,6 +337,7 @@ class Runtime:
         self.desired: list[str] = []
         self.books: dict[str, dict] = {}
         self.unactionable_books: set[str] = set()
+        self.exit_only_books: set[str] = set()
         self.fx: tuple[float, str, str | None, str | None] = (0, now(), None, None)
         self.queue: asyncio.Queue = asyncio.Queue()
         self.counts: Counter = Counter()
@@ -375,6 +376,7 @@ class Runtime:
             "desired",
             "books",
             "unactionable_books",
+            "exit_only_books",
             "fx",
             "counts",
             "processing_clock",
@@ -586,7 +588,7 @@ class Runtime:
         observed = {
             symbol: feature
             for symbol, feature in prepared.items()
-            if feature is not None and symbol in self.entry_watch
+            if feature is not None and symbol in self.entry_watch and symbol not in self.exit_only_books
         }
         eligible = {
             symbol: feature
@@ -1065,9 +1067,6 @@ class Runtime:
             if currency_mismatch:
                 self._feed_incident("book_currency_mismatch", sequence, symbol)
             if self.constrained:
-                if self.market is KR and currency_mismatch:
-                    self.counts["book_currency_mismatch"] += 1
-                    return
                 window = self.regular_window
                 if window is None or not all(
                     window[0] <= seconds(stamp) < window[1]
@@ -1080,11 +1079,20 @@ class Runtime:
                 self.counts["old_snapshot_ignored"] += 1
                 return
             paired = len(self.accounts) > 1
-            kind, _, _ = classify_book(self.market, book)
+            classified = classify_book(self.market, book)
+            if (old and seconds(old["timestamp"]) == seconds(book["timestamp"])
+                    and classify_book(self.market, old) != classified):
+                self.counts["quote_conflict"] += 1
+                return
+            kind = classified[0]
+            self.exit_only_books.discard(symbol)
+            if self.market == KR and kind == "quote_bids_only":
+                self.exit_only_books.add(symbol)
             self.unactionable_books.discard(symbol)
             if kind != "two_sided" and not (self.market == KR and kind == "quote_bids_only"):
                 self.unactionable_books.add(symbol)
                 reason = {
+                    "quote_currency": "book_currency_mismatch",
                     "quote_invalid": "invalid_book_depth",
                     "quote_empty_depth": "missing_book_depth",
                     "quote_crossed": ("integrated_cross_uncertain" if self.market == KR
@@ -1137,7 +1145,7 @@ class Runtime:
                 ).encode()
                 + b"\n"
             )
-            if self.adaptive and saved is None and not replaying:
+            if self.adaptive and saved is None and not replaying and kind == "two_sided":
                 self._consider_review(sequence, at, prepared)
             actions: dict[str, AccountAction] = {}
             offsets = {
@@ -1150,6 +1158,7 @@ class Runtime:
                     1,
                     sum(
                         self.ids.get(x) not in excluded
+                        and x not in self.exit_only_books and x not in self.unactionable_books
                         and (
                             candidate_feature := (
                                 prepared.get(x) if use_prepared else self.features.get(x)

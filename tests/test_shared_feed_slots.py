@@ -531,7 +531,7 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
         prior_path = root / "prior.sqlite"
         prior_identity = {
             **self.identity,
-            "execution_liquidity_version": 1,
+            "execution_liquidity_version": 2,
             "campaign_seeds": {},
             "end_epoch": (START + timedelta(hours=1)).timestamp(),
         }
@@ -615,7 +615,7 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
         wrong_source = next_slots({"one": {**seed, "chain_sha256": "0" * 64}})
         with self.assertRaisesRegex(RuntimeError, "different hash"):
             await wrong_source.load_predecessors(runtime_at)
-        for version in (None, -1):
+        for version in (None, 1, -1):
             old_identity = dict(prior_identity)
             if version is None:
                 del old_identity["execution_liquidity_version"]
