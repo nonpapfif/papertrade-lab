@@ -6,6 +6,7 @@ import copy
 import unittest
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import patch
 
 from tools.live_execution import (
     DEFAULT_FEES,
@@ -16,7 +17,7 @@ from tools.live_execution import (
     transaction_fees,
     us_limit_price,
 )
-from tools.paper_market import KR
+from tools.paper_market import KR, US
 from tools.run_live_parallel import live_design
 from tools.run_week_experiment import long_policies
 from tools.search_portfolios import configurations, signals
@@ -138,58 +139,153 @@ class LiveExecutionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Legacy liquidity checkpoint"):
             target.__setstate__(({**legacy, "depth_used": {}, "depth_at": stamp(0)}, {}))
 
-    def test_ten_displayed_shares_cannot_sell_one_hundred(self) -> None:
-        context = ExecutionContext("quotes", {**KR_FEES, "allow_partial_exits": 1}, market=KR)
-        target = ExecutionBook(configurations(1)[0], "KR", "actual", True, context=context,
-                               initial_equity=200_000)
-        for minute in range(11):
-            snapshot = orderbook(minute, ask=1000, bid=990)
-            snapshot["currency"] = "KRW"
-            snapshot["bids"][0]["volume"] = 10
-            context.frame = {**frame(minute), "orderbooks": {0: snapshot}}
-            if minute == 0:
-                target.fill(0, 100, 1000, stamp(0), 0, "entry")
-            else:
-                target.fill(0, -target.positions[0].quantity, 990, stamp(minute), minute, "exit")
-        self.assertEqual(sum(a["filled_quantity"] for a in target.order_attempts[1:]), 10)
+    def test_sell_depletion_across_ten_identical_displays(self) -> None:
+        for market, fees in ((KR, KR_FEES), (US, DEFAULT_FEES)):
+            with self.subTest(market=market.code):
+                context = ExecutionContext(
+                    "quotes", {**fees, "allow_partial_exits": 1}, market=market
+                )
+                target = ExecutionBook(
+                    configurations(1)[0], market.code, "actual", True, context=context,
+                    initial_equity=200_000,
+                )
+                for minute in range(11):
+                    snapshot = orderbook(minute, ask=1000, bid=990)
+                    snapshot["currency"] = market.currency
+                    snapshot["bids"][0]["volume"] = 10
+                    context.frame = {**frame(minute), "orderbooks": {0: snapshot}}
+                    if minute == 0:
+                        target.fill(0, 100, 1000, stamp(0), 0, "entry")
+                    else:
+                        target.fill(0, -target.positions[0].quantity, 990, stamp(minute),
+                                    minute, "exit")
+                self.assertEqual(target.positions[0].quantity, 90)
 
-
-    def test_level_availability_after_flat_position_and_passive_observations(self) -> None:
-        target, other = book(), book()
+    def test_flat_position_keeps_depletion_across_reopening(self) -> None:
+        target = book()
         snapshot = orderbook(volume=4)
         snapshot["asks"].append({"price": 11, "volume": 3})
         target.context.frame["orderbooks"] = {0: snapshot}
         target.fill(0, 5, 10, stamp(0), 0, "entry")
+        self.assertEqual(target.liquidity[0]["BUY"][1], {10: (4, 0), 11: (3, 2)})
         target.context.schedule["allow_partial_exits"] = 1
-        target.fill(0, -5, 10, stamp(0), 0, "holding_period")
+        target.fill(0, -5, 10, stamp(0), 0, "exit")
         self.assertEqual(target.positions[0].quantity, 1)
-        snapshot = orderbook(1, volume=5)
-        target.context.frame = {**frame(1), "orderbooks": {0: snapshot}}
-        target.fill(0, -1, 10, stamp(1), 1, "holding_period")
+        target.context.frame = {**frame(1), "orderbooks": {0: orderbook(1, volume=5)}}
+        target.fill(0, -1, 10, stamp(1), 1, "exit")
         self.assertFalse(target.positions)
         target.fill(0, 1, 10, stamp(1), 1, "entry")
         self.assertIsNone(target._quote(0, "BUY", 10))
-        other.context.frame = target.context.frame
-        self.assertEqual(other._buy_quantity(0, 100, 10), 5)
-        for minute, size, available in ((2, 3, 0), (3, 6, 3), (4, 6, 3)):
-            snapshot = orderbook(minute, volume=size)
-            target.observe(0, snapshot, stamp(minute))
-            self.assertEqual(target.liquidity[0][1]["BUY", 10], (size, available))
-        target.observe(0, orderbook(5, ask=11), stamp(5))
-        target.observe(0, orderbook(6, volume=7), stamp(6))
-        before = target.liquidity.copy()
-        for minute, received in ((6, 6), (5, 6), (10, 6), (7, 10)):
-            target.observe(0, orderbook(minute, volume=500), stamp(received))
-            self.assertEqual(target.liquidity, before)
-        self.assertEqual(target.liquidity[0][1]["BUY", 10], (7, 7))
-        target.context.frame = {**frame(7), "orderbooks": {0: orderbook(7, volume=200)}}
+
+    def test_display_changes_replenish_only_incremental_volume(self) -> None:
+        target = book()
+        target.context.frame["orderbooks"] = {0: orderbook(volume=5)}
+        target.fill(0, 5, 10, stamp(0), 0, "entry")
+        for minute, size, available in ((1, 3, 0), (2, 6, 3), (3, 6, 3)):
+            target.observe(0, orderbook(minute, volume=size), stamp(minute))
+            self.assertEqual(target.liquidity[0]["BUY"][1][10], (size, available))
+
+    def test_missing_or_malformed_side_preserves_only_its_own_watermark(self) -> None:
+        target = book()
+        target.context.frame["orderbooks"] = {0: orderbook(volume=4)}
+        target.fill(0, 4, 10, stamp(0), 0, "entry")
+        malformed: list[Any] = [None, {}, [None], [{"price": 10}]]
+        for invalid in malformed:
+            snapshot = orderbook(2, volume=8)
+            if invalid is None:
+                del snapshot["asks"]
+            else:
+                snapshot["asks"] = invalid
+            target.observe(0, snapshot, stamp(2))
+            self.assertEqual(target.liquidity[0]["BUY"][0].isoformat(), stamp(0))
+            self.assertEqual(target.liquidity[0]["SELL"][0].isoformat(), stamp(2))
+        empty = {**orderbook(1), "asks": []}
+        target.observe(0, empty, stamp(1))
+        self.assertEqual(target.liquidity[0]["BUY"][1], {})
+        self.assertEqual(target.liquidity[0]["SELL"][1][10], (8, 8))
+        target.observe(0, orderbook(3, volume=7), stamp(3))
+        self.assertEqual(target.liquidity[0]["BUY"][1][10], (7, 7))
+
+    def test_invalid_source_times_and_conflicts_cannot_fund_a_real_fill(self) -> None:
+        target = book()
+        target.context.frame = {**frame(2), "orderbooks": {0: orderbook(2, volume=4)}}
+        target.fill(0, 4, 10, stamp(2), 0, "entry")
+        before = copy.deepcopy(target.liquidity)
+        for minute, receipt, reason in (
+            (2, 2, "quote_conflict"), (1, 1, "quote_stale"),
+            (3, 6, "quote_stale"), (4, 3, "quote_future"),
+        ):
+            with self.subTest(minute=minute):
+                target.context.frame = {
+                    **frame(receipt), "orderbooks": {0: orderbook(minute, volume=100)},
+                }
+                failures = target.quote_failure_counts[reason]
+                with self.assertRaises(RuntimeError):
+                    target.fill(0, 1, 10, stamp(receipt), receipt, "entry")
+                self.assertEqual(target.quote_failure_counts[reason], failures + 1)
+                self.assertEqual(target.liquidity, before)
+
+    def test_probe_and_summary_leave_depth_unchanged(self) -> None:
+        target = book()
+        target.context.frame["orderbooks"] = {0: orderbook(volume=4)}
+        target.fill(0, 4, 10, stamp(0), 0, "entry")
+        before = copy.deepcopy(target.liquidity)
+        target.context.frame = {**frame(1), "orderbooks": {0: orderbook(1, volume=200)}}
         target.context.probing = True
         target._quote(0, "BUY", 10)
         target.context.probing = False
-        target.summary({0: 10}, {0: stamp(7)}, stamp(7))
-        with self.assertRaises(ValueError):
-            target.fill(0, 100, 10, stamp(7), 7, "entry")
+        target.summary({0: 10}, {0: stamp(1)}, stamp(1))
         self.assertEqual(target.liquidity, before)
+
+    def test_execution_plan_failure_precedes_all_account_changes(self) -> None:
+        target = book()
+        target.context.frame["orderbooks"] = {0: orderbook(volume=10)}
+        target.entry_requested[0] = 7
+        before = copy.deepcopy(target.__getstate__())
+        with (
+            patch.object(target, "fees", side_effect=ValueError("injected fee failure")),
+            self.assertRaisesRegex(ValueError, "injected fee failure"),
+        ):
+            target.fill(0, 5, 10, stamp(0), 0, "entry")
+        self.assertEqual(target.__getstate__(), before)
+
+    def test_executed_side_retains_market_specific_row_acceptance(self) -> None:
+        for market, fees in ((KR, KR_FEES), (US, DEFAULT_FEES)):
+            for side in ("BUY", "SELL"):
+                context = ExecutionContext("quotes", fees.copy(), market=market)
+                target = ExecutionBook(configurations(1)[0], market.code, "actual", context=context)
+                own, other = ("asks", "bids") if side == "BUY" else ("bids", "asks")
+                valid = [{"price": 1000, "volume": 3}]
+                for case, rows, opposite, expected in (
+                    ("one-sided", valid, [], None),
+                    ("zero opposite", valid, [{"price": 1000, "volume": 0}], None),
+                    ("bad opposite", valid, [{"price": 1000.5, "volume": 1}], None),
+                    ("missing opposite", valid, None, None),
+                    ("crossed", valid, [{"price": 1001 if side == "BUY" else 999, "volume": 3}],
+                     None),
+                    ("invalid tick", [{"price": 1000.5, "volume": 2}], valid,
+                     "quote_invalid" if market is KR else None),
+                    ("fraction", [{"price": 1000, "volume": 1.5}], valid,
+                     "quote_invalid" if market is KR else None),
+                    ("zero placeholder", [{"price": 0, "volume": 0}, *valid], valid,
+                     None if market is KR else "quote_invalid"),
+                    ("zero volume", [{"price": 1000, "volume": 0}, *valid], valid, None),
+                    ("empty", [], valid, "quote_empty_depth"),
+                    ("missing price", [{"volume": 3}], valid, "quote_invalid"),
+                    ("missing side", None, valid, "quote_invalid"),
+                ):
+                    with self.subTest(market=market.code, side=side, case=case):
+                        snap: dict[str, Any] = {"timestamp": stamp(0), "currency": market.currency}
+                        if rows is not None:
+                            snap[own] = rows
+                        if opposite is not None:
+                            snap[other] = opposite
+                        context.frame = {**frame(0), "orderbooks": {0: snap}}
+                        target.quote_failure_counts.clear()
+                        quote = target._quote(0, side, 1000)
+                        self.assertEqual(quote is None, expected is not None)
+                        failures = {expected: 1} if expected else {}
+                        self.assertEqual(target.quote_failure_counts, failures)
 
     def confirmed(
         self,

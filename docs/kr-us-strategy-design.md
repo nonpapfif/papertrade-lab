@@ -282,6 +282,10 @@ acceptance criterion fails without it.
 ### Account liquidity between observations
 
 Each account tracks displayed and remaining whole shares per symbol, bid or ask, and price.
+Each side has its own source timestamp. A present list with no executable whole shares is
+a valid empty display. A missing side or malformed row leaves that side at its last valid
+observation. Direct execution validates the requested side. Async delivery keeps its existing
+whole-book admission checks before forwarding a book to the account.
 Fills consume the eligible levels in price order. Each newer valid source timestamp adds
 only the increase in displayed quantity and caps the remainder at the current display.
 A missing price counts as zero. Its return is assumed to be new supply. The lossy feed proves

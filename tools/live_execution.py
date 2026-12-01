@@ -91,7 +91,17 @@ class ExecutionContext:
 
 
 EXECUTION_LIQUIDITY_VERSION = 1
-Depth = dict[tuple[str, float], tuple[int, int]]
+Depth = dict[float, tuple[int, int]]
+SideState = tuple[datetime, Depth]
+
+
+@dataclass
+class ExecutionPlan:
+    quantity: int
+    price: float
+    fees: dict[str, float]
+    source: str
+    remaining: dict[str, SideState]
 
 
 class ExecutionBook(Book):
@@ -120,7 +130,7 @@ class ExecutionBook(Book):
         self.entry_fees: dict[int, float] = {}
         self.entry_cost_krw: dict[int, float | None] = {}
         self.quote_failure_counts: Counter[str] = Counter()
-        self.liquidity: dict[int, tuple[datetime, Depth]] = {}
+        self.liquidity: dict[int, dict[str, SideState]] = {}
         self.closed_net = 0.0
         self.order_attempts: list[dict[str, Any]] = []
         self.position_net: dict[int, float] = {}
@@ -236,8 +246,8 @@ class ExecutionBook(Book):
             self.quote_failure_counts[reason] += 1
 
     def _depth(
-        self, symbol: int, snapshot: dict[str, Any], at: str, received: str | None = None
-    ) -> tuple[datetime, Depth]:
+        self, symbol: int, side: str, snapshot: dict[str, Any], at: str, received: str | None
+    ) -> SideState:
         source = datetime.fromisoformat(snapshot["timestamp"])
         age = (datetime.fromisoformat(at) - source).total_seconds()
         if age < 0 or received is not None and source > datetime.fromisoformat(received):
@@ -246,29 +256,25 @@ class ExecutionBook(Book):
             raise ValueError("quote_stale")
         if snapshot.get("currency") != self.context.market.currency:
             raise ValueError("quote_currency")
-        previous = self.liquidity.get(symbol)
+        previous = self.liquidity.get(symbol, {}).get(side)
         if previous and source < previous[0]:
             raise ValueError("quote_stale")
         old = previous[1] if previous else {}
-        displayed: dict[tuple[str, float], int] = {}
-        best = {}
-        for side, side_field in (("BUY", "asks"), ("SELL", "bids")):
-            prices = []
-            for row in snapshot[side_field]:
-                price, volume = float(row["price"]), float(row["volume"])
-                if self.context.market.code == "KR" and volume == 0:
-                    continue
-                if not (math.isfinite(price) and price > 0 and math.isfinite(volume)
-                        and volume >= 0 and self.context.market.valid_quote_level(price, volume)):
-                    raise ValueError("quote_invalid")
-                prices.append(price)
-                key = side, price
-                displayed[key] = displayed.get(key, 0) + math.floor(volume)
-            if not prices:
-                raise ValueError("quote_empty_depth")
-            best[side] = min(prices) if side == "BUY" else max(prices)
-        if best["SELL"] > best["BUY"]:
-            raise ValueError("quote_crossed")
+        displayed: dict[float, int] = {}
+        rows = snapshot["asks" if side == "BUY" else "bids"]
+        if not isinstance(rows, (list, tuple)):
+            raise TypeError("quote_invalid")
+        for row in rows:
+            price, volume = float(row["price"]), float(row["volume"])
+            if self.context.market.code == "KR" and volume == 0:
+                continue
+            if not (math.isfinite(price) and price > 0 and math.isfinite(volume) and volume >= 0):
+                raise ValueError("quote_invalid")
+            if volume and not self.context.market.valid_quote_level(price, volume):
+                raise ValueError("quote_invalid")
+            whole = math.floor(volume)
+            if whole:
+                displayed[price] = displayed.get(price, 0) + whole
         if previous and source == previous[0]:
             if displayed != {key: value[0] for key, value in old.items()}:
                 raise ValueError("quote_conflict")
@@ -279,16 +285,23 @@ class ExecutionBook(Book):
             depth[key] = quantity, min(quantity, left + max(0, quantity - prior))
         return source, depth
 
+    def _observed_side(
+        self, symbol: int, side: str, snapshot: dict[str, Any], at: str, received: str | None
+    ) -> SideState | None:
+        try:
+            return self._depth(symbol, side, snapshot, at, received)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+
     def observe(
         self, symbol: int, snapshot: dict[str, Any], at: str, received: str | None = None
     ) -> None:
         if self.context.probing or self.training_proxy or self.context.mode != "quotes":
             return
-        try:
-            observed = self._depth(symbol, snapshot, at, received)
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return
-        self.liquidity[symbol] = observed
+        for side in ("BUY", "SELL"):
+            observed = self._observed_side(symbol, side, snapshot, at, received)
+            if observed is not None:
+                self.liquidity.setdefault(symbol, {})[side] = observed
 
     def observe_frame(self, frame: dict[str, Any]) -> None:
         for field_name, at in (
@@ -312,6 +325,12 @@ class ExecutionBook(Book):
         *,
         record_failure: bool = True,
     ) -> tuple[list[tuple[float, int]], str] | None:
+        view = self._quote_view(symbol, side, last, record_failure=record_failure)
+        return (view[0], view[1]) if view else None
+
+    def _quote_view(
+        self, symbol: int, side: str, last: float, *, record_failure: bool
+    ) -> tuple[list[tuple[float, int]], str, SideState | None] | None:
         frame = self.context.frame
         at = frame["at"]
         capacity = (
@@ -320,7 +339,7 @@ class ExecutionBook(Book):
         )
         if self.context.mode == "last" or self.training_proxy:
             source = frame.get("source_times", {}).get(symbol, at)
-            return [(last, max(1, capacity))], source
+            return [(last, max(1, capacity))], source, None
         books = frame.get("orderbooks", {})
         failures = frame.get("orderbook_failures", {})
         snapshot = books.get(symbol, books.get(str(symbol)))
@@ -331,25 +350,26 @@ class ExecutionBook(Book):
         else:
             try:
                 source = snapshot["timestamp"]
-                _, depth = self._depth(
-                    symbol, snapshot, at, frame.get("confirmation_received_at", {}).get(symbol)
+                state = self._depth(
+                    symbol, side, snapshot, at,
+                    frame.get("confirmation_received_at", {}).get(symbol)
                 )
                 levels = sorted(
-                    ((price, left) for (direction, price), (_, left) in depth.items()
-                     if direction == side and left), reverse=side == "SELL",
+                    ((price, left) for price, (_, left) in state[1].items() if left),
+                    reverse=side == "SELL",
                 )
                 if levels:
                     confirmed = (
                         self._confirmation_levels(symbol, side, levels, source)
                         if record_failure else levels
                     )
-                    return (confirmed, source) if confirmed else None
+                    return (confirmed, source, state) if confirmed else None
                 reason = "quote_empty_depth"
             except (KeyError, TypeError, ValueError, OverflowError) as exc:
                 reason = str(exc) if str(exc).startswith("quote_") else "quote_invalid"
         if self.context.probing and not attempted and reason in {"quote_missing", "quote_stale"}:
             self.context.requested.add(symbol)
-            return [(last, max(1, capacity))], at
+            return [(last, max(1, capacity))], at, None
         if record_failure:
             self._failure(reason or "quote_invalid")
         return None
@@ -363,13 +383,25 @@ class ExecutionBook(Book):
         *,
         record_failure: bool = True,
     ) -> tuple[float, dict[str, float], str] | None:
-        quote = self._quote(symbol, side, last, record_failure=record_failure)
-        if quote is None:
+        plan = self._plan(symbol, side, quantity, last, record_failure=record_failure)
+        return (plan.price, plan.fees, plan.source) if plan else None
+
+    def _plan(
+        self, symbol: int, side: str, quantity: int, last: float, *,
+        record_failure: bool = True, partial: bool = False, consume: bool = False,
+    ) -> ExecutionPlan | None:
+        view = self._quote_view(symbol, side, last, record_failure=record_failure)
+        if view is None:
             return None
-        levels, source = quote
+        levels, source, state = view
+        if partial:
+            quantity = min(quantity, sum(volume for _, volume in levels))
+        updated = (state[0], state[1].copy()) if consume and state is not None else None
         remaining, notional = quantity, 0.0
         for price, volume in levels:
             take = min(remaining, volume)
+            if updated is not None:
+                updated[1][price] = updated[1][price][0], volume - take
             notional += take * price
             remaining -= take
             if remaining == 0:
@@ -387,7 +419,18 @@ class ExecutionBook(Book):
             if self.context.mode == "quotes"
             else {key: 0.0 for key in self.fee_totals}
         )
-        return notional / quantity, fees, source
+        observations = {}
+        if updated is not None:
+            observations[side] = updated
+            opposite = "SELL" if side == "BUY" else "BUY"
+            frame = self.context.frame
+            books = frame["orderbooks"]
+            snapshot = books.get(symbol, books.get(str(symbol)))
+            received = frame.get("confirmation_received_at", {}).get(symbol)
+            other = self._observed_side(symbol, opposite, snapshot, frame["at"], received)
+            if other is not None:
+                observations[opposite] = other
+        return ExecutionPlan(quantity, notional / quantity, fees, source, observations)
 
     def _buy_quantity(self, symbol: int, amount: float, last: float) -> int:
         quote = self._quote(symbol, "BUY", last)
@@ -544,27 +587,17 @@ class ExecutionBook(Book):
             )
         ):
             raise ValueError("Live fills cannot short or sell more than the held quantity")
-        count = requested
-        if entry:
-            requested = max(count, self.entry_requested.pop(symbol, count))
-        if not entry and self.context.schedule.get("allow_partial_exits", 0):
-            quote = self._quote(symbol, side, price)
-            available = (
-                sum(volume for _, volume in quote[0])
-                if quote is not None
-                else 0
-            )
-            count = min(count, max(0, available))
-            if not count:
-                self._attempt(symbol, side, requested, 0)
-                return
-        execution = self._execution(symbol, side, count, price)
-        if execution is None:
+        plan = self._plan(
+            symbol, side, requested, price,
+            partial=not entry and bool(self.context.schedule.get("allow_partial_exits", 0)),
+            consume=not self.context.probing,
+        )
+        if plan is None:
             if entry:
                 raise RuntimeError("A virtual entry must be planned against executable depth")
             self._attempt(symbol, side, requested, 0)
             return
-        actual_price, fees, source = execution
+        count, actual_price, fees, source = plan.quantity, plan.price, plan.fees, plan.source
         total_fee = fees[self.total_fee_key]
         if entry and count * actual_price + total_fee > self.cash:
             raise ValueError("Fee-inclusive virtual entry exceeds available cash")
@@ -614,22 +647,10 @@ class ExecutionBook(Book):
                 if fx is not None and entry_basis is not None
                 else None
             )
-        if self.context.mode == "quotes" and not self.training_proxy and not self.context.probing:
-            frame = self.context.frame
-            books = frame["orderbooks"]
-            snapshot = books.get(symbol, books.get(str(symbol)))
-            timestamp, depth = self._depth(symbol, snapshot, frame["at"])
-            quote = self._quote(symbol, side, price)
-            assert quote is not None
-            depth = depth.copy()
-            remaining = count
-            for level, left in quote[0]:
-                take = min(remaining, left)
-                depth[side, level] = depth[side, level][0], left - take
-                remaining -= take
-                if not remaining:
-                    break
-            self.liquidity[symbol] = timestamp, depth
+        if plan.remaining:
+            self.liquidity.setdefault(symbol, {}).update(plan.remaining)
+        if entry:
+            requested = max(count, self.entry_requested.pop(symbol, count))
         self._attempt(symbol, side, requested, count)
         if self.detailed:
             trade = self.trades[-1]
@@ -879,7 +900,8 @@ class LiveWeekEngine(WeekEngine):
         )
         result["depth_assumption"] = (
             "Each virtual account independently uses the supplied visible depth; consumed "
-            "depth stays consumed until displayed size increases at that price. Active live IOC estimates "
+            "depth stays consumed until displayed size increases at that price. "
+            "Active live IOC estimates "
             "require a post-decision quote update after a one-second assumed latency floor. "
             "The initial best ask/bid sets a limit. Available confirmed depth can fill only "
             "part of a request; the remainder is canceled, not queued. These are conditional "

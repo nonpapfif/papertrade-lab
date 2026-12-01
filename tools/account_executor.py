@@ -261,14 +261,17 @@ class _Patch:
             )
             or not isinstance(depth, dict)
             or not all(
-                type(symbol) is int and isinstance(state, tuple) and len(state) == 2
-                and isinstance(state[0], datetime) and state[0].tzinfo is not None
-                and isinstance(state[1], dict) and all(
-                    isinstance(key, tuple) and len(key) == 2 and key[0] in ("BUY", "SELL")
-                    and _finite_amount(key[1]) and key[1] > 0
-                    and isinstance(pair, tuple) and len(pair) == 2
-                    and all(type(value) is int for value in pair) and 0 <= pair[1] <= pair[0]
-                    for key, pair in state[1].items()
+                type(symbol) is int and isinstance(state, dict)
+                and bool(state) and state.keys() <= {"BUY", "SELL"} and all(
+                    isinstance(observation, tuple) and len(observation) == 2
+                    and isinstance(observation[0], datetime) and observation[0].tzinfo is not None
+                    and isinstance(observation[1], dict) and all(
+                        _finite_amount(price) and price > 0 and isinstance(pair, tuple)
+                        and len(pair) == 2 and all(type(value) is int for value in pair)
+                        and 0 <= pair[1] <= pair[0]
+                        for price, pair in observation[1].items()
+                    )
+                    for observation in state.values()
                 )
                 for symbol, state in depth.items()
             )

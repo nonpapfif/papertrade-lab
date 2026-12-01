@@ -535,7 +535,9 @@ class AsyncLayeredPaper(LayeredPaper):
         del self.pending[symbol]
         state = self.book.liquidity.get(symbol)
         if symbol not in self.book.positions and state and all(
-            displayed == left for displayed, left in state[1].values()
+            displayed == left
+            for _, levels in state.values()
+            for displayed, left in levels.values()
         ):
             del self.book.liquidity[symbol]
 
