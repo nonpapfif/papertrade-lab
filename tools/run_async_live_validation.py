@@ -1917,6 +1917,8 @@ async def _campaign(
     )
 
     def record(kind: str, **payload: Any) -> None:
+        if kind == "stream_symbol_failure" and payload.get("code") == "invalid_response":
+            stats["malformed_books"]["stream_invalid_response"] += 1
         log.write(json.dumps({"at": now(), "kind": kind, **payload}) + "\n")
         if kind == "slot_command" and payload["disposition"] == "applied":
             resync.set()
@@ -1966,6 +1968,7 @@ async def _campaign(
         **({"capital": capital} if slots is None else {"experiment": "shared_feed_slots"}),
         **({"market": market.code, "currency": market.currency} if constrained else {}),
         "duration_seconds": duration,
+        "malformed_books": {"stream_invalid_response": 0, "rest_invalid_payload": 0},
         "rest_cycles": [],
         "price_sweeps": {
             "delays": 0, "wait_seconds": 0.0, "successful": 0,
@@ -2193,6 +2196,9 @@ async def _campaign(
             async def symbol_failure(
                 symbol: str, error: ApiError, *, chart_request: bool = False,
             ) -> None:
+                if not chart_request and error.code == "invalid_payload":
+                    stats["malformed_books"]["rest_invalid_payload"] += 1
+
                 async def before_chart_wait() -> None:
                     await recover_held()
                     collector_progress(waiting=True)

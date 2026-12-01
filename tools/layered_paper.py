@@ -9,7 +9,7 @@ from itertools import pairwise
 from typing import Any
 from typing import TypedDict as _TypedDict
 
-from tools.live_execution import DEFAULT_FEES, KR_FEES, ExecutionBook, ExecutionContext
+from tools.live_execution import DEFAULT_FEES, KR_FEES, ExecutionBook, ExecutionContext, classify_book
 from tools.paper_market import US, PaperMarket
 from tools.strategy_catalog import REBOUND_NET_TARGET, REBOUND_SPREAD_GUARDED
 
@@ -53,10 +53,10 @@ class _MidpointChanges(_TypedDict):
 
 
 def midpoint_changes(feature: Feature, book: dict[str, Any]) -> _MidpointChanges:
-    price = (
-        min(float(row["price"]) for row in book["asks"])
-        + max(float(row["price"]) for row in book["bids"])
-    ) / 2
+    kind, asks, bids = classify_book(US, book)
+    if kind != "two_sided":
+        raise ValueError("Midpoint requires a valid two-sided USD book")
+    price = (min(asks) + max(bids)) / 2
     return {
         "price": price,
         "r5": price / (feature.price / (1 + feature.r5)) - 1,

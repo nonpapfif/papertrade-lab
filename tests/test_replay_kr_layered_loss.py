@@ -106,6 +106,35 @@ class ReplayAttributionTests(unittest.TestCase):
         account._process(event(4, 997, 998, momentum_invalidated))
         self.assertEqual(account.pending[0].side, "SELL")
 
+    def test_missing_decision_and_confirmation_asks_are_independent(self) -> None:
+        for decision_missing, fill_missing in ((True, False), (False, True), (True, True)):
+            with self.subTest(decision=decision_missing, fill=fill_missing):
+                account = experiment("control")
+                entry = event(2, 995, 996)
+                decision = event(3, 990, 991, replace(FEATURE, r5=-0.004))
+                sale = event(4, 990, 991)
+                if decision_missing:
+                    decision["book"]["asks"] = []
+                if fill_missing:
+                    sale["book"]["asks"] = []
+                for row in (event(1, 995, 996), entry, decision, sale):
+                    account._process(row)
+                result = account_attribution(
+                    account, [quote_bounds(row["book"]) for row in (entry, sale)],
+                    {0: "005930"}, {},
+                )
+                fill = result["fills"][-1]
+                self.assertEqual(fill["decision_ask"], None if decision_missing else 991)
+                self.assertEqual(fill["fill_ask"], None if fill_missing else 991)
+                self.assertEqual(fill["fill_midpoint"], None if fill_missing else 990.5)
+                self.assertEqual(fill["quoted_half_spread_krw"], None if fill_missing else 5)
+                self.assertEqual(fill["execution_vs_touch_krw"], 0)
+                self.assertEqual(result["fixed_fill_mark_pnl_without_fees_krw"], -60)
+                self.assertEqual(result["fixed_fill_mark_pnl_at_midpoints_without_fees_krw"],
+                                 None if fill_missing else -50)
+                for totals in (result["totals"], result["by_symbol"][0]):
+                    self.assertEqual(totals["quoted_half_spread_krw"], None if fill_missing else 10)
+
     def test_fee_and_midpoint_attribution_reconciles_fixed_fills(self) -> None:
         account = experiment("control")
         entry = event(2, 995, 996)
