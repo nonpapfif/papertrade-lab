@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
@@ -22,6 +23,56 @@ def timestamp(value: Any, field: str) -> datetime:
     return date
 
 
+_PRIVATE = frozenset(
+    {
+        "authorization",
+        "authentication",
+        "headers",
+        "accesstoken",
+        "refreshtoken",
+        "clientsecret",
+        "apikey",
+        "credentials",
+        "clientid",
+        "cookie",
+        "xapikey",
+        "proxyauthorization",
+        "setcookie",
+        "idtoken",
+        "bearertoken",
+        "password",
+        "passwords",
+        "privatekey",
+        "privatekeys",
+    }
+)
+
+
+def _validate_fields(
+    value: Any, cutoff: datetime | None = None, active: set[int] | None = None
+) -> None:
+    if not isinstance(value, (Mapping, list, tuple)):
+        return
+    if active is None:
+        active = set()
+    if id(value) in active:
+        raise ValueError("Circular research evidence")
+    active.add(id(value))
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str) and re.sub(r"[_\s.\-]", "", key.casefold()) in _PRIVATE:
+                raise ValueError("Research evidence contains a credential field")
+            if cutoff is not None and key in {"timestamp", "received_at", "published_at", "as_of"}:
+                if timestamp(item, "Evidence time") > cutoff:
+                    raise ValueError("Research evidence exceeds its cutoff")
+            else:
+                _validate_fields(item, cutoff, active)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_fields(item, cutoff, active)
+    active.remove(id(value))
+
+
 def research_evidence(
     snapshot: dict,
     inputs: dict | None,
@@ -29,15 +80,22 @@ def research_evidence(
     *,
     shape_error: type[TypeError | ValueError],
 ) -> dict:
+    for value in (snapshot, inputs, provider_status):
+        _validate_fields(value)
+    if provider_status is not None and not (
+        isinstance(provider_status, Mapping) and not provider_status
+    ):
+        raise ValueError("Research provider status is unsupported")
     detached = json.loads(
         json_text(
             {
                 "snapshot": snapshot,
                 "inputs": inputs,
-                "provider_status": provider_status,
+                "provider_status": None,
             }
         )
     )
+    _validate_fields(detached)
     snapshot, inputs = detached["snapshot"], detached["inputs"]
     if not isinstance(snapshot, dict):
         raise shape_error("Research snapshot must be a JSON object")
@@ -49,6 +107,7 @@ def research_evidence(
     ):
         raise ValueError("Research snapshot requires a supported market and a symbol")
     cutoff = timestamp(snapshot.get("as_of"), "snapshot as_of")
+    _validate_fields(snapshot, cutoff)
     inputs = {} if inputs is None else inputs
     if not isinstance(inputs, dict) or inputs.keys() - set(INPUT_GROUPS):
         raise ValueError("Research inputs must use the news, fundamentals, or sentiment groups")
@@ -72,6 +131,7 @@ def research_evidence(
             if published > cutoff:
                 future += 1
                 continue
+            _validate_fields(record, cutoff)
             eligible.append(record)
         available[group] = eligible
         unavailable[group] = {
@@ -83,8 +143,6 @@ def research_evidence(
         "inputs": available,
         "input_availability": unavailable,
     }
-    if detached["provider_status"]:
-        evidence["provider_status"] = detached["provider_status"]
     return evidence
 
 

@@ -10,17 +10,12 @@ fills and allowlisted Toss market data. See [project direction](docs/project-dir
 The canonical source is [nonpapfif/papertrade-lab](https://github.com/nonpapfif/papertrade-lab)
 on `master`. Run commands from the relevant checkout root with Python 3.12 or later. The base
 package uses the standard library. Live streaming uses the `websocket-probe` extra. Optional
-TradingAgents sessions use the `research` extra and the configured Codex CLI. Local isolated
-predictors and the deployed background jobs use macOS.
-
-This checkout also includes [Toss Trading Lab](apps/toss-trading-lab/README.md). It has its own
-package, CLI, test suite, and paper ledgers. Both applications use the research source in
-`papertrade/research/`.
+TradingAgents research is retained as a library for a later stock-selection comparison.
+Production AI calls for this purpose are prohibited. See [the core contract](docs/research-core.md).
 
 | Task | How to run |
 | --- | --- |
 | KR loss review and next-session comparison | Run `tools.strategy_review_cycle` with `--market KR` and the audited rebound evidence. |
-| Toss Trading Lab | Run `python -m tosslab.cli --help` from the checkout root. The Toss guide covers installing the `tosslab` command. |
 | Other live and offline tasks | The execution inventory lists the entry points and their inputs. |
 
 See [paired strategy review](docs/strategy-review-cycle.md) for commands and
@@ -33,9 +28,6 @@ For the post-close review and next-session Docker path, see
 
 - [Loss review and next-session decision](tools/strategy_review_cycle.py) uses the
   [KR scheduler](tools/schedule_async_live_validation.py). Paired review supports KR only.
-- [Shared research sessions](tools/research_session.py) compare three virtual accounts.
-- [Offline paper engine](paper_engine/README.md) implements the deterministic account and
-  execution model for recorded or injected observations.
 
 ## Results and recovery
 
@@ -61,10 +53,6 @@ python3.12 -m unittest tests.test_strategy_review_cycle tests.test_slot_control
 
 Expect an `OK` summary. The checks cover a matched comparison, a missing-evidence disposition,
 and slot command handling. The full regression command is `python3.12 -m unittest discover -s tests`.
-
-From the same checkout root, run `python3.12 -m unittest discover -s toss_tests` for the
-Toss Trading Lab suite. Install `./apps/toss-trading-lab[research]` to include its pinned graph
-tests.
 
 ## Reference guides
 
