@@ -12,6 +12,16 @@ from tools.paper_campaign.recovery import SessionRecovery
 from tools.slot_control import SPOOL_NAME, SlotCommand, SlotControl
 
 
+def attempt_directory(schedule: Path, attempt: int) -> Path:
+    return schedule / "attempts" / str(attempt) if attempt > 1 else schedule
+
+
+def run_status_path(schedule: Path, status: dict[str, Any]) -> Path:
+    restarts = status.get("restarts")
+    attempt = len(restarts) + 1 if restarts else 1
+    return attempt_directory(schedule, attempt) / "run" / "status.json"
+
+
 class SessionRunner:
     def __init__(
         self, source_commit: str, source_digest: str, recovery: SessionRecovery | None = None
@@ -71,10 +81,7 @@ class SessionRunner:
             return {"state": "blocked", "reason": "scheduler_source_unverified"}
         if result["returncode"] != 0 or status.get("state") != "complete":
             return {"state": status.get("state", "blocked"), "reason": "finite_schedule_failed"}
-        worker = schedule
-        if restarts := status.get("restarts"):
-            worker = schedule / "attempts" / str(len(restarts) + 1)
-        summary = read_json(worker / "run" / "status.json")
+        summary = read_json(run_status_path(schedule, status))
         with SlotControl.open(schedule / SPOOL_NAME) as control:
             commands = control.report()["commands"]
         return {
@@ -93,10 +100,7 @@ class SessionRunner:
         status = read_json(status_path)
         if status.get("state") != "running":
             return None
-        worker = schedule
-        if restarts := status.get("restarts"):
-            worker = schedule / "attempts" / str(len(restarts) + 1)
-        runtime_status = worker / "run" / "status.json"
+        runtime_status = run_status_path(schedule, status)
         if not runtime_status.exists():
             return None
         with SlotControl.open(spool) as control:

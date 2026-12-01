@@ -62,6 +62,16 @@ def _validate(spec: dict[str, Any]) -> None:
         raise RuntimeError("Job stop time must be finite")
 
 
+def _record_exit(directory: Path, returncode: int, **details: str | bool) -> None:
+    atomic_json(
+        directory / "exit.json", {"returncode": returncode, "finished_at": time.time(), **details},
+    )
+
+
+def _record_process(directory: Path, name: str, pid: int) -> None:
+    atomic_json(directory / name, {"pid": pid, "identity": process_identity(pid)})
+
+
 def start_job(
     directory: Path,
     argv: list[str],
@@ -109,24 +119,11 @@ def start_job(
                 start_new_session=True,
             )
         except OSError as error:
-            atomic_json(
-                directory / "exit.json",
-                {
-                    "returncode": -1,
-                    "finished_at": time.time(),
-                    "error_type": type(error).__name__,
-                },
-            )
+            _record_exit(directory, -1, error_type=type(error).__name__)
             raise
     threading.Thread(target=process.wait, daemon=True).start()
     # This is diagnostic only: the worker owns its authoritative identity file.
-    atomic_json(
-        directory / "launcher.json",
-        {
-            "pid": process.pid,
-            "identity": process_identity(process.pid),
-        },
-    )
+    _record_process(directory, "launcher.json", process.pid)
 
 
 def poll_job(directory: Path) -> dict[str, Any] | None:
@@ -188,13 +185,7 @@ def _child(directory: Path) -> int:
                 stdout=output,
                 stderr=errors,
             )
-            atomic_json(
-                directory / "target.json",
-                {
-                    "pid": process.pid,
-                    "identity": process_identity(process.pid),
-                },
-            )
+            _record_process(directory, "target.json", process.pid)
             cutoff_stop = False
             stop_after = spec.get("stop_after")
             try:
@@ -210,24 +201,10 @@ def _child(directory: Path) -> int:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     returncode = process.wait()
-        atomic_json(
-            directory / "exit.json",
-            {
-                "returncode": returncode,
-                "finished_at": time.time(),
-                **({"cutoff_stop": True} if cutoff_stop else {}),
-            },
-        )
+        _record_exit(directory, returncode, **({"cutoff_stop": True} if cutoff_stop else {}))
         return 0
     except Exception as error:  # noqa: BLE001 - persist a failed child result, never success
-        atomic_json(
-            directory / "exit.json",
-            {
-                "returncode": -1,
-                "finished_at": time.time(),
-                "error_type": type(error).__name__,
-            },
-        )
+        _record_exit(directory, -1, error_type=type(error).__name__)
         return 1
 
 

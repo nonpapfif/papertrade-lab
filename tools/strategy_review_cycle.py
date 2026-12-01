@@ -21,14 +21,14 @@ from papertrade.api import ApiError, MarketClient
 from papertrade.core import SafetyError, Settings
 from papertrade.jsonio import atomic_json, read_json
 from tools.paper_campaign.evidence import compact_rows
+from tools.paper_campaign.runner import run_status_path
 from tools.paper_market import KR, US, PaperMarket
 from tools.source_identity import command, file_digest, tree_digest
 from tools.strategy_catalog import ENTRY_OPTIONS, REBOUND_NET_TARGET
-from tools.strategy_review_handoff import load_next_plan, write_handoff
+from tools.strategy_review_handoff import MAX_RETEST_LOSS_PCT, SLOT, load_next_plan, write_handoff
 from tools.upstream_paper_accounts import REWARD_RISK_PROFILES, reward_risk_profiles
 
 ROOT = Path(__file__).resolve().parents[1]
-SLOT = "rebound-entry-cost"
 US_ACCOUNTS = tuple(REWARD_RISK_PROFILES)
 
 
@@ -105,9 +105,6 @@ def review_loss(market: str, evidence: Path) -> dict[str, Any]:
     }
 
 
-MAX_RETEST_LOSS_PCT = 5.0
-
-
 def decide(
     incumbent: float | None, candidate: float | None, *, complete: bool, traded: bool
 ) -> dict[str, Any]:
@@ -161,10 +158,9 @@ def run_kr(output: Path, plan: dict[str, Any]) -> tuple[int, Path]:
         "--source-digest", plan["source_digest"], "--source-commit", plan["source_commit"],
         "--recover", "--dynamic-slots", "--campaign-plan", str(path),
     ], cwd=ROOT, check=False)
-    status = schedule / "status.json"
-    restarts = read_json(status).get("restarts", []) if status.is_file() else []
-    worker = schedule / "attempts" / str(len(restarts) + 1) if restarts else schedule
-    return result.returncode, worker / "run" / "status.json"
+    status_path = schedule / "status.json"
+    status = read_json(status_path) if status_path.is_file() else {}
+    return result.returncode, run_status_path(schedule, status)
 
 
 def wait_until(at: datetime) -> None:
