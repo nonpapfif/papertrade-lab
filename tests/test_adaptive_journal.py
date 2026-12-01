@@ -322,6 +322,20 @@ class DirectRuntimePublicationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
+    def test_ordinary_resume_refuses_retired_search_sources_without_mutation(self) -> None:
+        current = journal_identity(100, DEADLINE)
+        previous = {**current, "source_sha256": {
+            **current["source_sha256"], "tools/search_portfolios.py": "historical",
+        }}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "journal.db"
+            with AdaptiveJournal.open(path, previous, resume=False) as journal:
+                journal.append({"kind": "initial"})
+            before = read_status(path)
+            with self.assertRaises(JournalError), AdaptiveJournal.open(path, current, resume=True):
+                self.fail("A journal with a different source set resumed")
+            self.assertEqual(read_status(path), before)
+
     def test_liquidity_version_on_resume(self) -> None:
         current = journal_identity(100, DEADLINE)
         key = "execution_liquidity_version"

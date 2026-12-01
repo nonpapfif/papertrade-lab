@@ -89,17 +89,13 @@ SOURCES = (
     "tools/market_stream.py",
     "tools/paper_market.py",
     "tools/probe_toss_websocket.py",
-    "tools/replay_market_day.py",
-    "tools/research_metadata.py",
     "tools/runtime_audit.py",
-    "tools/search_portfolios.py",
     "tools/shared_feed_slots.py",
     "tools/slot_control.py",
     "tools/source_identity.py",
     "tools/strategy_catalog.py",
     "tools/toss_order_contract.py",
     "tools/us_adaptive_ai.py",
-    "tools/week_hypotheses.py",
 )
 HELD_QUOTE_RETRY_SECONDS = 5.0
 STALE_BOOK_RETRY_SECONDS = 2 * HELD_QUOTE_RETRY_SECONDS

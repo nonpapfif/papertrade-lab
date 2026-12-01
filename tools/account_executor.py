@@ -19,9 +19,8 @@ from typing import Any, Literal, cast
 
 from tools.async_layered_paper import AsyncLayeredPaper, Intent
 from tools.layered_paper import Feature
-from tools.live_execution import SideState
+from tools.live_execution import Position, SideState
 from tools.runtime_audit import RuntimeAudit, RuntimeAuditError
-from tools.search_portfolios import Position
 
 MODULE = "account_evaluation"
 EXECUTE = "execute"

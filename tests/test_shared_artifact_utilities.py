@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import sqlite3
 import stat
 import tempfile
 import unittest
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -27,7 +25,6 @@ from papertrade.jsonio import (
     recorded_json,
     save_canonical_json,
 )
-from tools.research_metadata import read_metadata, write_metadata
 from tools.source_identity import file_digest, tree_digest
 
 AT = datetime(2026, 11, 10, 15, 0, 15, tzinfo=UTC)
@@ -117,30 +114,7 @@ class SharedArtifactTests(unittest.TestCase):
             self.assertEqual(tree_digest(self.root), ordinary)
         self.assertEqual(file_digest(artifact), hashlib.sha256(b"abc").hexdigest())
 
-    def test_metadata_retains_caller_encoding_and_existing_default(self) -> None:
-        with closing(sqlite3.connect(":memory:")) as db:
-            db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            self.assertEqual(read_metadata(db, "key", "missing"), "missing")
-            value = {"z": "caf\u00e9", "a": 1}
-            write_metadata(db, "key", value, encode=canonical_json)
-            (ascii_value,) = db.execute("SELECT value FROM metadata").fetchone()
-            self.assertEqual(ascii_value, '{"a":1,"z":"caf\\u00e9"}')
-            write_metadata(db, "key", value, encode=recorded_json)
-            (unicode_value,) = db.execute("SELECT value FROM metadata").fetchone()
-            self.assertEqual(unicode_value, '{"z":"caf\u00e9","a":1}')
-            self.assertEqual(read_metadata(db, "key"), value)
-
     def test_iso_clock_uses_the_utc_datetime_owner(self) -> None:
         self.assertEqual(now_utc().utcoffset(), AT.utcoffset())
         with patch("papertrade.clock.now_utc", return_value=AT):
             self.assertEqual(utc_iso(), "2026-11-10T15:00:15+00:00")
-
-    def test_required_metadata_distinguishes_a_missing_row_from_json_null(self) -> None:
-        from tools.run_week_experiment import metadata
-
-        with closing(sqlite3.connect(":memory:")) as db:
-            db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            with self.assertRaisesRegex(ValueError, "Missing experiment metadata: absent"):
-                metadata(db, "absent")
-            write_metadata(db, "null", None, encode=canonical_json)
-            self.assertIsNone(metadata(db, "null"))
