@@ -12,6 +12,10 @@ state/
 .idea/
 .venv/
 venv/
+build/
+dist/
+*.egg-info/
+reports/
 .env.*
 !.env.example
 !.env.template
@@ -22,9 +26,7 @@ venv/
 *.p12
 *.pfx
 *.pid
-*.sqlite
-*.sqlite-*
-*.sqlite3
+*.sqlite*
 *.db
 *.db-*
 *.zip

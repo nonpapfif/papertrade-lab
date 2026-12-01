@@ -13,6 +13,10 @@ package uses the standard library. Live streaming uses the `websocket-probe` ext
 TradingAgents sessions use the `research` extra and the configured Codex CLI. Local isolated
 predictors and the deployed background jobs use macOS.
 
+This checkout also includes [Toss Trading Lab](docs/toss-trading-lab/README.md). It has its own
+package, CLI, test suite, and paper ledgers. Both applications use the research source in
+`papertrade/research/`.
+
 | Task | How to run |
 | --- | --- |
 | KR loss review and next-session comparison | Run `tools.strategy_review_cycle` with `--market KR` and the audited rebound evidence. |
@@ -20,6 +24,7 @@ predictors and the deployed background jobs use macOS.
 | Recurring KR/US campaign | The deployed macOS LaunchAgent runs the campaign controller from its frozen checkout. |
 | Refactor supervisor | A separate LaunchAgent runs validation and reviews. |
 | Free-simulation worker | Five independent launchd roles share the free-simulation ledger. |
+| Toss Trading Lab | Run `python -m tosslab.cli --help` from the checkout root. The Toss guide covers installing the `tosslab` command. |
 | Other live and offline tasks | The execution inventory lists the entry points and their inputs. |
 
 See [paired strategy review](docs/strategy-review-cycle.md) for commands and
@@ -66,6 +71,9 @@ Expect an `OK` summary. The checks cover a matched comparison, a missing-evidenc
 and slot command handling. The full regression command is `python3.12 -m unittest discover -s tests`.
 Set `PAPERTRADE_DAY_TRADER_SOURCE` to the pinned Day Trader checkout to include the upstream
 fixture tests. See [execution and recovery](docs/execution.md) for the next operational check.
+
+From the same checkout root, run `python3.12 -m unittest discover -s toss_tests` for the
+Toss Trading Lab suite. Install `./tosslab[research]` to include its pinned graph tests.
 
 ## Reference guides
 
