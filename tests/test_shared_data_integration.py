@@ -342,23 +342,27 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
         accepted = json.dumps({
             "type": "message", "topic": "orderbook:us:A", "data": self.book(START),
         })
-        fixtures = (
+        fixtures: list[tuple[tuple[str | bytes, ...], tuple[tuple[str | bytes, str], ...], bool]] = [
             ((malformed,), ((malformed, "invalid_json"),), False),
             (('["secret-fixture"]',), (('["secret-fixture"]', "non_object"),), False),
-            (('{"type": "secret-fixture"}',),
-             (('{"type": "secret-fixture"}', "unknown_type"),), False),
+            ((acknowledgement, '{"type": "secret-fixture"}', accepted, malformed),
+             (('{"type": "secret-fixture"}', "unknown_type"), (malformed, "invalid_json")), True),
             ((invalid_ack,), ((invalid_ack, "invalid_subscription"),), False),
             ((mismatched_ack,), ((mismatched_ack, "subscription_mismatch"),), False),
             ((acknowledgement, unsubscribed, accepted, malformed),
              ((unsubscribed, "unexpected_topic"), (malformed, "invalid_json")), True),
             ((acknowledgement, bad_book, accepted, malformed),
              ((bad_book, "invalid_orderbook_data"), (malformed, "invalid_json")), True),
-        )
+        ]
+        for code in ("auth-revoked", "server-shutdown", "other"):
+            error_wire = json.dumps({"type": "error", "error": {"code": code}})
+            fixtures.append(((error_wire,), ((error_wire, "unknown_type"),), False))
         for frames, rejected, valid_book_expected in fixtures:
             with (
                 self.subTest(code=rejected[0][1]),
                 tempfile.TemporaryDirectory() as directory,
                 patch.dict("sys.modules", modules),
+                patch("tools.market_stream.connect_market_stream", connect),
                 patch("tools.run_async_live_validation.Settings.load", return_value=settings),
                 patch("tools.run_async_live_validation.CachedTokenClient", return_value=self.client),
                 patch("tools.run_async_live_validation.read_spec", return_value=b"{}"),
@@ -434,7 +438,7 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 }[operation]
                 local_operation.side_effect = error
                 with (
-                    patch("websockets.asyncio.client.connect", return_value=connection) as connect,
+                    patch("tools.market_stream.connect_market_stream", return_value=connection) as connect,
                     self.assertRaises(OSError) as raised,
                 ):
                     await asyncio.wait_for(

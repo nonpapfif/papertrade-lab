@@ -127,7 +127,11 @@ def subscription_topics(market: str, symbols: list[str]) -> set[str]:
 def connect_market_stream(url: str, token: str) -> contextlib.AbstractAsyncContextManager[Any]:
     from websockets.asyncio.client import connect
 
-    return connect(
+    class NoRedirect(connect):
+        def process_redirect(self, exc: Exception) -> Exception:
+            return exc
+
+    return NoRedirect(
         url,
         additional_headers={"Authorization": "Bearer " + token},
         proxy=None,

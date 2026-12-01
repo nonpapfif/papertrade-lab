@@ -97,6 +97,9 @@ identical command retries after the schedule closes so the operator can retrieve
 
 Each REST sweep reads the active US universe in batches of 200. The first sweep establishes a
 baseline. Subsequent sweeps rank absolute price changes between consecutive fresh observations.
+A transient price-batch failure records a delay and honors the client's retry time. Held quotes
+remain eligible for recovery during the wait. The collector retries the failed batch first and
+refreshes every other batch before ranking the universe.
 Only verified active USD common shares priced within initial capital are considered. This is a
 short-horizon integration hypothesis, not a validated profitability filter. Candidates refresh
 every sweep, nominally once a minute; this intentionally exercises subscription replacement more
@@ -104,6 +107,8 @@ frequently than the baseline five-minute selection design.
 
 One WebSocket connection monitors trade and book channels for up to 50 symbols, based on the
 provider's 100-topic connection capacity. Held and pending symbols take priority over candidates.
+All stream connections reject HTTP redirects. The receiver counts unknown frame types and records
+the first occurrence without its payload. A provider error or rejected subscription ends the stream.
 The unmonitored universe is observed by REST only. No claim of continuous whole-universe coverage
 is made. Candidate candles, initial/resync books, and FX are fetched sequentially in worker threads
 using one shared client and its rate controller. The WebSocket receive task keeps running during
