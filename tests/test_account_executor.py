@@ -1,11 +1,13 @@
 """Exercise the process boundary with the existing fee-aware execution engine."""
 
 import asyncio
+import copy
 import os
 import signal
 import subprocess
 import unittest
 from dataclasses import replace
+from datetime import UTC, datetime
 from functools import partial
 from multiprocessing.connection import Connection
 from typing import Any
@@ -71,6 +73,7 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
             await reference.submit(row)
+            self.assertEqual(mirror.book.liquidity, reference.book.liquidity)
             self.assertEqual(mirror.summary(), reference.summary())
             self.assertEqual(mirror.__getstate__()["pending"], reference.pending)
             self.assertEqual(mirror.owner_policy_versions, reference.owner_policy_versions)
@@ -90,6 +93,63 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mirror.book.positions)
         self.assertTrue(mirror.pending)
         self.assertEqual(child.book.closed_net, mirror.book.closed_net)
+
+    async def test_liquidity_delta_expiry_abort_and_worker_restart(self) -> None:
+        mirror = AsyncLayeredPaper(100, policy="trend")
+        reference = mirror.fork()
+        self.addAsyncCleanup(reference.close)
+        runner = self.executor(a=mirror)
+        for index in range(3):
+            row = event(symbol=index, at=index, candidate_count=3-index)
+            action = AccountAction("book", row)
+            result = await runner.apply(index + 1, {"a": action})
+            await reference.submit(row)
+            self.assertEqual(result["a"].patch.book["liquidity"].keys(), {index})
+            self.assertEqual(mirror.book.liquidity, reference.book.liquidity)
+            runner.commit()
+        prior = copy.deepcopy(mirror.book.liquidity)
+        expire = {"a": AccountAction("advance", stamp(33))}
+        changed = await runner.apply(4, expire)
+        self.assertEqual(changed["a"].patch.book["liquidity"], dict.fromkeys(prior))
+        self.assertEqual(mirror.book.liquidity, {})
+        runner.abort()
+        self.assertEqual(mirror.book.liquidity, prior)
+        await runner.apply(4, expire)
+        await reference.advance(stamp(33))
+        self.assertEqual(mirror.book.liquidity, reference.book.liquidity)
+        runner.commit()
+
+    async def test_malformed_deletion_retains_the_flat_accounts_consumption(self) -> None:
+        account = AsyncLayeredPaper(100, policy="trend")
+        for row in (
+            event(volume=1), event(at=2, volume=1),
+            event(at=4, volume=1, feature=replace(event()["feature"], r15=-0.02)),
+            event(at=6, volume=1),
+        ):
+            await account.submit(row)
+        self.assertFalse(account.book.positions)
+        prior = copy.deepcopy(account.book.liquidity)
+        runner = self.executor(a=account)
+        exchange = runner._exchange
+
+        def erase(*args: Any) -> dict[str, Any]:
+            replies = exchange(*args)
+            result = replies["a"]
+            book = {**result.patch.book, "liquidity": {0: None}}
+            return {"a": replace(result, patch=replace(result.patch, book=book))}
+
+        actions = {"a": AccountAction("book", event(at=7, volume=1, feature=None))}
+        with patch.object(runner, "_exchange", side_effect=erase), self.assertRaises(
+            AccountProtocolError
+        ):
+            await runner.apply(1, actions)
+        self.assertEqual(account.book.liquidity, prior)
+        self.assertFalse(runner.pids)
+        actions = {"a": AccountAction("book", event(at=7, price=11, feature=None))}
+        result = await runner.apply(1, actions)
+        self.assertEqual(result["a"].patch.book["liquidity"], {0: None})
+        runner.commit()
+        self.assertEqual(account.book.liquidity, {})
 
     async def test_worker_starts_without_parent_environment(self) -> None:
         runner = self.executor(a=AsyncLayeredPaper(100))
@@ -401,6 +461,7 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
         await runner.apply(1, {"a": first})
         runner.commit()
         prior = account.summary(), account.pending.copy()
+        prior_depth = copy.deepcopy(account.book.liquidity)
         advance = AccountAction("advance", stamp(1))
         cancel = AccountAction("cancel", stamp(1))
         intent = account.pending[0]
@@ -424,7 +485,11 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
             (advance, "account", "pending", pending_quote({"price": "10"})),
             (advance, "book", "positions", {0: Position(1, float("inf"), 0)}),
             (advance, "book", "entry_fees", {0.0: 0}),
-            (advance, "book", "depth_used", {(False, "BUY"): 1}),
+            (advance, "book", "liquidity", {(False, "BUY"): 1}),
+            (advance, "book", "liquidity", {0: None}),
+            (first, "book", "liquidity", {12: None}),
+            (first, "book", "liquidity", {0: {"BUY": (datetime.now(UTC), {}, b"x")}}),
+            (first, "book", "liquidity", {0: {"BUY": (datetime.now(UTC), {1: (2, 2)}, b"x" * 32)}}),
             (advance, "context", "requested", {False}),
             (advance, "context", "tax_realized_krw", {"fixture": float("nan")}),
             (cancel, "book", "realized", "0"),
@@ -443,6 +508,7 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(runner._committed, {"a": (1, 1)})
                 self.assertEqual(runner.pids, {})
                 self.assertEqual((account.summary(), account.pending), prior)
+                self.assertEqual(account.book.liquidity, prior_depth)
         for sequence, action in enumerate((first, advance, cancel), 2):
             results = await runner.apply(sequence, {"a": action})
             self.assertFalse(results["a"].accepted_book)

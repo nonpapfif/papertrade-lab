@@ -128,6 +128,7 @@ class CombinedHedge:
 
     def step(self, frame: dict[str, Any]) -> None:
         self.context.frame = frame
+        self.book.observe_frame(frame)
         for symbol, position in list(self.book.positions.items()):
             reduction = max(0, int(position.quantity) - self.targets.get(symbol, 0))
             if reduction:

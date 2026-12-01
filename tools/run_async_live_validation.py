@@ -44,7 +44,7 @@ from tools.layered_paper import (
     feature_from_bars,
     midpoint_changes,
 )
-from tools.live_execution import DEFAULT_FEES, KR_FEES
+from tools.live_execution import DEFAULT_FEES, EXECUTION_LIQUIDITY_VERSION, KR_FEES
 from tools.live_feed import MAX_AGE_SECONDS, LiveFeed
 from tools.market_data_adapter import MarketDataAdapter
 from tools.market_data_gateway import DataResult, MarketDataGateway
@@ -1867,6 +1867,7 @@ def journal_identity(
     campaign_seeds: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
+        "execution_liquidity_version": EXECUTION_LIQUIDITY_VERSION,
         "profile": "broker-constrained",
         "experiment": "adaptive_exploration" if slot_control is None else "shared_feed_slots",
         **({"slot_control": str(slot_control.resolve())} if slot_control is not None else {}),
