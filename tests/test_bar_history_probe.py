@@ -97,6 +97,8 @@ class ProbeTests(unittest.TestCase):
         self.elapsed = 0.0
         self.commit = "a" * 40
         self.identity = {"commit": self.commit, "files": {}}
+        synthetic = Settings(self.tmp, {"limits": {"minimum_request_interval": 0.01}})
+        self.enterContext(patch.object(Settings, "load", return_value=synthetic))
         self.enterContext(patch.object(probe, "source", side_effect=self.check_source))
         self.enterContext(
             patch.object(
