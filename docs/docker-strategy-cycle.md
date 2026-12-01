@@ -49,7 +49,9 @@ and puts new journals under the new writable run root.
 
 Each service reads the preceding market's report and ledger, verifies provenance and prepares
 a plan for the exchange calendar's next session. An executable plan feeds the same comparison CLI.
-Only a profitable candidate with a completed round trip can schedule an unchanged retest.
+Only an eligible positive point or strictly positive lower return with a completed candidate
+round trip and a comparable incumbent can schedule an unchanged retest. US sell-fill evidence
+must also qualify. US executable handoffs carry the verified prior report for the loader.
 Revision, hold and repair decisions stop that market's cycle. The loader checks the linked
 review under the current net liquidation rule and rejects stale executable plans. The services preserve separate
 plans, journals, and decisions. A new pair is a distinct experiment with equally funded accounts.

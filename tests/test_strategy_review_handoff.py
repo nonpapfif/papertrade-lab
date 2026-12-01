@@ -8,6 +8,7 @@ from unittest.mock import patch
 from papertrade.jsonio import atomic_json, read_json
 from tools.adaptive_journal import AdaptiveJournal
 from tools.source_identity import file_digest
+from tools.strategy_review_cycle import verify_previous
 from tools.strategy_review_handoff import load_next_plan, write_handoff
 
 DAY = datetime.now(UTC).date().isoformat()
@@ -73,7 +74,9 @@ class StrategyReviewHandoffTest(unittest.TestCase):
             },
         )
 
-    def make_us(self, *, refusal: bool = True, profitable: bool = True) -> datetime:
+    def make_us(
+        self, *, refusal: bool = True, profitable: bool = True, candidate_closes: bool = False
+    ) -> datetime:
         incumbent, candidate = "source_min_reward_risk_1", "source_min_reward_risk_2"
         start = self.make_plan(
             "US",
@@ -168,6 +171,11 @@ class StrategyReviewHandoffTest(unittest.TestCase):
                     }
                 }
             )
+            if candidate_closes:
+                journal.append({"outputs": {"accounts": {candidate: [{
+                    "kind": "exit_confirmation", "status": "filled", "symbol": "DEF",
+                    "quantity": 1, "remaining": 0, "realized_usd": "3",
+                }]}}})
             evidence = journal.evidence()
             journal.complete()
         report = session / "comparison.json"
@@ -188,11 +196,21 @@ class StrategyReviewHandoffTest(unittest.TestCase):
                         "seed_usd": "1000",
                         "realized_usd": "0",
                         "net_pnl_usd": "-3",
+                        "positions": {"DEF": {"quantity": 1, "executable_mark_usd": "7"}},
+                        "liquidation_equity_usd": "997",
                         "counts": {"entry_confirmation:filled": 1},
                     },
                 },
             },
         )
+        if candidate_closes:
+            data = read_json(report)
+            for row in data["accounts"].values():
+                row.update(positions={}, retest_fill_eligible=True, multi_fill_positions=0)
+            row = data["accounts"][candidate]
+            row.update(realized_usd="3", net_pnl_usd="3", liquidation_equity_usd="1003")
+            row["counts"]["exit_confirmation:filled"] = 1
+            atomic_json(report, data)
         self.close("US", report, "revise")
         return start
 
@@ -334,6 +352,137 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         atomic_json(path, plan)
         with self.assertRaisesRegex(ValueError, "Stale executable plan"):
             load_next_plan(path, "KR", NEXT_DAY)
+
+    def verify_link(self, market: str = "KR") -> None:
+        verify_previous(
+            self.prior / "decision.json", market, NEXT_DAY,
+            1_000_000 if market == "KR" else 1000, "a" * 64,
+        )
+
+    def test_linked_kr_repair_rechecks_candidate_of_an_incomplete_pair(self) -> None:
+        self.make_kr(pnl=-5)
+        path = self.prior / "schedule/attempts/2/run/status.json"
+        report = read_json(path)
+        rows = report["shared_slots"][0]["comparison"]["accounts"]
+        rows["incumbent"]["input_sha256"] = "different"
+        atomic_json(path, report)
+        self.close("KR", path, "repair_evidence")
+        with self.assertRaisesRegex(ValueError, "no net profit"):
+            self.verify_link()
+        rows["candidate"]["paper"]["account"]["comparison_eligible"] = False
+        atomic_json(path, report)
+        self.close("KR", path, "repair_evidence")
+        self.verify_link()
+        report["state"] = "failed"
+        rows["candidate"]["paper"]["account"]["comparison_eligible"] = True
+        atomic_json(path, report)
+        self.close("KR", path, "repair_evidence")
+        self.verify_link()
+        decision_path = self.prior / "decision.json"
+        decision = read_json(decision_path)
+        decision.update(decision="retest", candidate_net_return_pct=10)
+        atomic_json(decision_path, decision)
+        with self.assertRaisesRegex(ValueError, "does not allow"):
+            self.verify_link()
+
+    def test_previous_decision_cannot_escape_or_substitute_linked_files(self) -> None:
+        self.make_kr()
+        result = self.prior / "schedule/attempts/2/run/status.json"
+        self.verify_link()
+        decision_path = self.prior / "decision.json"
+        previous = read_json(decision_path)
+        previous.pop("result_sha256")
+        atomic_json(decision_path, previous)
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.verify_link()
+        previous["result_sha256"] = "b" * 64
+        atomic_json(decision_path, previous)
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.verify_link()
+        self.close("KR", result, "retest")
+        outside = self.prior.parent / "outside.json"
+        result.rename(outside)
+        with self.assertRaises(FileNotFoundError):
+            self.verify_link()
+        result.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "inside the run"):
+            self.verify_link()
+        result.unlink()
+        outside.rename(result)
+        result.write_text("invalid JSON")
+        self.close("KR", result, "retest")
+        with self.assertRaises(ValueError):
+            self.verify_link()
+        atomic_json(self.prior / "schedule/status.json", {"restarts": "wrong"})
+        with self.assertRaisesRegex(TypeError, "schedule"):
+            self.verify_link()
+
+    def test_us_previous_decision_requires_verified_eligible_positive_evidence(self) -> None:
+        self.make_us()
+        result = self.prior / "session/comparison.json"
+        report = read_json(result)
+        report["accounts"]["source_min_reward_risk_1"]["seed_usd"] = "900"
+        atomic_json(result, report)
+        self.close("US", result, "repair_evidence")
+        with self.assertRaisesRegex(ValueError, "no net profit"):
+            self.verify_link("US")
+        report.update(state="closed_incomplete", comparison_quality="incomplete")
+        atomic_json(result, report)
+        self.close("US", result, "repair_evidence")
+        self.verify_link("US")
+
+    def test_us_executable_plan_rechecks_copied_report(self) -> None:
+        when = self.make_us(candidate_closes=True)
+        report = self.prior / "session/comparison.json"
+        self.close("US", report, "retest")
+        self.verify_link("US")
+        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
+        next_path = self.output / "next_plan.json"
+        load_next_plan(next_path, "US", NEXT_DAY)
+        review_path = self.output / "review.json"
+        review = read_json(review_path)
+        review["accounts"]["candidate"]["multi_fill_positions"] = 2
+        atomic_json(review_path, review)
+        plan = read_json(next_path)
+        plan["review"]["sha256"] = file_digest(review_path)
+        atomic_json(next_path, plan)
+        with self.assertRaisesRegex(ValueError, "differs from its verified terminal report"):
+            load_next_plan(next_path, "US", NEXT_DAY)
+        (self.output / "prior-result.json").unlink()
+        with self.assertRaisesRegex(ValueError, "lacks its verified terminal report"):
+            load_next_plan(next_path, "US", NEXT_DAY)
+
+    def test_kr_handoff_uses_the_verified_account_range(self) -> None:
+        when = self.make_kr()
+        path = self.prior / "schedule/attempts/2/run/status.json"
+        report = read_json(path)
+        accounts = report["shared_slots"][0]["comparison"]["accounts"]
+        for role, bounds in (("candidate", (1000001, 1100000)), ("incumbent", (999000, 1200000))):
+            row = accounts[role]["paper"]["account"]
+            row.update(open_positions=1, closing_liquidation_range={
+                "low": bounds[0], "high": bounds[1], "point_eligible": False,
+            })
+        atomic_json(path, report)
+        self.close("KR", path, "retest")
+        self.verify_link()
+        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
+        next_path = self.output / "next_plan.json"
+        load_next_plan(next_path, "KR", NEXT_DAY)
+        review = read_json(self.output / "review.json")
+        self.assertIsNone(review["candidate_minus_incumbent_pct"])
+        self.assertEqual(review["candidate_minus_incumbent_range_pct"], [-19.9999, 10.1])
+
+    def test_us_handoff_rejects_forged_sell_fill_evidence(self) -> None:
+        start = self.make_us()
+        result = self.prior / "session/comparison.json"
+        report = read_json(result)
+        row = report["accounts"]["source_min_reward_risk_1"]
+        row.update(multi_fill_positions=1, retest_fill_eligible=False)
+        atomic_json(result, report)
+        self.close("US", result, "retest")
+        self.assertFalse(write_handoff(self.prior, NEXT_DAY, start))
+        review = read_json(self.prior / "review.json")
+        self.assertIn("sell-fill evidence", review["limitations"][-1])
 
     def test_kr_missing_journal_blocks_the_handoff(self) -> None:
         when = self.make_kr(missing_journal=True)

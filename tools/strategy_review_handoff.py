@@ -25,33 +25,133 @@ ROLES = ("incumbent", "candidate")
 
 
 def decide(
-    incumbent: float | None, candidate: float | None, *, complete: bool, traded: bool
+    incumbent: float | None, candidate: float | None, *, complete: bool, traded: bool,
+    incumbent_range: tuple[float, float | None] | None = None,
+    candidate_range: tuple[float, float | None] | None = None,
+    fill_eligible: bool = True,
 ) -> dict[str, Any]:
-    if not complete or None in (incumbent, candidate):
+    if not complete or candidate is None and candidate_range is None:
         return {"decision": "repair_evidence", "reason": "Incomplete or unmarkable comparison"}
-    assert incumbent is not None and candidate is not None
-    if not math.isfinite(incumbent) or not math.isfinite(candidate):
-        raise ValueError("Comparison must have finite returns")
-    delta = candidate - incumbent
-    action = "retest" if candidate > 0 else "revise"
-    detail = (
-        "Repeat the frozen pair on an unseen session." if candidate > 0 else "Revise the candidate."
-    )
+    def bounds(
+        point: float | None, interval: tuple[float, float | None] | None,
+    ) -> tuple[float | None, float | None]:
+        low, high = (point, point) if point is not None else interval or (None, None)
+        if any(x is not None and not math.isfinite(x) for x in (low, high)):
+            raise ValueError("Comparison must have finite returns")
+        if low is not None and high is not None and low > high:
+            raise ValueError("Invalid liquidation range")
+        return low, high
+
+    lo, hi = bounds(candidate, candidate_range)
+    incumbent_low, incumbent_high = bounds(incumbent, incumbent_range)
+    assert lo is not None
     if not traded:
-        action = "hold_for_new_hypothesis"
-        detail = "No completed candidate round trip. Review before scheduling."
+        action, detail = "hold_for_new_hypothesis", "No completed candidate round trip."
+    elif hi is not None and hi <= 0:
+        action, detail = "revise", "No net profit under the recorded fill model."
+    elif lo <= 0:
+        action, detail = "hold_for_new_hypothesis", "The closing result is inconclusive."
+    elif not fill_eligible:
+        action, detail = "hold_for_new_hypothesis", "US sell-fill eligibility is unverified."
+    elif incumbent_low is None:
+        action, detail = "hold_for_new_hypothesis", "No comparable incumbent value."
+    else:
+        action, detail = "retest", "Repeat the frozen pair on an unseen session."
+    gap = candidate - incumbent if candidate is not None and incumbent is not None else None
+    difference = [
+        lo - incumbent_high if incumbent_high is not None else None,
+        hi - incumbent_low if hi is not None and incumbent_low is not None else None,
+    ]
+    def display(value: float | None) -> str:
+        return "unavailable" if value is None else f"{value:+.4f}"
+
+    absolute = (
+        f"{display(candidate)}%" if candidate is not None
+        else f"range [{display(lo)}, {display(hi)}]%"
+    )
+    relative = (
+        f"{display(gap)} pp" if gap is not None else
+        f"range [{display(difference[0])}, {display(difference[1])}] pp"
+        if incumbent_low is not None else "unavailable"
+    )
     return {
-        "decision": action,
-        "reason": (
-            f"Candidate net return {candidate:+.4f}%. Gap to incumbent {delta:+.4f} pp. {detail}"
+        "decision": action, "reason": f"Candidate net return {absolute}. Gap {relative}. {detail}",
+        "candidate_net_return_pct": candidate, "incumbent_net_return_pct": incumbent,
+        "candidate_return_range_pct": candidate_range,
+        "incumbent_return_range_pct": incumbent_range,
+        "candidate_minus_incumbent_pct": gap,
+        "candidate_minus_incumbent_range_pct": (
+            difference if incumbent_low is not None and gap is None else None
         ),
-        "candidate_net_return_pct": candidate,
-        "incumbent_net_return_pct": incumbent,
-        "candidate_minus_incumbent_pct": delta,
     }
 
 
+def return_range(market: str, row: dict[str, Any]) -> tuple[float, float | None] | None:
+    interval = row.get("closing_liquidation_range") or {}
+    seed = row.get("initial_equity" if market == "KR" else "seed_usd")
+    if interval.get("low") is None or seed is None or _money(seed) <= 0:
+        return None
+    start = _money(seed)
+    low = float((_money(interval["low"]) - start) / start * 100)
+    high = interval.get("high")
+    upper = None if high is None else float((_money(high) - start) / start * 100)
+    if not math.isfinite(low) or upper is not None and (not math.isfinite(upper) or low > upper):
+        raise ValueError("Invalid liquidation return range")
+    return low, upper
+
+
+def account_decision(
+    market: str, a: dict[str, Any], b: dict[str, Any], complete: bool, traded: bool
+) -> dict[str, Any]:
+    if not complete:
+        return decide(None, None, complete=False, traded=traded)
+    us = market == "US"
+    incumbent_usable = not us or (
+        type(a.get("multi_fill_positions")) is int and a["multi_fill_positions"] == 0
+        and a.get("retest_fill_eligible") is True
+    )
+    for row in (a, b):
+        if (row.get("closing_liquidation_range") or {}).get("ineligible_quote"):
+            return decide(None, None, complete=False, traded=traded)
+    result = decide(
+        net_return(market, a) if incumbent_usable else None, net_return(market, b),
+        complete=True, traded=traded,
+        incumbent_range=return_range(market, a) if incumbent_usable else None,
+        candidate_range=return_range(market, b),
+        fill_eligible=not us or (
+            type(b.get("multi_fill_positions")) is int and b["multi_fill_positions"] == 0
+            and b.get("retest_fill_eligible") is True
+        ),
+    )
+    unavailable = (b.get("closing_liquidation_range") or {}).get("reason")
+    if result["decision"] == "repair_evidence" and unavailable in {
+        "net_proceeds_inverted", "point_outside_range",
+    }:
+        result.update(
+            decision="hold_for_new_hypothesis",
+            reason=f"Candidate closing range unavailable ({unavailable}). Gap unavailable.",
+        )
+    if us:
+        for role, row in (("Candidate", b), ("Incumbent", a)):
+            count = row.get("multi_fill_positions")
+            if type(count) is int and count > 0:
+                result["reason"] += (
+                    f" {role} had {count} position(s) with multiple sell fills. "
+                    "Displayed liquidity may have been reused."
+                )
+            elif count is None:
+                result["reason"] += f" {role} lacks position-level sell-fill evidence."
+            elif (row.get("closing_liquidation_range") or {}).get("positions") and any(
+                item.get("earlier_sell")
+                for item in row["closing_liquidation_range"]["positions"].values()
+            ):
+                result["reason"] += f" {role} holds shares after a partial sale."
+    return result
+
+
 def net_return(market: str, row: dict[str, Any]) -> float | None:
+    if (row.get("closing_liquidation_range") or {}).get("point_eligible") is False:
+        return None
     if market == "KR":
         seed = row.get("initial_equity")
         equity = row.get("estimated_bid_liquidation_equity")
@@ -74,15 +174,47 @@ def net_return(market: str, row: dict[str, Any]) -> float | None:
     return float(pnl / _money(seed) * 100)
 
 
+def valuation_fields(market: str, account: dict[str, Any]) -> dict[str, Any]:
+    point = net_return(market, account)
+    interval = account.get("closing_liquidation_range") or {}
+    if point is None:
+        basis = "closing_range" if interval.get("low") is not None else "unavailable"
+    elif market == "US":
+        basis = "net_liquidation_usd"
+    elif account.get("estimated_bid_liquidation_equity") is not None:
+        basis = "estimated_bid_liquidation_equity"
+    else:
+        basis = "flat_account_equity"
+    positions = interval.get("positions")
+    return {
+        "net_return_pct": point,
+        "valuation_basis": basis,
+        "unfilled_closing_shares": (
+            sum(row["unfilled"] for row in positions.values()) if positions is not None else None
+        ),
+    }
+
+
 def _artifact(path: Path, root: Path) -> dict[str, str]:
-    return {"path": str(path.relative_to(root)), "sha256": file_digest(path)}
+    return {"path": str(path.resolve().relative_to(root.resolve())), "sha256": file_digest(path)}
 
 
-def _result_path(run: Path, market: str) -> Path:
+def run_artifact(run: Path, path: Path) -> Path:
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(run.resolve()) or not resolved.is_file():
+        raise ValueError(f"Expected a regular artifact inside the run: {path.name}")
+    return resolved
+
+
+def result_path_for(run: Path, market: str) -> Path:
     if market == "US":
-        return run / "session" / "comparison.json"
+        return run_artifact(run, run / "session" / "comparison.json")
     schedule = run / "schedule"
-    return run_status_path(schedule, read_json(schedule / "status.json"))
+    status = read_json(run_artifact(run, schedule / "status.json"))
+    restarts = status.get("restarts")
+    if not isinstance(restarts, list) or not all(isinstance(row, dict) for row in restarts):
+        raise TypeError("Missing or malformed schedule restart history")
+    return run_artifact(run, run_status_path(schedule, status))
 
 
 def _money(value: Any) -> Decimal:
@@ -194,6 +326,12 @@ def _us_review(
                 if amount < 0
             ]
         account["closed_positions"] = closed_positions
+        if "multi_fill_positions" in account or "retest_fill_eligible" in account:
+            multi = sum(len(details["exits"]) > 1 for details in account["symbols"].values())
+            if (type(account.get("multi_fill_positions")) is not int
+                    or account["multi_fill_positions"] != multi
+                    or account.get("retest_fill_eligible") is not (multi == 0)):
+                raise ValueError("US sell-fill evidence does not reconcile with the journal")
         counts = account["counts"]
         if (
             entry_count != counts.get("entry_confirmation:filled", 0)
@@ -303,10 +441,9 @@ def _recommend(
         return "repair_evidence", "Repair the incomplete or unmarkable paired comparison."
     accounts = review["accounts"]
     key = "closed" if market == "KR" else "closed_positions"
-    marks = [net_return(market, accounts.get(role, {})) for role in ROLES]
-    result = decide(
-        marks[0], marks[1], complete=complete,
-        traded=accounts.get("candidate", {}).get(key, 0) > 0,
+    result = account_decision(
+        market, accounts.get("incumbent", {}), accounts.get("candidate", {}), complete,
+        accounts.get("candidate", {}).get(key, 0) > 0,
     )
     return result["decision"], result["reason"]
 
@@ -336,7 +473,7 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             decision["day"],
         ) != (market, plan["day"]):
             raise ValueError("Terminal decision does not match its frozen market plan")
-        result_path = _result_path(run, market)
+        result_path = result_path_for(run, market)
         artifacts["result"] = _artifact(result_path, run)
         if decision["result_sha256"] != artifacts["result"]["sha256"]:
             raise ValueError("Terminal result digest does not match its decision")
@@ -382,20 +519,21 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 and report["comparison_quality"] == "observed"
                 and _money(a["seed_usd"]) == _money(b["seed_usd"]) == _money(plan["capital"])
             )
-        marks = [net_return(market, row) for row in (a, b)]
-        for row, mark in zip((a, b), marks, strict=True):
-            row["net_return_pct"] = mark
+        for row in (a, b):
+            row.update(valuation_fields(market, row))
         review["return_basis"] = "Estimated liquidation after costs"
         complete = (
             complete
             and decision["runner_exit"] == 0
-            and decision["decision"] in {"retest", "revise", "hold_for_new_hypothesis"}
-            and all(value is not None and math.isfinite(value) for value in marks)
         )
         if complete:
-            assert marks[0] is not None and marks[1] is not None
-            review["candidate_minus_incumbent_pct"] = marks[1] - marks[0]
-            review["quality"] = "qualified"
+            verdict = account_decision(
+                market, a, b, complete, b["closed" if market == "KR" else "closed_positions"] > 0
+            )
+            review.update(verdict)
+            complete = verdict["decision"] != "repair_evidence"
+            if complete:
+                review["quality"] = "qualified"
         return review, complete
     except (OSError, ValueError, TypeError, KeyError, JournalError, InvalidOperation) as error:
         review["limitations"].append(str(error))
@@ -493,6 +631,11 @@ def write_handoff(
                 observed = review["previous_artifacts"].get(name)
                 if observed and file_digest(archive) != observed["sha256"]:
                     raise ValueError(f"Prior {name} changed during review")
+        if executable and plan["market"] == "US":
+            copied = output / "prior-result.json"
+            copyfile(result_path_for(run, "US"), copied)
+            if file_digest(copied) != review["previous_artifacts"]["result"]["sha256"]:
+                raise ValueError("US terminal report changed during review")
         prior_decision = output / "prior-decision.json"
         atomic_json(
             next_path,
@@ -551,11 +694,38 @@ def load_next_plan(path: Path, market: str, day: str) -> dict[str, Any]:
         or decision["plan_sha256"] != plan["previous_plan"]["sha256"]
         or decision["result_sha256"] != plan["previous_artifacts"]["result"]["sha256"]
         or plan["previous_artifacts"] != review["previous_artifacts"]
+        or decision.get("runner_exit") != 0
         or review["quality"] != "qualified"
         or review["executable"] is not True
         or review["action"] != plan["action"]
     ):
         raise ValueError("Next-session plan does not reconcile with its evidence")
+    if market == "US":
+        saved = path.with_name("prior-result.json")
+        if not saved.is_file() or file_digest(saved) != decision["result_sha256"]:
+            raise ValueError("Stale executable US plan lacks its verified terminal report")
+        report = read_json(saved)
+        if report.get("state") != "closed" or report.get("comparison_quality") != "observed":
+            raise ValueError("US terminal report is incomplete")
+        profiles = reward_risk_profiles(
+            prior["strategies"]["incumbent"]["min_reward_risk"],
+            prior["strategies"]["candidate"]["min_reward_risk"],
+        )
+        for role, profile in zip(ROLES, profiles, strict=True):
+            source = report["accounts"][profile]
+            account = review["accounts"][role]
+            if _money(source["seed_usd"]) != _money(prior["capital"]):
+                raise ValueError("US terminal account does not match the frozen capital")
+            for field in (
+                "multi_fill_positions", "retest_fill_eligible", "closing_liquidation_range",
+                "net_pnl_usd", "liquidation_equity_usd", "seed_usd", "counts", "positions",
+            ):
+                if account.get(field) != source.get(field):
+                    raise ValueError("US review differs from its verified terminal report")
+            if account["closed_positions"] != (
+                source["counts"].get("entry_confirmation:filled", 0) - len(source["positions"])
+            ):
+                raise ValueError("US completed positions differ from the verified report")
     strategies = prior["strategies"].copy()
     action, _ = _recommend(market, strategies, review, True)
     if action != "retest":

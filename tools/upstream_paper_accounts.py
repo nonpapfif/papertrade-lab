@@ -57,6 +57,8 @@ class Quote:
                 if depth >= 1:
                     rows.append((price, math.floor(depth)))
             levels.append(rows)
+        if not levels[0] and levels[1]:
+            raise ValueError("Empty bid side")
         bid, bid_qty = max(levels[0], key=lambda row: row[0])
         ask, ask_qty = min(levels[1], key=lambda row: row[0])
         if ask < bid:
@@ -93,6 +95,7 @@ class Position:
     plan: dict[str, Any]
     opened_at: float
     last_exit_source: float = 0.0
+    sell_fills: int = 0
 
 
 def money(value: Decimal) -> str:
@@ -114,6 +117,7 @@ class Account:
     def __init__(self, source: Upstream, config: dict[str, Any], day: str) -> None:
         self.source, self.config, self.day = source, config, day
         self.seed = self.cash = Decimal(str(config["budget"]))
+        self.multi_fill_positions = 0
         self.realized = Decimal(0)
         self.positions: dict[str, Position] = {}
         self.candidates: dict[str, Signal] = {}
@@ -327,6 +331,9 @@ class Account:
         self.fees += Decimal(str(quote.bid)) * qty - proceeds
         position.quantity -= qty
         position.cost -= basis
+        position.sell_fills += 1
+        if position.sell_fills == 2:
+            self.multi_fill_positions += 1
         position.last_exit_source = quote.source
         if not position.quantity:
             del self.positions[symbol], self.sells[symbol]
@@ -449,10 +456,19 @@ class Account:
                 actions.append(self._activate_sell(symbol, position, reason, at, quotes))
         return actions
 
-    def summary(self, quotes: dict[str, Quote], at: float) -> dict[str, Any]:
+    def summary(
+        self, quotes: dict[str, Quote], at: float,
+        rejected: dict[str, tuple[str, float]] | None = None,
+    ) -> dict[str, Any]:
         positions: dict[str, Any] = {}
         marked = self.cash
         complete = True
+        low = self.cash
+        high: Decimal | None = self.cash
+        details = {}
+        eligible_point = True
+        invalid_range = False
+        ineligible_quote = False
         for symbol, position in self.positions.items():
             quote = quotes.get(symbol)
             fresh = quote is not None and 0 <= at - quote.source <= FEES["max_quote_age_seconds"]
@@ -462,6 +478,39 @@ class Account:
                 marked += net_exit
             else:
                 complete = False
+            valid = bool(
+                quote and fresh and math.isfinite(quote.bid) and quote.bid > 0
+                and quote.ask >= quote.bid and math.isfinite(quote.ask)
+                and quote.bid_qty > 0 and quote.source <= quote.received <= at
+            )
+            issue = (rejected or {}).get(symbol)
+            rejection = issue[0] if issue else None
+            if issue and rejection == "empty_bid" and at - issue[1] > FEES["max_quote_age_seconds"]:
+                rejection = "stale_empty_bid"
+            valid = valid and rejection is None
+            if not valid and rejection != "empty_bid":
+                ineligible_quote = True
+            prior_exit = bool(position.last_exit_source)
+            available = min(position.quantity, quote.bid_qty) if valid and quote else 0
+            matched = 0 if prior_exit else available
+            lower = costs(quote.bid, matched, "SELL")[0] if matched and quote else Decimal(0)
+            upper = costs(quote.bid, position.quantity, "SELL")[0] if valid and quote else None
+            if upper is not None and lower > upper:
+                invalid_range = True
+            low += lower
+            high = high + upper if high is not None and upper is not None else None
+            eligible_point = eligible_point and valid and not prior_exit
+            details[symbol] = {
+                "quantity": position.quantity, "matched": matched,
+                "unfilled": position.quantity - matched,
+                "low": money(lower), "high": money(upper) if upper is not None else None,
+                "best_bid": quote.bid if valid and quote else None,
+                "bid_quantity": quote.bid_qty if valid and quote else None,
+                "source": issue[1] if issue else quote.source if quote else None,
+                "earlier_sell": prior_exit,
+                "reason": rejection or ("no_valid_bid" if not valid else
+                                        "earlier_sell" if prior_exit else None),
+            }
             positions[symbol] = {
                 "quantity": position.quantity,
                 "remaining_basis_usd": money(position.cost),
@@ -472,6 +521,15 @@ class Account:
                 "last_quote_source": iso(quote.source) if quote else None,
             }
         return {
+            "closing_liquidation_range": {
+                "low": None if invalid_range else money(low),
+                "high": money(high) if not invalid_range and high is not None else None,
+                "positions": details, "point_eligible": complete and eligible_point,
+                "ineligible_quote": ineligible_quote,
+                "reason": "net_proceeds_inverted" if invalid_range else None,
+            },
+            "multi_fill_positions": self.multi_fill_positions,
+            "retest_fill_eligible": self.multi_fill_positions == 0,
             "seed_usd": money(self.seed),
             "cash_usd": money(self.cash),
             "realized_usd": money(self.realized),
@@ -514,6 +572,7 @@ class Comparison:
                 for name, minimum in thresholds.items()
             }
         self.quotes: dict[str, Quote] = {}
+        self.rejected_marks: dict[str, tuple[str, float]] = {}
         self.trade_times: dict[str, float] = {}
         self.seen: set[str] = set()
         self.signal_order: list[str] = []
@@ -575,9 +634,19 @@ class Comparison:
                     }
                     else "Malformed or empty book"
                 )
+                if reason != "Duplicate or older book":
+                    # Keep the trading quote cache untouched. A rejection affects valuation only.
+                    empty = (
+                        str(error) == "Empty bid side"
+                        and self.start <= epoch(raw["timestamp"]) <= received < self.end
+                    )
+                    self.rejected_marks[symbol] = (
+                        ("empty_bid", epoch(raw["timestamp"])) if empty else (reason, at)
+                    )
                 public = {"status": "rejected", "reason": reason}
                 self.errors[reason] += 1
             else:
+                self.rejected_marks.pop(symbol, None)
                 self.quotes[symbol] = quote
                 self.stats["accepted_books"] += 1
                 public = {"status": "accepted"}
@@ -711,7 +780,7 @@ class Comparison:
             "counts": dict(self.stats),
             "incidents": dict(self.errors),
             "accounts": {
-                name: account.summary(self.quotes, self.at)
+                name: account.summary(self.quotes, self.at, self.rejected_marks)
                 for name, account in self.accounts.items()
             },
         }
