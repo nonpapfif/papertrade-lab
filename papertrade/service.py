@@ -24,6 +24,8 @@ from .core import (
     process_identity,
     stamp,
 )
+from .core import market_date as market_date  # noqa: PLC0414 - Public import.
+from .core import regular_session as regular_session  # noqa: PLC0414 - Public import.
 from .engine import Engine
 from .simulation import Simulation
 from .store import Store

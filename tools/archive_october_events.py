@@ -436,12 +436,12 @@ _RELEASE_FIELDS = {
 }
 
 
-type NumericResult = tuple[str, str, float | None, str, str, str]
+type _NumericResult = tuple[str, str, float | None, str, str | None, str]
 
 
-def macro_results(key: str, text: str) -> list[NumericResult]:
+def macro_results(key: str, text: str) -> list[tuple[str, str, float | None, str, str, str]]:
     """Extract exact release fields, never sentiment or narrative features."""
-    result: list[NumericResult] = []
+    result: list[tuple[str, str, float | None, str, str, str]] = []
     if key == "fed-decision":
         match = re.search(
             r"target range for the federal funds rate at ([\d./-]+) to "
@@ -510,7 +510,7 @@ def _save_result(
     source_id: str,
     digest: str,
     evidence_kind: str,
-    result: NumericResult,
+    result: _NumericResult,
 ) -> None:
     metric, role, value, unit, period, locator = result
     db.execute(

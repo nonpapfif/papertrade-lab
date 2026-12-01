@@ -17,8 +17,10 @@ from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
 from urllib.error import HTTPError
 from urllib.parse import unquote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 from zoneinfo import ZoneInfo
+
+from .market_data import _NoRedirect, _bounded_body
 
 ALPHA_VANTAGE = "alpha_vantage"
 OPENDART = "opendart"
@@ -77,21 +79,11 @@ class _ProviderFailure(Exception):
         self.block_seconds = block_seconds
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(
-        self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
-    ) -> None:
-        return None
-
-
 def _https_get(url: str, headers: Mapping[str, str]) -> tuple[int, object]:
     opener = build_opener(ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(Request(url, headers=dict(headers)), timeout=10) as response:
-            limit = 8 * 1024 * 1024
-            body = response.read(limit + 1)
-            if len(body) > limit:
-                raise ValueError("Evidence response is too large")
+            body = _bounded_body(response, ValueError("Evidence response is too large"))
             return response.status, json.loads(body)
     except HTTPError as error:
         with error:

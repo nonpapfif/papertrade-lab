@@ -24,6 +24,7 @@ from .core import (
     regular_session,
     stamp,
 )
+from .jsonio import paper_json as encode  # noqa: F401 - Public import.
 from .store import Store
 from .strategy import (
     Bar,
