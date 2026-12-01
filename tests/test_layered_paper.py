@@ -4,11 +4,36 @@ import copy
 import pickle
 import unittest
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from tests.test_combined_hedge import frame
 from tools.layered_paper import Feature, LayeredPaper, assign, feature_from_bars, holding_valid
+
+
+def frame(minute: int = 0, price: float = 10, volume: int = 100) -> dict:
+    decision = datetime(2026, 11, 2, 14, 30, tzinfo=UTC) + timedelta(minutes=minute)
+    arrival = decision + timedelta(seconds=1.1)
+
+    def quote(at: datetime) -> dict:
+        return {
+            "timestamp": at.isoformat(),
+            "currency": "USD",
+            "asks": [{"price": price, "volume": volume}],
+            "bids": [{"price": price, "volume": volume}],
+        }
+
+    return {
+        "at": arrival.isoformat(),
+        "tick": int(arrival.timestamp() // 300),
+        "quotes": {0: price},
+        "marks": {0: [price, arrival.isoformat()]},
+        "orderbooks": {0: quote(arrival)},
+        "decision_orderbooks": {0: quote(decision)},
+        "decision_at": decision.isoformat(),
+        "confirmation_received_at": {0: arrival.isoformat()},
+        "fx": 1500,
+        "fx_at": arrival.isoformat(),
+    }
 
 
 def feature(minute: int = 0, symbol: int = 0) -> Feature:

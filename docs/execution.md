@@ -86,17 +86,12 @@ Reproduce retired one-off runners from their executed commits in Git.
 | Schedule finite validation | `tools.schedule_async_live_validation` | A dated window and source identity. Check scheduler and worker status and sealed journal when configured. [Guide](async-live-validation.md) |
 | Shared-slot operation | `tools.slot_control` | `--output /path/to/schedule list` reads the slot spool and prints command status. |
 | Detached job launcher | `tools.autotest_jobs` | Internal `--child /path/to/job` uses an existing job specification and saves `exit.json`. Inspect existing jobs through their status files. |
-| Parallel US paper accounts | `tools.run_live_parallel` | A market date and starting capital. The isolated output contains `live.sqlite3` and run reports. [Guide](live-parallel.md) |
 | KR loss replay | `tools.replay_kr_layered_loss` | Sealed capture and frozen source. Check reconciled baseline and rule alternatives. [Guide](kr-loss-replay-20261109.md) |
 | Layered stream replay | `tools.replay_layered_stream` | Recorded market stream. Inspect per-account results and recorded limitations. [Guide](async-live-validation.md) |
 | TossTradingLab selection comparison | `tools.compare_research_selection` | Capture, freeze, FX history and completed research selection. Compare isolated output accounts. [Guide](research-selection-comparison.md) |
 | Session capacity measurement | `tools.paper_capacity` | Sealed observed journal and measured workload. Check report and source identity. |
 | Market-day download | `tools.download_market_day` | A date. `--status` checks an existing output's `market.sqlite3` and completion status. [Guide](market-day-download.md) |
 | Reverse monthly download | `tools.download_market_month` | A month and seed. `--status` shows per-day progress from the collection output. [Guide](month-download.md) |
-| Five-minute replay | `tools.replay_market_day` | Saved market database and new output. Inspect causal forecasts and planned calls. [Guide](five-minute-replay.md) |
-| Upward-candle rules | `tools.search_up_candles` | Market dataset and output. `--status` reads the existing search output. [Guide](up-candle-search.md) |
-| Portfolio rules | `tools.search_portfolios` | Market dataset and saved feature database. `--status` reads its portfolio search output. [Guide](portfolio-search.md) |
-| Weekly hypotheses, long-only and whole-share sweeps | `tools.run_week_experiment` | Prepared historical inputs and a finite deadline. `--status` reads an existing experiment. [Guide](week-hypotheses.md) |
 | WebSocket probe | `tools.probe_toss_websocket` | Explicit market, symbols and finite duration. Check acknowledgment and frame summary in its output. |
 | Architecture report | `tools.check_architecture` | `--root .` inspects local imports, cycles and duplicate bodies and prints a JSON report. |
 
@@ -172,3 +167,21 @@ Verify the November 23 KR and US paired reviews through their saved decisions. C
 requires a `decision.json` for each market linked to its plan and either a verified comparison
 or a recorded reason to repair the evidence. A live comparison or promotion verdict remains
 pending until its evidence is available.
+
+## Retired October searches and November 2 parallel experiment
+
+The implementation and commands through `ff9442e` are available in Git history. The October
+reports and manifests remain historical records. Their input market databases were deleted,
+so the searches cannot be reproduced from the available raw inputs.
+
+The October returns used observed five-minute closing prices and zero costs. Some profiles
+allowed leverage, fractional shares, short positions or compounding. The whole-share sweep
+used different constraints. The October 30 split was chronological within one day. Full-day
+leaders were selected on that day, and the fixed October 30 winners were also applied to
+earlier dates in the week. These comparisons do not establish returns after trading costs.
+The November 2 parallel experiment had separate quote and fee assumptions. Its existing
+reports and checkpoints remain with the historical source. Current workers transfer positions
+within a single running source version. Resume uses journal identity and recorded events.
+
+Daily and monthly market-data collection remain available. Future bar research will require
+chronological splits and the shared cost rules.
