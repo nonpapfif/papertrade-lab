@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from itertools import pairwise
 from typing import Any
+from typing import TypedDict as _TypedDict
 
 from tools.live_execution import DEFAULT_FEES, KR_FEES, ExecutionBook, ExecutionContext
 from tools.paper_market import US, PaperMarket
@@ -43,6 +44,24 @@ class Feature:
     max_gap_seconds: float = 0
     reference5_age_seconds: float = 0
     reference15_age_seconds: float = 0
+
+
+class _MidpointChanges(_TypedDict):
+    price: float
+    r5: float
+    r15: float
+
+
+def midpoint_changes(feature: Feature, book: dict[str, Any]) -> _MidpointChanges:
+    price = (
+        min(float(row["price"]) for row in book["asks"])
+        + max(float(row["price"]) for row in book["bids"])
+    ) / 2
+    return {
+        "price": price,
+        "r5": price / (feature.price / (1 + feature.r5)) - 1,
+        "r15": price / (feature.price / (1 + feature.r15)) - 1,
+    }
 
 
 def feature_from_bars(

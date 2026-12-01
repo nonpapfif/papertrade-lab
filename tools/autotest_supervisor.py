@@ -17,7 +17,12 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, TypedDict
 
-from papertrade.ai import DISABLED_FEATURES, codex_environment, parse_codex_events
+from papertrade.ai import (
+    DISABLED_FEATURES,
+    codex_environment,
+    parse_codex_events,
+    strict_object_schema,
+)
 from papertrade.clock import utc_iso as now
 from papertrade.jsonio import atomic_json, read_json
 from papertrade.usage import read_metadata
@@ -97,12 +102,7 @@ Stop when the active milestone passes. Too little activity is inconclusive, not 
 
 
 def schema(properties: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "required": list(properties),
-        "properties": properties,
-    }
+    return strict_object_schema(properties)
 
 
 STRING = {"type": "string"}

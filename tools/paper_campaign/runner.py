@@ -9,6 +9,7 @@ from typing import Any
 from papertrade.jsonio import atomic_json, read_json
 from tools.autotest_jobs import ROOT, poll_job, start_job
 from tools.paper_campaign.recovery import SessionRecovery
+from tools.paper_campaign.schedule_paths import run_status_path
 from tools.slot_control import SPOOL_NAME, SlotCommand, SlotControl
 
 
@@ -71,10 +72,7 @@ class SessionRunner:
             return {"state": "blocked", "reason": "scheduler_source_unverified"}
         if result["returncode"] != 0 or status.get("state") != "complete":
             return {"state": status.get("state", "blocked"), "reason": "finite_schedule_failed"}
-        worker = schedule
-        if restarts := status.get("restarts"):
-            worker = schedule / "attempts" / str(len(restarts) + 1)
-        summary = read_json(worker / "run" / "status.json")
+        summary = read_json(run_status_path(schedule, status))
         with SlotControl.open(schedule / SPOOL_NAME) as control:
             commands = control.report()["commands"]
         return {
@@ -93,10 +91,7 @@ class SessionRunner:
         status = read_json(status_path)
         if status.get("state") != "running":
             return None
-        worker = schedule
-        if restarts := status.get("restarts"):
-            worker = schedule / "attempts" / str(len(restarts) + 1)
-        runtime_status = worker / "run" / "status.json"
+        runtime_status = run_status_path(schedule, status)
         if not runtime_status.exists():
             return None
         with SlotControl.open(spool) as control:

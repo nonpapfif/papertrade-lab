@@ -12,10 +12,11 @@ import sqlite3
 import subprocess
 import sys
 from collections import Counter, defaultdict, deque
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, TextIO
+from typing import IO, Any, TextIO
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -101,32 +102,39 @@ def event_conditions(row: dict[str, Any]) -> list[str]:
     return events
 
 
-def probe(paths: list[str]) -> dict[str, bool]:
+def probe_isolation(paths: list[str], *, indexed: bool = False) -> dict[str, bool]:
     result = {}
     for index, path in enumerate(paths):
+        key = f"file_{index}_denied" if indexed else path
         try:
             with open(path, "rb") as stream:
                 stream.read(1)
         except PermissionError:
-            result[f"file_{index}_denied"] = True
+            result[key] = True
         else:
-            result[f"file_{index}_denied"] = False
+            result[key] = False
+    network = "network_denied" if indexed else "network"
     try:
         with socket.socket() as connection:
             connection.connect(("127.0.0.1", 1))
     except PermissionError:
-        result["network_denied"] = True
+        result[network] = True
     except OSError:
-        result["network_denied"] = False
+        result[network] = False
     else:
-        result["network_denied"] = False
+        result[network] = False
+    child_exec = "child_exec_denied" if indexed else "exec"
     try:
         subprocess.run(["/usr/bin/true"], check=False, capture_output=True)
     except PermissionError:
-        result["child_exec_denied"] = True
+        result[child_exec] = True
     else:
-        result["child_exec_denied"] = False
+        result[child_exec] = False
     return result
+
+
+def probe(paths: list[str]) -> dict[str, bool]:
+    return probe_isolation(paths, indexed=True)
 
 
 def grid_mask(row: dict[str, Any]) -> int:
@@ -183,8 +191,7 @@ def worker_loop(source: TextIO, target: TextIO) -> None:
                 previous[key] = (at, active)
                 response.append({"market": key[0], "symbol": key[1],
                                  "predictions": algorithm_predictions(row), "events": new})
-        target.write(encode(response) + "\n")
-        target.flush()
+        write_worker_message(response, target, encode)
 
 
 def sandbox_profile(
@@ -218,38 +225,75 @@ def sandbox_profile(
     return "\n".join(lines)
 
 
+def start_worker(
+    script: Path,
+    profile: str,
+    cwd: Path,
+    pipes_error: str,
+    *,
+    stderr: int | IO[str] = subprocess.PIPE,
+    start_new_session: bool = False,
+) -> tuple[subprocess.Popen[str], IO[str], IO[str]]:
+    process = subprocess.Popen(
+        [
+            "/usr/bin/sandbox-exec", "-p", profile, str(Path(sys.executable).resolve()),
+            "-I", "-B", str(script), "--worker",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=stderr,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
+        cwd=cwd,
+        start_new_session=start_new_session,
+    )
+    if process.stdin is None or process.stdout is None:
+        raise RuntimeError(pipes_error)
+    return process, process.stdin, process.stdout
+
+
+def write_worker_message(value: Any, target: IO[str], serializer: Callable[[Any], str]) -> None:
+    target.write(serializer(value) + "\n")
+    target.flush()
+
+
+def read_worker_message(
+    source: IO[str], message: str, *, stderr: IO[str] | None = None, tail: int = 1000
+) -> Any:
+    line = source.readline()
+    if not line:
+        error = stderr.read() if stderr else ""
+        raise RuntimeError(message + error[-tail:])
+    return json.loads(line)
+
+
+def close_worker(
+    process: subprocess.Popen[str], target: IO[str], source: IO[str], message: str
+) -> None:
+    target.close()
+    process.wait()
+    source.close()
+    if process.stderr:
+        process.stderr.close()
+    if process.returncode:
+        raise RuntimeError(message)
+
+
 class Worker:
     def __init__(self, dataset: Path, output: Path) -> None:
         script = Path(__file__).resolve()
-        profile = sandbox_profile(script, dataset, output)
-        self.process = subprocess.Popen(
-            ["/usr/bin/sandbox-exec", "-p", profile, str(Path(sys.executable).resolve()),
-             "-I", "-B", str(script), "--worker"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"}, cwd=output,
+        self.process, self.target, self.source = start_worker(
+            script, sandbox_profile(script, dataset, output), output, "Worker pipes are unavailable"
         )
-        if self.process.stdin is None or self.process.stdout is None:
-            raise RuntimeError("Worker pipes are unavailable")
-        self.source = self.process.stdout
-        self.target = self.process.stdin
 
     def exchange(self, request: dict[str, Any]) -> Any:
-        self.target.write(encode(request) + "\n")
-        self.target.flush()
-        line = self.source.readline()
-        if not line:
-            error = self.process.stderr.read() if self.process.stderr else ""
-            raise RuntimeError("Isolated worker stopped: " + error[-1000:])
-        return json.loads(line)
+        write_worker_message(request, self.target, encode)
+        return read_worker_message(
+            self.source, "Isolated worker stopped: ", stderr=self.process.stderr
+        )
 
     def close(self) -> None:
-        self.target.close()
-        self.process.wait()
-        self.source.close()
-        if self.process.stderr:
-            self.process.stderr.close()
-        if self.process.returncode:
-            raise RuntimeError("Isolated worker exited unsuccessfully")
+        close_worker(self.process, self.target, self.source, "Isolated worker exited unsuccessfully")
 
 
 class History:

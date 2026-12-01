@@ -126,27 +126,28 @@ class MarketClient:
             1.05 if group == "STOCK_ALL" else 0,
         )
         now = time.time()
+
+        def reserve(previous: float, observed: float, message: str) -> tuple[float, float]:
+            next_at = max(now, previous)
+            spacing = max(interval, observed)
+            if next_at - now > 1.5:
+                raise ApiError(message, code="cooldown", retry_at=next_at)
+            return next_at, spacing
+
         if self.store is not None:
             with self.store.transaction(write=True):
                 row = self.store.db.execute(
                     "SELECT next_at,interval FROM rate_limits WHERE name=?", (group,)
                 ).fetchone()
-                next_at = max(now, row[0]) if row else now
-                interval = max(interval, row[1]) if row else interval
-                if next_at - now > 1.5:
-                    raise ApiError(
-                        "Server-directed request cooldown", code="cooldown", retry_at=next_at
-                    )
+                previous, observed = row if row else (now, interval)
+                next_at, interval = reserve(previous, observed, "Server-directed request cooldown")
                 self.store.db.execute(
                     "INSERT INTO rate_limits(name,next_at,interval) VALUES (?,?,?) ON CONFLICT(name) DO UPDATE SET next_at=excluded.next_at,interval=excluded.interval",
                     (group, next_at + interval, interval),
                 )
         else:
             previous, observed, _failures = self.local_rates.get(group, (0, interval, 0))
-            next_at = max(now, previous)
-            interval = max(interval, observed)
-            if next_at - now > 1.5:
-                raise ApiError("Request cooldown", code="cooldown", retry_at=next_at)
+            next_at, interval = reserve(previous, observed, "Request cooldown")
             self.local_rates[group] = (next_at + interval, interval, 0)
         time.sleep(max(0, next_at - time.time()))
 
@@ -169,28 +170,31 @@ class MarketClient:
         limit = number("X-RateLimit-Limit")
         reset = number("X-RateLimit-Reset")
         remaining = headers.get("x-ratelimit-remaining")
+
+        def updated_rate(
+            previous: float, interval: float, failures: int
+        ) -> tuple[float, float, int]:
+            failures = failures + 1 if failed else 0
+            reported_interval = 1.05 / limit if limit else 0
+            interval = max(interval, reported_interval)
+            if failed:
+                interval = max(interval, 1)
+                delay = max(retry, reset, min(300, 2 ** min(failures, 8)))
+            else:
+                interval = max(
+                    float(self.settings.get("limits", "minimum_request_interval")),
+                    interval * 0.8,
+                    reported_interval,
+                )
+                delay = reset if str(remaining) == "0" else 0
+            return max(previous, now + delay + 0.05), interval, failures
+
         if self.store is not None:
             with self.store.transaction(write=True):
                 row = self.store.db.execute(
-                    "SELECT interval,failures,next_at FROM rate_limits WHERE name=?", (group,)
+                    "SELECT next_at,interval,failures FROM rate_limits WHERE name=?", (group,)
                 ).fetchone()
-                interval, failures, next_at = tuple(row) if row else (0.6, 0, 0)
-                failures = failures + 1 if failed else 0
-                interval = max(interval, 1.05 / limit if limit else 0)
-                if failed:
-                    interval = max(interval, 1)
-                else:
-                    interval = max(
-                        float(self.settings.get("limits", "minimum_request_interval")),
-                        interval * 0.8,
-                        1.05 / limit if limit else 0,
-                    )
-                delay = (
-                    max(retry, reset, min(300, 2 ** min(failures, 8)))
-                    if failed
-                    else (reset if str(remaining) == "0" else 0)
-                )
-                retry_at = max(next_at, now + delay + 0.05)
+                retry_at, interval, failures = updated_rate(*(tuple(row) if row else (0, 0.6, 0)))
                 self.store.db.execute(
                     "INSERT INTO rate_limits(name,next_at,interval,failures,data) VALUES (?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET next_at=excluded.next_at,interval=excluded.interval,failures=excluded.failures,data=excluded.data",
                     (
@@ -209,25 +213,9 @@ class MarketClient:
                     ),
                 )
                 return retry_at
-        previous, interval, failures = self.local_rates.get(group, (0, 0.6, 0))
-        failures = failures + 1 if failed else 0
-        interval = max(interval, 1.05 / limit if limit else 0)
-        if failed:
-            interval = max(interval, 1)
-        else:
-            interval = max(
-                float(self.settings.get("limits", "minimum_request_interval")),
-                interval * 0.8,
-                1.05 / limit if limit else 0,
-            )
-        delay = (
-            max(retry, reset, min(300, 2 ** min(failures, 8)))
-            if failed
-            else (reset if str(remaining) == "0" else 0)
-        )
-        retry_at = max(previous, now + delay + 0.05)
-        self.local_rates[group] = (retry_at, interval, failures)
-        return retry_at
+        rate = updated_rate(*self.local_rates.get(group, (0, 0.6, 0)))
+        self.local_rates[group] = rate
+        return rate[0]
 
     @staticmethod
     def _payload(response: Any) -> dict[str, Any]:
