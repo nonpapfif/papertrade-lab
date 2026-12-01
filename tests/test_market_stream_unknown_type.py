@@ -6,6 +6,7 @@ import json
 import unittest
 from io import StringIO
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.market_stream import receive_market_stream
@@ -57,7 +58,7 @@ class UnknownTypeStreamTests(unittest.IsolatedAsyncioTestCase):
         gateway = Mock()
         gateway.ingest_book.return_value = observation
         raw = StringIO()
-        stats = {"connections": 0, "acks": [], "faults": []}
+        stats: dict[str, Any] = {"connections": 0, "acks": [], "faults": []}
         record = Mock()
         audit = Mock()
         resync = asyncio.Event()
@@ -125,3 +126,48 @@ class UnknownTypeStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(audit.report_exception.call_args.args[3], {"market": "KR"})
         self.assertEqual(record.call_args_list[0].args, ("connected",))
         self.assertEqual(record.call_args_list[1].args, ("subscription_ack",))
+
+    async def test_shutdown_reconnects_redeclares_and_caps_backoff_at_deadline(self) -> None:
+        ack = json.dumps({"type": "subscriptions",
+                          "subscribed": ["trade:kr:005930", "orderbook:kr:005930"]})
+        shutdown = json.dumps({"type": "error", "id": "private-id",
+                               "error": {"code": "server-shutdown", "message": "fixture-token"}})
+        sockets = [Mock(send=AsyncMock(), recv=AsyncMock(side_effect=[ack, shutdown]))
+                   for _ in range(3)]
+        connections = [AsyncMock() for _ in sockets]
+        for connection, socket in zip(connections, sockets, strict=True):
+            connection.__aenter__.return_value = socket
+        tick = 100.0
+        waits = []
+        async def sleep(delay: float) -> None:
+            nonlocal tick
+            waits.append(delay)
+            tick += delay
+
+        stats: dict[str, Any] = {"connections": 0, "acks": [], "faults": []}
+        record, audit, raw = Mock(), Mock(), StringIO()
+        resync = Mock(spec=asyncio.Event)
+        target = Mock(desired=["005930"])
+        target.protected.return_value = {"005930"}
+        with (
+            patch("tools.market_stream.connect_market_stream", side_effect=connections),
+            patch("tools.market_stream.time", SimpleNamespace(monotonic=lambda: tick)),
+            patch("tools.market_stream.asyncio.sleep", sleep),
+        ):
+            await receive_market_stream(
+                target, Mock(), market="KR", token="fixture-token", deadline=105, started=100,
+                duration=5, adaptive=True, raw=raw, stats=stats, record=record, resync=resync,
+                audit=audit, clock=lambda: "2026-11-12T00:44:11+00:00",
+            )
+        self.assertEqual(waits, [2, 2, 1])
+        self.assertEqual(resync.set.call_count, 3)
+        self.assertEqual([entry["connection"] for entry in stats["acks"]], [1, 2, 3])
+        for socket in sockets:
+            self.assertEqual(socket.send.await_args_list, sockets[0].send.await_args_list)
+            self.assertEqual(socket.send.await_count, 2)
+        self.assertEqual(sum(call.args[0] == "connection_failure"
+                             for call in record.call_args_list), 3)
+        diagnostics = [json.loads(line) for line in raw.getvalue().splitlines()]
+        self.assertEqual([row["code"] for row in diagnostics], ["server-shutdown"] * 3)
+        self.assertNotIn("fixture-token", raw.getvalue())
+        self.assertNotIn("private-id", raw.getvalue())

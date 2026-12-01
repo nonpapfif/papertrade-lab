@@ -45,7 +45,10 @@ def error_details(error: BaseException, token: str) -> dict[str, Any]:
         details.update(
             api_status=error.status,
             api_code=error.code
-            if error.code in ("cooldown", "transport_error", "invalid_response", "authentication_failed")
+            if error.code in (
+                "cooldown", "transport_error", "invalid_response", "authentication_failed",
+                "auth-revoked", "provider_error",
+            )
             else "other",
             api_retry_at=error.retry_at,
         )
