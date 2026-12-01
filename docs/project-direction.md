@@ -1,11 +1,11 @@
 # Project direction
 
-## Active recurring campaign revision on 2026-11-09
+## Current validation and the November 9 historical campaign
 
-The user authorized the [recurring paper campaign](recurring-paper-campaign.md).
-Its C1-C4 criteria govern continuous KR/US scheduling, measured capacity, Astra session review
-and account branching. Earlier finite-scope exclusions below remain historical and do not
-block this expressly authorized work. Real trades and broker account/order access remain forbidden.
+Current validation uses paired strategy review, recorded-data analysis and explicit scheduling.
+A measured capacity test is required before a new live session. The November 9 recurring
+campaign and automated source repair are retired. Their evidence remains in the locations
+listed in the [execution guide](execution.md).
 
 This document records the direction agreed during the project review.
 It defines target behavior, not implementation status or permission to start real trading.
@@ -94,8 +94,8 @@ prevent independent implementation and fault testing with labelled synthetic pol
 The existing finite live-data runner and historical comparisons do not by themselves implement
 the agreed fixed-version incumbent/candidate validation and automatic promotion lifecycle.
 
-## Verified controller corrections
+## Historical controller corrections
 
-Regression tests cover rejection of fix/blocked reviews that authorize code publication and
+The retired supervisor tests covered rejection of fix/blocked reviews that authorize code publication and
 completion after explicit mechanical-check failure. These controller guards do not implement
 runtime strategy promotion or its acceptance criteria.

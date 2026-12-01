@@ -36,7 +36,7 @@ class ArchitectureTests(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertFalse(any(
                     name.startswith(("tools.run_", "tools.autotest_", "tools.probe_"))
-                    or name in {"tools.paper_capacity", "tools.local_validation"}
+                    or name == "tools.paper_capacity"
                     for name in reached
                 ), reached)
 

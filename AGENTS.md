@@ -27,6 +27,7 @@ contract as the default for real-money preparation. Select its runner explicitly
 actual runtime behavior before launch. Broker app support, API support and tested behavior are
 separate evidence levels. KR execution uses integer shares. US fractional execution follows
 its documented API mode and restrictions. Record unknown capabilities and costs as unresolved.
+Require a source-bound capacity measurement before any new live paper session.
 Keep historical free simulations and counterfactual reconstructions labelled by their own rules.
 
 ## Scope discipline

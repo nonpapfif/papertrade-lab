@@ -322,7 +322,7 @@ class DirectRuntimePublicationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
-    def test_liquidity_version_on_resume_and_repair(self) -> None:
+    def test_liquidity_version_on_resume(self) -> None:
         current = journal_identity(100, DEADLINE)
         key = "execution_liquidity_version"
         for version in (None, -1, current[key]):
@@ -336,20 +336,14 @@ class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
                 with AdaptiveJournal.open(path, identity, resume=False) as journal:
                     journal.append({"kind": "initial"})
                 before = read_status(path)
-                for repair in (False, True):
-                    expected = dict(current)
-                    if repair:
-                        expected["source_sha256"] = {"repaired": "test"}
-                    opened = AdaptiveJournal.open(
-                        path, expected, resume=True, repair_anchor=before if repair else None,
-                    )
-                    if version == current[key]:
-                        with opened as journal:
-                            self.assertEqual(len(list(journal.events())), 1)
-                    else:
-                        with self.assertRaises(JournalError), opened:
-                            self.fail("Incompatible liquidity model was accepted")
-                    self.assertEqual(read_status(path), before)
+                opened = AdaptiveJournal.open(path, current, resume=True)
+                if version == current[key]:
+                    with opened as journal:
+                        self.assertEqual(len(list(journal.events())), 1)
+                else:
+                    with self.assertRaises(JournalError), opened:
+                        self.fail("Incompatible liquidity model was accepted")
+                self.assertEqual(read_status(path), before)
 
     async def test_review_requires_new_affordable_rule_or_allocation_blocker(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

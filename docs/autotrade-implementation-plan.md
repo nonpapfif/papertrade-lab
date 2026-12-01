@@ -1,11 +1,11 @@
 # Autotrade scope and implementation plan
 
-## Active recurring campaign revision on 2026-11-09
+## Current validation and the November 9 historical campaign
 
-The user authorized the [recurring paper campaign](recurring-paper-campaign.md).
-Its C1-C4 criteria govern continuous KR/US scheduling, measured capacity, Astra session review
-and account branching. Earlier finite-scope exclusions below remain historical and do not
-block this expressly authorized work. Real trades and broker account/order access remain forbidden.
+Current validation uses paired strategy review, recorded-data analysis and explicit scheduling.
+A measured capacity test is required before a new live session. The November 9 recurring
+campaign and automated source repair are retired. Their evidence remains in the locations
+listed in the [execution guide](execution.md).
 
 ## Active revision on 2026-11-04
 
