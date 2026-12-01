@@ -149,7 +149,7 @@ class LossRuntime(Runtime):
             self.candidates_at_book[key] = [
                 self.ids[symbol]
                 for symbol in self.candidates
-                if symbol in self.entry_watch
+                if symbol in self.entry_watch and symbol not in self.exit_only_books
                 and (f := self._feature_at(symbol, at)) is not None
                 and 0 <= seconds(at) - seconds(f.bar_end) <= 90
                 and assign(f, policy) is not None

@@ -162,7 +162,7 @@ class KrRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     run._commit(entry)
 
             incumbent, candidate = run.accounts.values()
-            self.assertEqual(run.book_delivered, {"incumbent": 6, "candidate": 6})
+            self.assertEqual(run.book_delivered, {"incumbent": 7, "candidate": 7})
             self.assertEqual(run.counts["integrated_cross_uncertain"], 2)
             self.assertEqual(run.counts["missing_book_depth"], 1)
             self.assertEqual(run.counts["old_snapshot_ignored"], 1)

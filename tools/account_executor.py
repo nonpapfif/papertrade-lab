@@ -370,24 +370,37 @@ class _Patch:
 
     def accepted_mark(
         self, action: AccountAction, previous: dict[str, Any] | None, market: PaperMarket,
-        held: bool, previous_source: float,
+        held: bool, previous_source: float, already_processed: bool,
     ) -> tuple[bool, dict[str, Any] | None]:
         payload = action.payload
-        book = self.symbol_values.get("_books")
-        if action.kind != "book" or not isinstance(payload, dict) or book is None or book == previous:
+        if action.kind != "book" or not isinstance(payload, dict):
             return False, None
-        if not self.processed or book != payload["book"]:
-            raise AccountProtocolError("Accepted account quote differs from dispatch")
+        book = payload["book"]
+        stored = self.symbol_values.get("_books")
+        if already_processed:
+            if stored != previous:
+                raise AccountProtocolError("Repeated event changed stored quote")
+            return False, None
         source = datetime.fromisoformat(book["timestamp"]).timestamp()
         at = datetime.fromisoformat(payload["received_at"]).timestamp()
         receipt = payload.get("source_received_at", payload["received_at"])
         if not isinstance(receipt, str):
             raise AccountProtocolError("Invalid quote receipt time")
         received = datetime.fromisoformat(receipt).timestamp()
+        if not source <= received <= at or at - source > 60 or source <= previous_source:
+            if stored != previous:
+                raise AccountProtocolError("Rejected quote changed stored observation")
+            return False, None
         kind, asks, bids = classify_book(market, book)
-        if (not source <= received <= at or at - source > 60 or source <= previous_source
+        if kind != "two_sided" and not (
+            market == KR and kind in ("quote_bids_only", "quote_asks_only")
+        ):
+            if stored is not None:
+                raise AccountProtocolError("Refused account quote remained usable")
+            return False, None
+        if (not self.processed or stored != book
                 or self.symbol_values.get("_source_times") != source):
-            raise AccountProtocolError("Accepted quote time differs from dispatch")
+            raise AccountProtocolError("Accepted account quote differs from dispatch")
         key = "midpoint"
         if kind == "two_sided":
             price = (min(asks) + max(bids)) / 2
@@ -397,7 +410,9 @@ class _Patch:
             key, price = "best_bid", max(bids)
         else:
             raise AccountProtocolError("Unusable book in accepted account state")
-        if price != self.symbol_values.get("prices") or book["timestamp"] != self.symbol_values.get("times"):
+        if (price != self.symbol_values.get("prices")
+                or key != self.symbol_values.get("_mark_bases")
+                or book["timestamp"] != self.symbol_values.get("times")):
             raise AccountProtocolError("Accepted account mark differs from book")
         equity, realized, fees = (self.book[key] for key in ("equity", "realized", "fee_totals"))
         if not isinstance(fees, dict) or any(
@@ -532,8 +547,10 @@ async def _evaluate(account: AsyncLayeredPaper, command: _Command) -> AccountRes
     previous = None
     held = False
     previous_source = -math.inf
+    already_processed = False
     liquidity = _liquidity_before(account, action)
     if action.kind == "book" and isinstance(payload, dict):
+        already_processed = payload["id"] in account._processed
         previous = account._books.get(payload["symbol"])
         held = payload["symbol"] in account.book.positions
         previous_source = account._source_times.get(payload["symbol"], -math.inf)
@@ -547,7 +564,9 @@ async def _evaluate(account: AsyncLayeredPaper, command: _Command) -> AccountRes
     patch = _Patch.capture(
         account, action, account_offsets, book_offsets, _liquidity_delta(account, liquidity)
     )
-    accepted, accepted_mark = patch.accepted_mark(action, previous, account.context.market, held, previous_source)
+    accepted, accepted_mark = patch.accepted_mark(
+        action, previous, account.context.market, held, previous_source, already_processed,
+    )
     cpu_ns = time.process_time_ns() - cpu_start
     return AccountResult(
         command.account_id,
@@ -819,6 +838,7 @@ class AccountExecutor:
             accepted, expected_mark = result.patch.accepted_mark(
                 command.action, previous, account.context.market, symbol in account.book.positions,
                 account._source_times.get(symbol, -math.inf) if symbol is not None else -math.inf,
+                result.patch.event_id in account._processed,
             )
             if result.accepted_book is not accepted:
                 raise AccountProtocolError("Account book acceptance mismatch")

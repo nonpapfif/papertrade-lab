@@ -240,6 +240,7 @@ class LayeredPaper:
         self.decisions: list[dict[str, Any]] = []
         self.prices: dict[int, float] = {}
         self.times: dict[int, str] = {}
+        self._mark_bases: dict[int, str] = {}
         self.last_at: str | None = None
 
     def step(
@@ -297,6 +298,7 @@ class LayeredPaper:
                 fresh.pop(symbol, None)
                 continue
             self.prices[symbol], self.times[symbol] = mark, snapshot["timestamp"]
+            self._mark_bases[symbol] = "midpoint" if asks else "best_bid"
         for symbol in sorted(held_before):
             if symbol not in fresh:
                 self.decisions.append({"at": at, "symbol": symbol, "action": "unknown"})
@@ -395,6 +397,7 @@ class LayeredPaper:
                     f"entry_cost_{suffix}": position.quantity * position.entry,
                     f"remaining_entry_fees_{suffix}": self.book.entry_fees[symbol],
                     "mark_price": self.prices[symbol],
+                    "mark_basis": self._mark_bases.get(symbol, "midpoint"),
                     "mark_at": mark_times.get(symbol),
                     "mark_age_seconds": mark_ages.get(symbol),
                     f"market_value_{suffix}": position.quantity * self.prices[symbol],

@@ -410,6 +410,8 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
             ("mark", None),
             ("mark", []),
             ("missing", "equity"),
+            ("missing", "midpoint"),
+            ("best_bid", 10.0),
             ("unexpected", 1),
             ("equity", "100.0"),
             ("equity", float("nan")),

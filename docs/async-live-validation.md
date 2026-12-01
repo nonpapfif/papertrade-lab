@@ -196,3 +196,15 @@ For version 2 worker evidence, a two-sided accepted mark contains `midpoint`. A 
 position marked from a bids-only book contains `best_bid` instead. A valid observation can
 have no mark. Capacity counts non-null marks. Historical evidence remains readable and
 historical fills require the source that executed the session.
+
+A malformed book rejected by the gateway publishes no account event. Its previous cached book
+can still support marks until its own 60-second age limit. A later accepted book is required
+to confirm an intent. The run counts REST invalid payloads and stream invalid responses
+separately. Errors refused before account dispatch carry no new account mark or receipt.
+
+In KR loss replay, decision ask and fill ask describe their own observations. A missing fill
+ask makes the fill midpoint and quoted half-spread unavailable. A total that includes that
+fill also has an unavailable spread and midpoint counterfactual. Bid execution, fees and
+ledger reconciliation still use the observed bid. The diagnostic snapshot records ordered
+confirmation touches as bid/ask pairs, with null for a missing ask. Historical results use
+their executed source and retain their original schema.

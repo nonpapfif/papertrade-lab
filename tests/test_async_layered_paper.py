@@ -596,6 +596,80 @@ class KRAsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("fees_usd", krw_account)
         self.assertNotIn("observed_fx_krw_per_usd", account.book.trades[-1])
 
+    async def test_upper_limit_exit_preserves_owner_and_uses_only_bid_depth(self) -> None:
+        for decision_one_sided in (False, True):
+            with self.subTest(decision_one_sided=decision_one_sided):
+                account = AsyncLayeredPaper(25_000, market=KR, policy="trend")
+                self.addAsyncCleanup(account.close)
+                await account.submit(kr_event(0))
+                await account.submit(kr_event(2))
+                decision = kr_event(3)
+                decision["feature"] = replace(decision["feature"], r15=-0.01)
+                if decision_one_sided:
+                    decision["book"]["asks"] = []
+                await account.submit(decision)
+                self.assertEqual(account.pending[0].side, "SELL")
+                sale = kr_event(5, volume=2)
+                sale["book"]["asks"] = []
+                await account.submit(sale)
+                self.assertEqual(account.outcomes[-1]["status"], "partial")
+                self.assertEqual(account.book.positions[0].quantity, 2)
+                report = account.summary()
+                self.assertEqual(report["positions"]["0"]["mark_basis"], "best_bid")
+                self.assertEqual(report["positions"]["0"]["mark_price"], 4995)
+                self.assertEqual(report["owned_positions"], {"0": "trend"})
+
+    async def test_asks_only_observation_ages_the_mark_and_bounds_lower_limit_exit(self) -> None:
+        account = AsyncLayeredPaper(25_000, market=KR, policy="trend")
+        self.addAsyncCleanup(account.close)
+        await account.submit(kr_event(0))
+        await account.submit(kr_event(2))
+        quote = kr_event(5)
+        quote["book"]["bids"] = []
+        await account.submit(quote)
+        report = account.summary()
+        self.assertEqual(report["positions"]["0"]["mark_age_seconds"], 3)
+        self.assertEqual(report["positions"]["0"]["mark_basis"], "midpoint")
+        self.assertTrue(report["comparison_eligible"])
+        interval = report["account"]["closing_liquidation_range"]
+        self.assertEqual(interval["low"], account.book.cash)
+        self.assertIsNone(interval["high"])
+        self.assertFalse(interval["ineligible_quote"])
+
+    async def test_gateway_accepted_malformed_row_does_not_confirm_pending_intent(self) -> None:
+        from tools.market_data_gateway import _observation
+
+        for side in ("BUY", "SELL"):
+            for rows in ("asks", "bids"):
+                with self.subTest(side=side, rows=rows):
+                    account = AsyncLayeredPaper(25_000, market=KR, policy="trend")
+                    self.addAsyncCleanup(account.close)
+                    await account.submit(kr_event(0))
+                    if side == "SELL":
+                        await account.submit(kr_event(2))
+                        decision = kr_event(3)
+                        decision["feature"] = replace(decision["feature"], r15=-0.01)
+                        await account.submit(decision)
+                    intent = account.pending[0]
+                    self.assertEqual(intent.side, side)
+                    before = (account.book.cash, account.reserved_cash, dict(account.prices),
+                              dict(account.times), len(account.book.trades))
+                    bad = kr_event(5)
+                    bad["book"][rows].append({"price": "5005", "volume": "0"})
+                    record = _observation(("KR", "book", ()), "005930", bad["book"],
+                                          bad["received_at"], "fixture")
+                    await account.submit({**bad, "book": record.payload})
+                    self.assertIs(account.pending[0], intent)
+                    self.assertEqual(before, (account.book.cash, account.reserved_cash,
+                                              account.prices, account.times, len(account.book.trades)))
+                    self.assertEqual(account.book.quote_failure_counts["quote_invalid"], 1)
+                    if side == "SELL":
+                        self.assertFalse(account.quote_health()["comparison_eligible"])
+                    await account.submit(kr_event(7))
+                    self.assertNotIn(0, account.pending)
+                    self.assertEqual(account.outcomes[-1]["intent_id"], intent.id)
+                    self.assertEqual(account.outcomes[-1]["status"], "filled")
+
     async def test_currency_ticks_depth_and_confirmation_limit(self) -> None:
         account = AsyncLayeredPaper(10_000, market=KR, policy="trend")
         self.addAsyncCleanup(account.close)
