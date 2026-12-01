@@ -6,13 +6,17 @@ import asyncio
 import hashlib
 import re
 import threading
+import tomllib
+import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import papertrade
+
 from . import _codex, _evidence, _graph
-from .reporting import ResearchResult, json_text, publish_reports, read_result
+from .reporting import BundleIntegrity, ResearchResult, json_text, publish_reports, verified_result
 
 ALLOWED_ITEM_TYPES = _codex.ALLOWED_ITEM_TYPES
 DISABLED_FEATURES = _codex.DISABLED_FEATURES
@@ -82,6 +86,107 @@ class ResearchActionError(ResearchError):
 class CodexSettings(_codex.CodexSettings):
     """Settings for this application's isolated Codex process."""
 
+    repository: Path | None = None
+    protected_state: tuple[Path, ...] = ()
+
+
+def _directory_identity(path: Path) -> tuple[Path, int, int]:
+    try:
+        target = path.resolve(strict=True)
+        info = target.stat()
+        if target.is_dir():
+            return target, info.st_dev, info.st_ino
+    except (OSError, RuntimeError):
+        pass
+    raise _graph.IsolationError("A required research directory is unavailable")
+
+
+type _PathIdentity = tuple[Path, int | None, int | None]
+
+
+def _path_identity(path: Path) -> _PathIdentity:
+    try:
+        target = path.resolve()
+        try:
+            info = target.stat()
+        except FileNotFoundError:
+            return target, None, None
+        return target, info.st_dev, info.st_ino
+    except (OSError, RuntimeError):
+        raise _graph.IsolationError("Invalid protected research path") from None
+
+
+def _recheck_paths(paths: dict[Path, _PathIdentity]) -> None:
+    for path, previous in paths.items():
+        current = _path_identity(path)
+        if current[0] != previous[0] or previous[1] is not None and current != previous:
+            raise _graph.IsolationError("A protected research path changed")
+        if previous[1] is None and current[1] is not None:
+            paths[path] = current
+
+
+def _checkout_marker(root: Path) -> bool:
+    marker = root / ".git"
+    if marker.is_dir():
+        return (marker / "HEAD").is_file() and (marker / "objects").is_dir()
+    if not marker.is_file() or marker.is_symlink():
+        return False
+    try:
+        reference = marker.read_text(encoding="utf-8").strip()
+        if not reference.startswith("gitdir: "):
+            return False
+        gitdir = (root / reference.removeprefix("gitdir: ")).resolve(strict=True)
+        return (gitdir / "HEAD").is_file() and (gitdir / "commondir").is_file()
+    except (OSError, UnicodeError, RuntimeError, ValueError):
+        return False
+
+
+def _protected_settings(settings: CodexSettings) -> tuple[CodexSettings, dict[Path, _PathIdentity]]:
+    module = Path(__file__).resolve()
+    package_root = module.parents[2]
+    source = False
+    metadata = package_root / "pyproject.toml"
+    if (
+        module == package_root / "papertrade/research/service.py"
+        and module.is_file()
+        and Path(papertrade.__file__).resolve() == package_root / "papertrade/__init__.py"
+        and _checkout_marker(package_root)
+        and metadata.is_file()
+    ):
+        try:
+            with metadata.open("rb") as handle:
+                source = tomllib.load(handle).get("project", {}).get("name") == "papertrade-lab"
+        except (OSError, ValueError):
+            source = False
+    if settings.repository is None and not source:
+        raise ValueError("An explicit research repository is required")
+    if not settings.protected_state:
+        raise ValueError("An explicit protected state directory is required")
+    required = [package_root, *settings.protected_state]
+    if settings.repository is not None:
+        required.append(settings.repository)
+    home = Path.home().resolve()
+    identities: dict[Path, _PathIdentity] = {}
+    paths: list[Path] = []
+    for path in (*required, *settings.protected_paths, home / ".aws", home / ".config/secrets"):
+        if not path.is_absolute() or any(unicodedata.category(c) == "Cc" for c in str(path)):
+            raise ValueError("Invalid research protection path")
+        identity: _PathIdentity
+        if path in required:
+            identity = _directory_identity(path)
+            target = identity[0]
+            if home.is_relative_to(target):
+                raise ValueError("Invalid required research directory")
+            identities[path] = identity
+        else:
+            identity = _path_identity(path)
+            target = identity[0]
+            identities[path] = identity
+        if any(unicodedata.category(c) == "Cc" for c in str(target)):
+            raise ValueError("Invalid research protection path")
+        paths.extend((path, target))
+    return replace(settings, protected_paths=tuple(dict.fromkeys(paths))), identities
+
 
 def _parse_codex_response(stdout: str) -> dict:
     return _codex.parse_response(
@@ -90,14 +195,18 @@ def _parse_codex_response(stdout: str) -> dict:
 
 
 def _codex_command(settings: _codex.CodexSettings, working: Path, schema: Path) -> list[str]:
+    if not isinstance(settings, CodexSettings):
+        raise TypeError("Missing research isolation settings")
+    checked, _ = _protected_settings(settings)
     return _codex.codex_command(
-        settings, working, schema, unavailable_error=ResearchUnavailableError
+        checked, working, schema, unavailable_error=ResearchUnavailableError
     )
 
 
 class CodexModel(_codex.CodexModel):
     """Adapt the shared Codex protocol to this application's error contract."""
 
+    settings: CodexSettings
     _working_prefix = "papertrade-research-"
     _closed_error = ResearchClosed
     _timeout_error = ResearchTimeoutError
@@ -105,10 +214,28 @@ class CodexModel(_codex.CodexModel):
     _action_error = ResearchActionError
     _response_error = ResearchResponseError
 
+    def __init__(
+        self,
+        settings: CodexSettings,
+        schema: Any = None,
+        stopped: threading.Event | None = None,
+        blocked: threading.Event | None = None,
+    ) -> None:
+        checked, self._directories = _protected_settings(settings)
+        self._original_settings = checked
+        super().__init__(checked, schema, stopped, blocked)
+
+    def _check_directories(self) -> None:
+        if self.settings != self._original_settings:
+            raise _graph.IsolationError("Research isolation settings changed")
+        _recheck_paths(self._directories)
+
     def with_structured_output(self, schema: Any) -> CodexModel:
+        self._check_directories()
         return type(self)(self.settings, schema, self.stopped, self.blocked)
 
     def _command(self, working: Path, schema: Path) -> list[str]:
+        self._check_directories()
         return _codex_command(self.settings, working, schema)
 
     def _read_response(self, stdout: bytes, returncode: int) -> dict:
@@ -158,24 +285,49 @@ class ResearchService:
             *self.settings.protected_paths,
             Path.home() / ".config/secrets",
             Path.home() / ".aws",
+            Path(output_dir).absolute(),
             self.output_dir,
             Path(__file__).resolve().parents[2],
         )
         self._codex_settings = replace(self.settings, protected_paths=protected)
+        self._directories: dict[Path, _PathIdentity] = {}
+        if model is None or isinstance(model, CodexModel):
+            base = model.settings if isinstance(model, CodexModel) else self._codex_settings
+            self._codex_settings, self._directories = _protected_settings(
+                replace(base, protected_paths=(*base.protected_paths, *protected))
+            )
+            if isinstance(model, CodexModel):
+                model._check_directories()
+                model = type(model)(
+                    self._codex_settings, model.schema, model.stopped, model.blocked
+                )
         self._model = model
         self.model_name = (
             self.settings.model
             if model is None
             else f"{type(model).__module__}.{type(model).__qualname__}"
         )
+        self._trusted: dict[str, BundleIntegrity] = {}
         self._active: dict[str, asyncio.Task[ResearchResult]] = {}
 
-    async def analyze(self, snapshot: dict, inputs: dict | None = None) -> ResearchResult:
+    async def analyze(
+        self, snapshot: dict, inputs: dict | None = None, *, trusted: BundleIntegrity | None = None
+    ) -> ResearchResult:
         if self._stopped.is_set():
             raise ResearchClosed("Research session closed")
+        _recheck_paths(self._directories)
         run_id, evidence = await asyncio.to_thread(self._prepare, snapshot, inputs)
         if self._stopped.is_set():
             raise ResearchClosed("Research session closed")
+        directory = self.output_dir / run_id
+        if trusted is not None or os.path.lexists(directory):
+            record = trusted if trusted is not None else self._trusted.get(run_id)
+            if record is None and run_id not in self._active:
+                raise ValueError("A trusted research integrity record is required")
+            if record is not None:
+                return await asyncio.to_thread(
+                    verified_result, directory, evidence, UPSTREAM_REVISION, self.model_name, record
+                )
         task = self._active.get(run_id)
         if task is None:
             task = asyncio.create_task(asyncio.to_thread(self._analyze, run_id, evidence))
@@ -202,14 +354,15 @@ class ResearchService:
 
     def _finished(self, run_id: str, task: asyncio.Task[ResearchResult]) -> None:
         self._active.pop(run_id, None)
-        if not task.cancelled():
-            task.exception()
+        if not task.cancelled() and task.exception() is None:
+            integrity = task.result().integrity
+            if integrity is not None:
+                self._trusted[run_id] = integrity
 
     def _analyze(self, run_id: str, evidence: dict) -> ResearchResult:
         directory = self.output_dir / run_id
-        existing = read_result(directory)
-        if existing is not None:
-            return existing
+        if os.path.lexists(directory):
+            raise ValueError("Research destination already exists")
         atr_summary = _evidence.atr_summary(evidence["snapshot"])
         progress = _GraphProgress()
         model = (
@@ -225,6 +378,8 @@ class ResearchService:
                 raise ResearchError("Portfolio Manager did not produce a rating")
             if self._stopped.is_set():
                 raise ResearchClosed("Research session closed")
+        except _graph.IsolationError:
+            raise
         except Exception as original_error:  # noqa: BLE001 - Preserve roles before reraising.
             error = (
                 ResearchClosed("Research session closed")
@@ -235,7 +390,7 @@ class ResearchService:
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", kind):
                 kind = "ResearchError"
             try:
-                failed = publish_reports(
+                publish_reports(
                     self.output_dir / "failed" / f"{run_id}-{uuid4().hex}",
                     evidence,
                     UPSTREAM_REVISION,
@@ -246,7 +401,7 @@ class ResearchService:
                     atr_summary,
                     failure=kind,
                 )
-                error.add_note(f"Partial role reports: {failed.directory}")
+                error.add_note("Partial role reports were published")
             except (OSError, ValueError, RuntimeError):
                 error.add_note("Could not publish partial role reports")
             raise error
