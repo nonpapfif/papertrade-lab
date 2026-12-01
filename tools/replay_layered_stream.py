@@ -11,7 +11,7 @@ import json
 import time
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import datetime
 from itertools import product
 from pathlib import Path
@@ -122,16 +122,7 @@ async def replay_case(
         book = latest[symbol]
         if not 0 <= tick - parse(book["timestamp"]) <= 60:
             return None
-        price = (
-            min(float(r["price"]) for r in book["asks"])
-            + max(float(r["price"]) for r in book["bids"])
-        ) / 2
-        return replace(
-            f,
-            price=price,
-            r5=price / (f.price / (1 + f.r5)) - 1,
-            r15=price / (f.price / (1 + f.r15)) - 1,
-        )
+        return f.at_book_midpoint(book)
 
     try:
         for tick, symbol, index, row in events:

@@ -9,7 +9,6 @@ import math
 from collections import Counter
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
-from dataclasses import replace
 from typing import Any
 
 from tools.async_layered_paper import AsyncLayeredPaper, seconds
@@ -120,16 +119,7 @@ class SessionAccounts:
             return None
         if not 0 <= tick - seconds(feature.bar_end) <= 90:
             return None
-        price = (
-            min(float(row["price"]) for row in book["asks"])
-            + max(float(row["price"]) for row in book["bids"])
-        ) / 2
-        return replace(
-            feature,
-            price=price,
-            r5=price / (feature.price / (1 + feature.r5)) - 1,
-            r15=price / (feature.price / (1 + feature.r15)) - 1,
-        )
+        return feature.at_book_midpoint(book)
 
     def _admitted(self, tick: float) -> set[str]:
         if self.selection_at is not None:
