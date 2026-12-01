@@ -431,9 +431,21 @@ class _NativeResearchService(ResearchService):
             if self._stopped.is_set():
                 raise ResearchClosed("Research session closed")
         except Exception as error:
-            self._publish_failure(
-                run_id, evidence, progress, atr, _collect_reports, error, sanitize_kind=False
-            )
+            try:
+                failed = publish_reports(
+                    self.output_dir / "failed" / f"{run_id}-{uuid4().hex}",
+                    evidence,
+                    UPSTREAM_REVISION,
+                    self.model_name,
+                    None,
+                    tuple(progress.updates),
+                    _collect_reports(progress, evidence, incomplete=True),
+                    atr,
+                    failure=type(error).__name__,
+                )
+                error.add_note(f"Partial role reports: {failed.directory}")
+            except (OSError, ValueError, RuntimeError):
+                error.add_note("Could not publish partial role reports")
             raise
         return publish_reports(
             directory,
