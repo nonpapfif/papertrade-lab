@@ -1,6 +1,6 @@
 import io
 import unittest
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +13,30 @@ from tools.strategy_review_cycle import SLOT, evaluate, main, next_market_sessio
 
 
 class TestStrategyReviewCycle(unittest.TestCase):
+    def test_hold_precedes_all_paired_starts(self) -> None:
+        from tools import strategy_review_cycle as cycle
+        from tools.strategy_review_handoff import PAIRED_SESSION_HOLD
+
+        for option in ("--evidence", "--previous-decision", "--next-plan"):
+            with self.subTest(option=option), TemporaryDirectory() as root, ExitStack() as stack:
+                output = Path(root) / "new"
+                guards = [stack.enter_context(patch.object(cycle, name)) for name in (
+                    "read_json", "review_loss", "load_next_plan", "verify_previous",
+                    "file_digest", "MarketClient", "run_kr",
+                )]
+                guards.append(stack.enter_context(patch.object(cycle.Settings, "load")))
+                stack.enter_context(patch("os.umask"))
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+                    main(["--market", "KR", "--day", "2040-01-02", "--output", str(output),
+                          option, str(Path(root) / "missing")])
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn(PAIRED_SESSION_HOLD, err.getvalue())
+                for guard in guards:
+                    guard.assert_not_called()
+                self.assertFalse(output.exists())
+
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_retired_market_refused_before_external_effects(self) -> None:
         from tools import docker_strategy_cycle, strategy_review_handoff
 
@@ -98,6 +122,7 @@ class TestStrategyReviewCycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "already opened"):
                 next_market_session("2026-11-25", calendar)
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_runner_freezes_the_followup_before_entering_the_kr_scheduler(self) -> None:
         day = "2099-11-23"
         regular = {
@@ -152,6 +177,7 @@ class TestStrategyReviewCycle(unittest.TestCase):
                 ]), 0)
                 scheduler.assert_called_once()
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_evaluation_failure_preserves_only_existing_result_evidence(self) -> None:
         day = "2099-11-23"
         regular = {
@@ -211,6 +237,7 @@ class TestStrategyReviewCycle(unittest.TestCase):
                         self.assertNotIn("result_sha256", result)
                         self.assertIn("Could not hash terminal result", result["reason"])
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_missing_verified_result_stops_before_credentials_or_output(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)

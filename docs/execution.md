@@ -10,7 +10,7 @@ working directory. The common data root on this Mac is `~/Projects/Finance/state
 
 | Task | Actual launcher, checkout, and Python runtime | Observed state and progress |
 | --- | --- | --- |
-| KR paired review | Detached `tools.autotest_jobs` job, `/usr/bin/caffeinate -i`, then `python -m tools.strategy_review_cycle --market KR`. Checkout `Finance-strategy-review/` at `4b0995b`. Runtime `Finance/state/runtime/research-session-venv/bin/python`. | Running and waiting for the November 23 continuous session. The plan and scheduler waiting state were saved at 01:38 KST. |
+| KR paired review | Detached `tools.autotest_jobs` job, `/usr/bin/caffeinate -i`, then `python -m tools.strategy_review_cycle --market KR`. Checkout `Finance-strategy-review/` at `4b0995b`. Runtime `Finance/state/runtime/research-session-venv/bin/python`. | Historical November 23 launch. The plan and scheduler waiting state were saved at 01:38 KST. |
 | Historical US paired review | The November 23 job used the pinned external Day Trader checkout. | Its watchlist, sealed journal, report and decision remain available under the dated run. See the [execution commits](docker-strategy-cycle.md). |
 
 The ordinary `Finance/` checkout was on an unmerged development branch at inspection.
@@ -77,9 +77,9 @@ Reproduce retired one-off runners from their executed commits in Git.
 
 | Task | Entry point | Representative input and saved evidence |
 | --- | --- | --- |
-| Post-close loss review and next plan | `tools.strategy_review_handoff` | Dated predecessor and verified next market calendar. Inspect review, next plan, and lifecycle. [Guide](docker-strategy-cycle.md) |
-| Docker market cycle | `tools.docker_strategy_cycle` | Compose market service with a sealed predecessor and dedicated output. Check its lifecycle, dated session, and handoff. [Guide](docker-strategy-cycle.md) |
-| Paired loss review | `tools.strategy_review_cycle` | Audited loss evidence, market and future day. Check the frozen plan and linked decision. [Guide](strategy-review-cycle.md) |
+| Post-close loss review and next plan | `tools.strategy_review_handoff` | Finished-session review remains available. Retests produce blocked plans. [Guide](docker-strategy-cycle.md) |
+| Docker market cycle | `tools.docker_strategy_cycle` | Current source holds paired starts. The installed cutover job uses a separate checkout. Check its lifecycle, dated session, and handoff. [Guide](docker-strategy-cycle.md) |
+| Paired loss review | `tools.strategy_review_cycle` | Fresh and linked paired starts are on hold. Direct scheduler and campaign runs require separate live-session approval. [Guide](strategy-review-cycle.md) |
 | Finite layered validation | `tools.run_async_live_validation` | Market/profile and finite duration. Check `status.json`, observations and comparison quality. [Guide](async-live-validation.md) |
 | Schedule finite validation | `tools.schedule_async_live_validation` | A dated window and source identity. Check scheduler and worker status and sealed journal when configured. [Guide](async-live-validation.md) |
 | Shared-slot operation | `tools.slot_control` | `--output /path/to/schedule list` reads the slot spool and prints command status. |

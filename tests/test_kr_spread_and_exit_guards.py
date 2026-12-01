@@ -197,6 +197,7 @@ class TestExitReasonsAndSpreadGuards(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["decision"], expected)
                 self.assertEqual(result["candidate_minus_incumbent_pct"], candidate - incumbent)
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_strategy_review_cycle_accepts_kr_candidate_policy_override(self) -> None:
         day = "2099-11-24"
         regular = {

@@ -197,6 +197,63 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         self.assertFalse(read_json(handoff)["executable"])
         self.assertEqual(original, {p: file_digest(p) for p in self.prior.rglob("*") if p.is_file()})
 
+    def test_paired_hold_preserves_a_stricter_saved_verdict(self) -> None:
+        when = self.make_kr()
+        decision = self.prior / "decision.json"
+        atomic_json(decision, {**read_json(decision), "decision": "revise"})
+        original = decision.read_bytes()
+        self.assertFalse(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
+        review = read_json(self.output / "review.json")
+        self.assertEqual((review["saved_decision"], review["recomputed_decision"], review["action"]),
+                         ("revise", "retest", "hold_for_new_hypothesis"))
+        self.assertIn("Human review required", review["reason"])
+        self.assertEqual((self.output / "prior-decision.json").read_bytes(), original)
+        self.assertEqual(decision.read_bytes(), original)
+
+    def test_docker_holds_new_and_existing_retest_plans(self) -> None:
+        from tools import docker_strategy_cycle
+        from tools import strategy_review_handoff as handoff
+
+        when = self.make_kr()
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                out = self.output / str(existing)
+                out.mkdir(parents=True)
+                folder = out / "handoffs" / DAY / "KR"
+                path = folder / "next_plan.json"
+                if existing:
+                    with patch.object(handoff, "PAIRED_SESSION_HOLD", ""):
+                        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when, output_dir=folder))
+                        load_next_plan(path, "KR", NEXT_DAY)
+                    before = {p: p.read_bytes() for p in folder.iterdir()
+                              if p.name not in ("lifecycle.json", "handoff.lock")}
+                    with self.assertRaisesRegex(ValueError, handoff.PAIRED_SESSION_HOLD):
+                        load_next_plan(path, "KR", NEXT_DAY)
+                    with self.assertRaisesRegex(ValueError, handoff.PAIRED_SESSION_HOLD):
+                        write_handoff(self.prior, NEXT_DAY, when, output_dir=folder)
+                argv = ["cycle", "--market", "KR", "--prior", str(self.prior), "--output", str(out)]
+                with (patch("sys.argv", argv), patch("os.umask"),
+                      patch.object(docker_strategy_cycle, "run_comparison") as launch):
+                    self.assertEqual(docker_strategy_cycle.main(), 1)
+                    launch.assert_not_called()
+                self.assertEqual(read_json(out / "KR-lifecycle.json")["phase"], "blocked")
+                self.assertEqual(read_json(folder / "lifecycle.json")["phase"], "blocked")
+                if existing:
+                    self.assertEqual(before, {p: p.read_bytes() for p in folder.iterdir()
+                                              if p.name not in ("lifecycle.json", "handoff.lock")})
+                else:
+                    plan = read_json(path)
+                    self.assertFalse(plan["executable"])
+                    self.assertEqual((plan["action"], plan["reason"]),
+                                     ("hold_paired_sessions", handoff.PAIRED_SESSION_HOLD))
+                    review = read_json(folder / "review.json")
+                    for field in ("saved_decision", "recomputed_decision", "reviewed_action"):
+                        self.assertEqual(review[field], "retest")
+                    self.assertIn("unseen session", review["reviewed_reason"])
+                    self.assertEqual((folder / "prior-result.json").read_bytes(),
+                                     (self.prior / "schedule/attempts/2/run/status.json").read_bytes())
+
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_kr_retest_is_portable_and_retains_mark_limitations(self) -> None:
         when = self.make_kr()
         self.assertTrue(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
@@ -212,6 +269,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "prior-decision.json"):
             load_next_plan(path, "KR", NEXT_DAY)
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_best_bid_mark_survives_result_copy_and_plan_load(self) -> None:
         when = self.make_kr()
         path = self.prior / "schedule/attempts/2/run/status.json"
@@ -290,6 +348,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         report["shared_slots"][0]["comparison"] = None
         self.assertEqual(evaluate("KR", report, True, end)["decision"], "repair_evidence")
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_frozen_slot_boundary_across_verdict_readers(self) -> None:
         from copy import deepcopy
 
@@ -338,6 +397,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
                 if not valid:
                     self.assertEqual(read_json(destination / "review.json")["accounts"], {})
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_realized_summary_and_sealed_quality(self) -> None:
         when = self.make_kr()
         result = self.prior / "schedule/attempts/2/run/status.json"
@@ -374,6 +434,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reconcile"):
             load_next_plan(path, "KR", NEXT_DAY)
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_every_common_decision_input_is_bound_to_the_result(self) -> None:
         from copy import deepcopy
 
@@ -404,6 +465,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         load_next_plan(path, "KR", NEXT_DAY)
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_old_fast_path_preserves_files_and_blocks_cycle_main(self) -> None:
         from tools.strategy_review_cycle import main
 
@@ -431,6 +493,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         runner.assert_not_called()
         self.assertFalse((self.prior.parent / "new").exists())
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_loader_requires_verified_result_and_recomputes_it(self) -> None:
         when = self.make_kr()
         self.assertTrue(write_handoff(self.prior, NEXT_DAY, when))
@@ -481,6 +544,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "copied result"):
                 load_next_plan(path, "KR", NEXT_DAY)
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_main_cannot_freeze_an_executable_handoff_from_a_late_slot(self) -> None:
         from shutil import copytree
 
@@ -530,6 +594,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
             write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output)
         self.assertFalse((self.output / "next_plan.json").exists())
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_in_run_copy_survives_relocation_without_schedule(self) -> None:
         when = self.make_kr()
         self.assertTrue(write_handoff(self.prior, NEXT_DAY, when))
@@ -599,6 +664,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         self.assertEqual(plan["action"], "hold_for_new_hypothesis")
         self.assertIn("No completed candidate round trip", plan["reason"])
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_old_executable_losing_handoff_is_refused(self) -> None:
         when = self.make_kr(pnl=-5)
         self.assertFalse(write_handoff(self.prior, NEXT_DAY, when))
@@ -614,6 +680,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Stale executable plan"):
             load_next_plan(path, "KR", NEXT_DAY)
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_saved_and_recomputed_verdict_matrix(self) -> None:
         decisions = ("retest", "revise", "hold_for_new_hypothesis", "repair_evidence")
         root = self.prior.parent
@@ -744,6 +811,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "schedule"):
             self.verify_link()
 
+    @patch("tools.strategy_review_handoff.PAIRED_SESSION_HOLD", "")
     def test_kr_handoff_uses_the_verified_account_range(self) -> None:
         when = self.make_kr()
         path = self.prior / "schedule/attempts/2/run/status.json"
