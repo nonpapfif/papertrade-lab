@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
-import re
-import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from . import _codex, _evidence, _graph
-from .reporting import ResearchResult, json_text, publish_reports, read_result
+from ._service import ResearchLifecycle
+from .reporting import ResearchResult
+from .reporting import json_text as json_text
+from .reporting import publish_reports as publish_reports
+from .reporting import read_result as read_result
 
 ALLOWED_ITEM_TYPES = _codex.ALLOWED_ITEM_TYPES
 DISABLED_FEATURES = _codex.DISABLED_FEATURES
@@ -141,8 +140,10 @@ def _run_graph(
     )
 
 
-class ResearchService:
+class ResearchService(ResearchLifecycle):
     """Coalesce identical research requests and keep model and report IO off the loop."""
+
+    _closed_error = ResearchClosed
 
     def __init__(
         self,
@@ -151,112 +152,30 @@ class ResearchService:
         *,
         model: Any = None,
     ) -> None:
-        self.output_dir = Path(output_dir).resolve()
-        self.settings = settings or CodexSettings()
-        self._stopped = threading.Event()
-        protected = (
-            *self.settings.protected_paths,
-            Path.home() / ".config/secrets",
-            Path.home() / ".aws",
-            self.output_dir,
-            Path(__file__).resolve().parents[2],
+        super().__init__(
+            output_dir,
+            settings,
+            model=model,
+            settings_type=CodexSettings,
+            protected_paths=lambda output: (
+                Path.home() / ".config/secrets",
+                Path.home() / ".aws",
+                output,
+                Path(__file__).resolve().parents[2],
+            ),
         )
-        self._codex_settings = replace(self.settings, protected_paths=protected)
-        self._model = model
-        self.model_name = (
-            self.settings.model
-            if model is None
-            else f"{type(model).__module__}.{type(model).__qualname__}"
-        )
-        self._active: dict[str, asyncio.Task[ResearchResult]] = {}
-
-    async def analyze(self, snapshot: dict, inputs: dict | None = None) -> ResearchResult:
-        if self._stopped.is_set():
-            raise ResearchClosed("Research session closed")
-        run_id, evidence = await asyncio.to_thread(self._prepare, snapshot, inputs)
-        if self._stopped.is_set():
-            raise ResearchClosed("Research session closed")
-        task = self._active.get(run_id)
-        if task is None:
-            task = asyncio.create_task(asyncio.to_thread(self._analyze, run_id, evidence))
-            self._active[run_id] = task
-            task.add_done_callback(lambda done: self._finished(run_id, done))
-        return await asyncio.shield(task)
-
-    async def aclose(self) -> None:
-        self._stopped.set()
-        await asyncio.gather(*self._active.values(), return_exceptions=True)
 
     def _prepare(self, snapshot: dict, inputs: dict | None) -> tuple[str, dict]:
         evidence = _research_evidence(snapshot, inputs)
-        key_payload = {
-            "protocol": RESEARCH_PROTOCOL_VERSION,
-            "revision": UPSTREAM_REVISION,
-            "executable": str(self.settings.executable),
-            "model": self.model_name,
-            "reasoning_effort": self.settings.reasoning_effort,
-            "evidence": evidence,
-        }
-        canonical = json_text(key_payload)
-        return hashlib.sha256(canonical.encode()).hexdigest(), evidence
-
-    def _finished(self, run_id: str, task: asyncio.Task[ResearchResult]) -> None:
-        self._active.pop(run_id, None)
-        if not task.cancelled():
-            task.exception()
+        return self._evidence_key(evidence), evidence
 
     def _analyze(self, run_id: str, evidence: dict) -> ResearchResult:
-        directory = self.output_dir / run_id
-        existing = read_result(directory)
-        if existing is not None:
-            return existing
-        atr_summary = _evidence.atr_summary(evidence["snapshot"])
-        progress = _GraphProgress()
-        model = (
-            self._model
-            if self._model is not None
-            else CodexModel(self._codex_settings, stopped=self._stopped)
-        )
-        try:
-            state, visited = _run_graph(model, evidence, atr_summary, progress)
-            reports = _collect_reports(progress, evidence)
-            rating = state.get("final_rating")
-            if not isinstance(rating, str) or not rating:
-                raise ResearchError("Portfolio Manager did not produce a rating")
-            if self._stopped.is_set():
-                raise ResearchClosed("Research session closed")
-        except Exception as original_error:  # noqa: BLE001 - Preserve roles before reraising.
-            error = (
-                ResearchClosed("Research session closed")
-                if self._stopped.is_set()
-                else original_error
-            )
-            kind = type(error).__name__
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", kind):
-                kind = "ResearchError"
-            try:
-                failed = publish_reports(
-                    self.output_dir / "failed" / f"{run_id}-{uuid4().hex}",
-                    evidence,
-                    UPSTREAM_REVISION,
-                    self.model_name,
-                    None,
-                    tuple(progress.updates),
-                    _collect_reports(progress, evidence, incomplete=True),
-                    atr_summary,
-                    failure=kind,
-                )
-                error.add_note(f"Partial role reports: {failed.directory}")
-            except (OSError, ValueError, RuntimeError):
-                error.add_note("Could not publish partial role reports")
-            raise error
-        return publish_reports(
-            directory,
+        return self._analyze_graph(
+            run_id,
             evidence,
-            UPSTREAM_REVISION,
-            self.model_name,
-            rating,
-            visited,
-            reports,
-            atr_summary,
+            model_type=CodexModel,
+            run_graph=_run_graph,
+            collect_reports=_collect_reports,
+            error_type=ResearchError,
+            publish_closed_failure=True,
         )
