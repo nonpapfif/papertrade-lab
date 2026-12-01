@@ -2,7 +2,7 @@
 
 ## Current validation and the November 9 historical campaign
 
-Current validation uses paired strategy review, recorded-data analysis and explicit scheduling.
+Current validation uses KR paired strategy review, recorded-data analysis and explicit scheduling.
 A measured capacity test is required before a new live session. The November 9 recurring
 campaign and automated source repair are retired. Their evidence remains in the locations
 listed in the [execution guide](execution.md).

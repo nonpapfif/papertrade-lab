@@ -20,7 +20,6 @@ package, CLI, test suite, and paper ledgers. Both applications use the research 
 | Task | How to run |
 | --- | --- |
 | KR loss review and next-session comparison | Run `tools.strategy_review_cycle` with `--market KR` and the audited rebound evidence. |
-| US loss review and next-session comparison | Run the same CLI with `--market US`, the sealed loss session and the pinned Day Trader checkout. |
 | Toss Trading Lab | Run `python -m tosslab.cli --help` from the checkout root. The Toss guide covers installing the `tosslab` command. |
 | Other live and offline tasks | The execution inventory lists the entry points and their inputs. |
 
@@ -33,8 +32,7 @@ For the post-close review and next-session Docker path, see
 ## Code entry points
 
 - [Loss review and next-session decision](tools/strategy_review_cycle.py) uses the
-  [KR scheduler](tools/schedule_async_live_validation.py) and
-  [US Day Trader runner](tools/upstream_paper_session.py).
+  [KR scheduler](tools/schedule_async_live_validation.py). Paired review supports KR only.
 - [Shared research sessions](tools/research_session.py) compare three virtual accounts.
 - [Offline paper engine](paper_engine/README.md) implements the deterministic account and
   execution model for recorded or injected observations.
@@ -63,8 +61,6 @@ python3.12 -m unittest tests.test_strategy_review_cycle tests.test_slot_control
 
 Expect an `OK` summary. The checks cover a matched comparison, a missing-evidence disposition,
 and slot command handling. The full regression command is `python3.12 -m unittest discover -s tests`.
-Set `PAPERTRADE_DAY_TRADER_SOURCE` to the pinned Day Trader checkout to include the upstream
-fixture tests. See [execution and recovery](docs/execution.md) for the next operational check.
 
 From the same checkout root, run `python3.12 -m unittest discover -s toss_tests` for the
 Toss Trading Lab suite. Install `./apps/toss-trading-lab[research]` to include its pinned graph
