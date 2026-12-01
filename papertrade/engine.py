@@ -24,9 +24,9 @@ from .core import (
     regular_session,
     stamp,
 )
-from .jsonio import paper_json as encode
 from .store import Store
 from .strategy import (
+    Bar,
     aggregate,
     book_prices,
     eligible,
@@ -36,6 +36,13 @@ from .strategy import (
     signal,
     trading_paused,
 )
+
+
+def _benchmark_return(bars: list[Bar], relative_minutes: int) -> Decimal | None:
+    last = bars[-1]
+    reference = last.at - timedelta(minutes=relative_minutes)
+    anchor = next((bar for bar in bars if bar.at == reference), None)
+    return last.close / anchor.close - ONE if anchor is not None else None
 
 
 class Engine:
@@ -72,6 +79,16 @@ class Engine:
             [session for day in days if (session := regular_session(market, day))],
             key=lambda s: s.start,
         )
+
+    def _regular_session(self, market: str, at: datetime) -> Session | None:
+        day = self.calendar(market, market_date(market, at), at)["today"]
+        return regular_session(market, day)
+
+    def _entry_allowed(self, session: Session, at: datetime) -> bool:
+        return session.entry_allowed(at, int(self.settings.get("strategy", "entry_cutoff_minutes")))
+
+    def _stock_status(self, symbol: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        return self.client.warnings(symbol), self.client.stocks([symbol])[0]
 
     def fx(self, market: str, at: datetime) -> Decimal:
         if market == "US":
@@ -222,8 +239,7 @@ class Engine:
                     raise SafetyError(
                         "Fractional corporate-action entitlement requires cash-in-lieu evidence"
                     )
-                warnings = self.client.warnings(symbol)
-                stock = self.client.stocks([symbol])[0]
+                warnings, stock = self._stock_status(symbol)
                 if trading_paused(stock, warnings):
                     raise SafetyError("Trading pause prevents immediate execution")
                 fx = self.fx(market, now_utc())
@@ -336,9 +352,7 @@ class Engine:
             )
             return False
         position["corporate_checked_date"] = session.date
-        self.store.db.execute(
-            "UPDATE positions SET data=? WHERE symbol=?", (encode(position), symbol)
-        )
+        self.store._update_position(symbol, position)
         self.audit.recovered("corporate_action", symbol=symbol)
         return True
 
@@ -443,26 +457,16 @@ class Engine:
         if len(benchmark_bars) < 3:
             self.store.event("warmup", {"symbol": benchmark, "completed_bars": len(benchmark_bars)})
             return
-        benchmark_anchor = next(
-            (
-                bar
-                for bar in benchmark_bars
-                if bar.at == benchmark_bars[-1].at - timedelta(minutes=relative_minutes)
-            ),
-            None,
-        )
-        if benchmark_anchor is None:
+        benchmark_return = _benchmark_return(benchmark_bars, relative_minutes)
+        if benchmark_return is None:
             return
-        benchmark_return = benchmark_bars[-1].close / benchmark_anchor.close - ONE
         held = {position["symbol"] for position in self.store.positions()}
         position_checked_at = at
         found = []
         for item_index, item in enumerate(items[start_index:], start=start_index):
             observed = now_utc()
             active = next((session for session in sessions if session.contains(observed)), None)
-            if active is None or not active.entry_allowed(
-                observed, int(self.settings.get("strategy", "entry_cutoff_minutes"))
-            ):
+            if active is None or not self._entry_allowed(active, observed):
                 break
             if manage_positions and observed - position_checked_at >= timedelta(minutes=15):
                 self.inspect_positions(market, active, observed)
@@ -487,17 +491,10 @@ class Engine:
                     benchmark_bars = self.history(benchmark, sessions, observed)
                     if not benchmark_bars:
                         continue
-                    benchmark_anchor = next(
-                        (
-                            bar
-                            for bar in benchmark_bars
-                            if bar.at == benchmark_bars[-1].at - timedelta(minutes=relative_minutes)
-                        ),
-                        None,
-                    )
-                    if benchmark_anchor is None:
+                    updated_return = _benchmark_return(benchmark_bars, relative_minutes)
+                    if updated_return is None:
                         continue
-                    benchmark_return = benchmark_bars[-1].close / benchmark_anchor.close - ONE
+                    benchmark_return = updated_return
                 if not bars or bars[-1].at != benchmark_bars[-1].at:
                     continue
                 diagnostics: dict[str, Any] = {}
@@ -515,8 +512,7 @@ class Engine:
                 )
                 if candidate is None:
                     continue
-                warnings = self.client.warnings(symbol)
-                stock = self.client.stocks([symbol])[0]
+                warnings, stock = self._stock_status(symbol)
                 if trading_paused(stock, warnings):
                     continue
                 fx = self.fx(market, now_utc())
@@ -572,9 +568,7 @@ class Engine:
         ]
         for candidate in approved:
             at = now_utc()
-            if not session.entry_allowed(
-                at, int(self.settings.get("strategy", "entry_cutoff_minutes"))
-            ):
+            if not self._entry_allowed(session, at):
                 return
             positions = self.store.positions()
             symbol = candidate["symbol"]
@@ -585,8 +579,7 @@ class Engine:
                 self.store.event("approval_expired", {"symbol": symbol})
                 continue
             try:
-                warnings = self.client.warnings(symbol)
-                current = self.client.stocks([symbol])[0]
+                warnings, current = self._stock_status(symbol)
                 if trading_paused(current, warnings):
                     continue
                 if warnings != candidate.get("warnings", []):
@@ -598,9 +591,7 @@ class Engine:
                 fx = self.fx(session.market, now_utc())
                 book = self.client.book(symbol)
                 filled_at = now_utc()
-                if not session.entry_allowed(
-                    filled_at, int(self.settings.get("strategy", "entry_cutoff_minutes"))
-                ):
+                if not self._entry_allowed(session, filled_at):
                     return
                 if not -5 <= (filled_at - stamp(candidate["observed_at"])).total_seconds() <= 300:
                     raise SafetyError("Approval expired before the execution quote was observed")
@@ -644,15 +635,10 @@ class Engine:
                 )
 
     def tick(self, at: datetime) -> dict[str, Any]:
-        if not self.store.claim_tick(at):
-            return {"status": "duplicate_slot", "ai_invoked": False}
-        try:
-            result = self.collect(at)
-            self.store.finish_tick(at, "completed")
-            return result
-        except BaseException:
-            self.store.finish_tick(at, "failed")
-            raise
+        with self.store._tick_work(at) as claimed:
+            if not claimed:
+                return {"status": "duplicate_slot", "ai_invoked": False}
+            return self.collect(at)
 
     def collect(self, at: datetime) -> dict[str, Any]:
         if self.settings.data.get("simulation", {}).get("enabled"):
@@ -671,8 +657,7 @@ class Engine:
         reviewed = False
         active_markets = []
         for market in markets:
-            calendar = self.calendar(market, market_date(market, at), at)
-            session = regular_session(market, calendar["today"])
+            session = self._regular_session(market, at)
             if session is None or not session.contains(at):
                 continue
             active_markets.append(market)
@@ -681,9 +666,7 @@ class Engine:
             except (ApiError, SafetyError) as error:
                 self.store.event("settlement_unresolved", {"reason": str(error)})
                 continue
-            if not session.entry_allowed(
-                now_utc(), int(self.settings.get("strategy", "entry_cutoff_minutes"))
-            ):
+            if not self._entry_allowed(session, now_utc()):
                 continue
             if self.store.total_cash() <= 0:
                 continue
