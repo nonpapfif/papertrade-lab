@@ -1,10 +1,5 @@
-[simulation]
-# Paper-only execution gate for the research session runners.
-enabled = true
-
 [limits]
 minimum_request_interval = 0.01
 
 [ai]
-enabled = true
 binary = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"

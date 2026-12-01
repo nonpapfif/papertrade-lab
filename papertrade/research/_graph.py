@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import threading
 from collections.abc import Callable
 from contextlib import ExitStack
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from typing import Any
 from unittest.mock import patch
@@ -187,7 +189,64 @@ def collect_reports(
     return reports
 
 
+class IsolationError(ValueError):
+    """An execution boundary could not be established."""
+
+
 def run_graph(
+    model: Any,
+    evidence: dict,
+    atr_summary: str,
+    progress: GraphProgress,
+    *,
+    error_type: type[RuntimeError],
+    missing_dependency_message: str,
+) -> tuple[dict, tuple[str, ...]]:
+    def isolated() -> tuple[dict, tuple[str, ...]]:
+        if importlib.util.find_spec("tradingagents") is None:
+            raise error_type(missing_dependency_message)
+        try:
+            from langchain_core.callbacks.manager import CallbackManager
+            from langchain_core.runnables.config import var_child_runnable_config
+            from langchain_core.tracers.context import run_collector_var, tracing_v2_callback_var
+            from langsmith.run_helpers import tracing_context
+            from langsmith.utils import tracing_is_enabled
+        except ImportError:
+            raise IsolationError("Research tracing controls are unavailable") from None
+
+        # Changes are confined to the synchronous graph's copied context.
+        var_child_runnable_config.set(None)
+        run_collector_var.set(None)
+        tracing_v2_callback_var.set(None)
+        with tracing_context(enabled=False, parent=False):
+            if tracing_is_enabled():
+                raise IsolationError("Research tracing cannot be disabled")
+            try:
+                handlers = CallbackManager.configure().handlers
+            except RuntimeError:
+                raise IsolationError("Research tracing cannot be disabled") from None
+            config = getattr(model, "config", {})
+            if (
+                handlers
+                or getattr(model, "callbacks", None)
+                or getattr(model, "callback_manager", None)
+                or isinstance(config, dict)
+                and config.get("callbacks")
+            ):
+                raise IsolationError("External research callbacks are unsupported")
+            return _execute_graph(
+                model,
+                evidence,
+                atr_summary,
+                progress,
+                error_type=error_type,
+                missing_dependency_message=missing_dependency_message,
+            )
+
+    return copy_context().run(isolated)
+
+
+def _execute_graph(
     model: Any,
     evidence: dict,
     atr_summary: str,

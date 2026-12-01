@@ -16,7 +16,7 @@ research = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["papertrade*", "paper_engine*", "tools*"]
+include = ["papertrade*", "tools*"]
 
 [tool.ruff]
 line-length = 100
@@ -29,6 +29,10 @@ disallow_untyped_defs = true
 
 [[tool.mypy.overrides]]
 module = [
+    "langsmith.*",
+    "langchain_core.callbacks.*",
+    "langchain_core.tracers.context",
+    "langchain_core.runnables.config",
     "tradingagents.agents.schemas",
     "tradingagents.dataflows.config",
     "tradingagents.graph",
