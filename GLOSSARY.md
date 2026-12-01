@@ -31,7 +31,7 @@ the same live observations, starting capital, costs, and fill assumptions.
 
 **Strategy promotion**:
 Adoption of a strategy candidate after it passes agreed validation criteria. Automatic
-promotion is a design goal; current paired reviews record decisions.
+promotion is a design goal; current KR paired reviews record decisions.
 An AI proposal alone is not sufficient for promotion.
 
 **Live risk limits**:

@@ -34,23 +34,13 @@ class StrategyReviewHandoffTest(unittest.TestCase):
                 "evidence_sha256": "a" * 64,
             },
         )
-        row: dict[str, Any]
-        if market == "US":
-            row = {
-                "regularMarket": {
-                    "startTime": f"{NEXT_DAY}T09:30:00-05:00",
-                    "endTime": f"{NEXT_DAY}T16:00:00-05:00",
-                },
-            }
-            start = row["regularMarket"]["startTime"]
-        else:
-            session = {
-                "startTime": f"{NEXT_DAY}T09:00:00+09:00",
-                "singlePriceAuctionStartTime": f"{NEXT_DAY}T15:20:00+09:00",
-                "endTime": f"{NEXT_DAY}T15:30:00+09:00",
-            }
-            row = {"integrated": {"regularMarket": session}}
-            start = session["startTime"]
+        session = {
+            "startTime": f"{NEXT_DAY}T09:00:00+09:00",
+            "singlePriceAuctionStartTime": f"{NEXT_DAY}T15:20:00+09:00",
+            "endTime": f"{NEXT_DAY}T15:30:00+09:00",
+        }
+        row = {"integrated": {"regularMarket": session}}
+        start = session["startTime"]
         atomic_json(
             self.prior / "calendar.json",
             {
@@ -73,146 +63,6 @@ class StrategyReviewHandoffTest(unittest.TestCase):
                 "result_sha256": file_digest(result),
             },
         )
-
-    def make_us(
-        self, *, refusal: bool = True, profitable: bool = True, candidate_closes: bool = False
-    ) -> datetime:
-        incumbent, candidate = "source_min_reward_risk_1", "source_min_reward_risk_2"
-        start = self.make_plan(
-            "US",
-            {
-                "incumbent": {"min_reward_risk": 1.0},
-                "candidate": {"min_reward_risk": 2.0},
-            },
-            1000,
-        )
-        session = self.prior / "session"
-        session.mkdir()
-        journal_path = session / "journal.sqlite3"
-        sizing = {"entry": 10, "entry_plan": 10, "stop": 8, "target": 13.5, "reward_risk": 1.75}
-        with AdaptiveJournal.open(
-            journal_path,
-            {
-                "day": DAY,
-                "min_reward_risk_by_profile": {incumbent: 1.0, candidate: 2.0},
-            },
-            resume=False,
-        ) as journal:
-            journal.append(
-                {
-                    "outputs": {
-                        "accounts": {
-                            incumbent: [
-                                {
-                                    "kind": "entry_confirmation",
-                                    "status": "filled",
-                                    "symbol": "ABC",
-                                    "quantity": 1,
-                                    "price": 10,
-                                    "sizing": sizing,
-                                }
-                            ],
-                            candidate: [
-                                {
-                                    "kind": "entry_confirmation",
-                                    "status": "cancelled",
-                                    "symbol": "ABC",
-                                    "sizing": {
-                                        **sizing,
-                                        "refusal": (
-                                            "reward:risk 1.75 is under your minimum 2, "
-                                            "so trader-risk would block it."
-                                            if refusal
-                                            else "insufficient cash"
-                                        ),
-                                    },
-                                }
-                            ],
-                        }
-                    }
-                }
-            )
-            realized = "2" if profitable else "-2"
-            journal.append(
-                {
-                    "outputs": {
-                        "accounts": {
-                            incumbent: [
-                                {
-                                    "kind": "exit_confirmation",
-                                    "status": "filled",
-                                    "symbol": "ABC",
-                                    "quantity": 1,
-                                    "remaining": 0,
-                                    "reason": "plan-target" if profitable else "plan-stop",
-                                    "realized_usd": realized,
-                                }
-                            ]
-                        }
-                    }
-                }
-            )
-            # An open candidate position can be marked below the incumbent without an exit.
-            journal.append(
-                {
-                    "outputs": {
-                        "accounts": {
-                            candidate: [
-                                {
-                                    "kind": "entry_confirmation",
-                                    "status": "filled",
-                                    "symbol": "DEF",
-                                    "quantity": 1,
-                                    "price": 10,
-                                    "sizing": sizing,
-                                }
-                            ]
-                        }
-                    }
-                }
-            )
-            if candidate_closes:
-                journal.append({"outputs": {"accounts": {candidate: [{
-                    "kind": "exit_confirmation", "status": "filled", "symbol": "DEF",
-                    "quantity": 1, "remaining": 0, "realized_usd": "3",
-                }]}}})
-            evidence = journal.evidence()
-            journal.complete()
-        report = session / "comparison.json"
-        atomic_json(
-            report,
-            {
-                **evidence,
-                "state": "closed",
-                "comparison_quality": "observed",
-                "accounts": {
-                    incumbent: {
-                        "seed_usd": "1000",
-                        "realized_usd": realized,
-                        "net_pnl_usd": realized,
-                        "counts": {"entry_confirmation:filled": 1, "exit_confirmation:filled": 1},
-                    },
-                    candidate: {
-                        "seed_usd": "1000",
-                        "realized_usd": "0",
-                        "net_pnl_usd": "-3",
-                        "positions": {"DEF": {"quantity": 1, "executable_mark_usd": "7"}},
-                        "liquidation_equity_usd": "997",
-                        "counts": {"entry_confirmation:filled": 1},
-                    },
-                },
-            },
-        )
-        if candidate_closes:
-            data = read_json(report)
-            for row in data["accounts"].values():
-                row.update(positions={}, retest_fill_eligible=True, multi_fill_positions=0)
-            row = data["accounts"][candidate]
-            row.update(realized_usd="3", net_pnl_usd="3", liquidation_equity_usd="1003")
-            row["counts"]["exit_confirmation:filled"] = 1
-            atomic_json(report, data)
-        self.close("US", report, "revise")
-        return start
 
     def make_kr(
         self,
@@ -288,26 +138,35 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         self.close("KR", path, "retest" if pnl >= 0 else "revise")
         return start
 
-    def test_us_incumbent_profit_does_not_schedule_an_untraded_candidate(self) -> None:
-        when = self.make_us()
-        before = file_digest(self.prior / "decision.json")
-        self.assertFalse(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
-        result = read_json(self.output / "next_plan.json")
-        self.assertEqual(result["strategies"]["candidate"], {"min_reward_risk": 2.0})
-        review = read_json(self.output / "review.json")
-        self.assertEqual(review["supported_threshold_observations"][0]["exit_events"], [2])
-        self.assertEqual(file_digest(self.prior / "decision.json"), before)
-        self.assertFalse((self.prior / "lifecycle.json").exists())
-        self.assertEqual(read_json(self.output / "lifecycle.json")["phase"], "blocked")
+    def test_kr_docker_cycle_locks_and_preserves_a_blocked_predecessor(self) -> None:
+        import fcntl
+        import sqlite3
+        from contextlib import closing
 
-    def test_us_underperformance_with_unrelated_refusal_holds(self) -> None:
-        when = self.make_us(refusal=False, profitable=False)
-        self.assertFalse(write_handoff(self.prior, NEXT_DAY, when))
-        review = read_json(self.prior / "review.json")
-        self.assertEqual(review["action"], "hold_for_new_hypothesis")
-        self.assertEqual(review["accounts"]["incumbent"]["symbols"]["ABC"]["loss_fills"], [2])
-        with self.assertRaisesRegex(ValueError, "blocked"):
-            load_next_plan(self.prior / "next_plan.json", "US", NEXT_DAY)
+        from tools import docker_strategy_cycle
+
+        self.make_kr(pnl=-5)
+        self.output.mkdir()
+        # The read-only Docker predecessor is a checkpointed, portable database copy.
+        with closing(sqlite3.connect(self.prior / "schedule/journal.sqlite3")) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",))
+        original = {p: file_digest(p) for p in self.prior.rglob("*") if p.is_file()}
+        argv = ["cycle", "--market", "KR", "--prior", str(self.prior), "--output", str(self.output)]
+        with (
+            patch("sys.argv", argv),
+            patch.object(docker_strategy_cycle, "run_comparison") as launch,
+            patch("os.umask"),
+        ):
+            with (self.output / "KR.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(docker_strategy_cycle.main(), 2)
+            self.assertEqual(docker_strategy_cycle.main(), 1)
+            launch.assert_not_called()
+        status = read_json(self.output / "KR-lifecycle.json")
+        self.assertEqual((status["market"], status["day"], status["phase"]), ("KR", DAY, "blocked"))
+        handoff = self.output / "handoffs" / DAY / "KR" / "next_plan.json"
+        self.assertFalse(read_json(handoff)["executable"])
+        self.assertEqual(original, {p: file_digest(p) for p in self.prior.rglob("*") if p.is_file()})
 
     def test_kr_retest_is_portable_and_retains_mark_limitations(self) -> None:
         when = self.make_kr()
@@ -417,10 +276,10 @@ class StrategyReviewHandoffTest(unittest.TestCase):
                             load_next_plan(plan_path, "KR", NEXT_DAY)
                     self.assertEqual(prior, {path: file_digest(path) for path in prior})
 
-    def verify_link(self, market: str = "KR") -> None:
+    def verify_link(self) -> None:
         verify_previous(
-            self.prior / "decision.json", market, NEXT_DAY,
-            1_000_000 if market == "KR" else 1000, "a" * 64,
+            self.prior / "decision.json", "KR", NEXT_DAY,
+            1_000_000, "a" * 64,
         )
 
     def test_linked_kr_repair_rechecks_candidate_of_an_incomplete_pair(self) -> None:
@@ -481,41 +340,6 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "schedule"):
             self.verify_link()
 
-    def test_us_previous_decision_requires_verified_eligible_positive_evidence(self) -> None:
-        self.make_us()
-        result = self.prior / "session/comparison.json"
-        report = read_json(result)
-        report["accounts"]["source_min_reward_risk_1"]["seed_usd"] = "900"
-        atomic_json(result, report)
-        self.close("US", result, "repair_evidence")
-        with self.assertRaisesRegex(ValueError, "no net profit"):
-            self.verify_link("US")
-        report.update(state="closed_incomplete", comparison_quality="incomplete")
-        atomic_json(result, report)
-        self.close("US", result, "repair_evidence")
-        self.verify_link("US")
-
-    def test_us_executable_plan_rechecks_copied_report(self) -> None:
-        when = self.make_us(candidate_closes=True)
-        report = self.prior / "session/comparison.json"
-        self.close("US", report, "retest")
-        self.verify_link("US")
-        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
-        next_path = self.output / "next_plan.json"
-        load_next_plan(next_path, "US", NEXT_DAY)
-        review_path = self.output / "review.json"
-        review = read_json(review_path)
-        review["accounts"]["candidate"]["multi_fill_positions"] = 2
-        atomic_json(review_path, review)
-        plan = read_json(next_path)
-        plan["review"]["sha256"] = file_digest(review_path)
-        atomic_json(next_path, plan)
-        with self.assertRaisesRegex(ValueError, "differs from its verified terminal report"):
-            load_next_plan(next_path, "US", NEXT_DAY)
-        (self.output / "prior-result.json").unlink()
-        with self.assertRaisesRegex(ValueError, "lacks its verified terminal report"):
-            load_next_plan(next_path, "US", NEXT_DAY)
-
     def test_kr_handoff_uses_the_verified_account_range(self) -> None:
         when = self.make_kr()
         path = self.prior / "schedule/attempts/2/run/status.json"
@@ -535,18 +359,6 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         review = read_json(self.output / "review.json")
         self.assertIsNone(review["candidate_minus_incumbent_pct"])
         self.assertEqual(review["candidate_minus_incumbent_range_pct"], [-19.9999, 10.1])
-
-    def test_us_handoff_rejects_forged_sell_fill_evidence(self) -> None:
-        start = self.make_us()
-        result = self.prior / "session/comparison.json"
-        report = read_json(result)
-        row = report["accounts"]["source_min_reward_risk_1"]
-        row.update(multi_fill_positions=1, retest_fill_eligible=False)
-        atomic_json(result, report)
-        self.close("US", result, "retest")
-        self.assertFalse(write_handoff(self.prior, NEXT_DAY, start))
-        review = read_json(self.prior / "review.json")
-        self.assertIn("sell-fill evidence", review["limitations"][-1])
 
     def test_kr_missing_journal_blocks_the_handoff(self) -> None:
         when = self.make_kr(missing_journal=True)
