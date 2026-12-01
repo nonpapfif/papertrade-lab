@@ -12,7 +12,7 @@ from typing import Any
 from papertrade.api import ApiError
 from papertrade.core import SafetyError
 from papertrade.jsonio import atomic_json, read_json
-from tools.paper_market import KR, US
+from tools.paper_market import KR
 from tools.strategy_review_cycle import main as run_comparison
 from tools.strategy_review_handoff import write_handoff
 
@@ -24,7 +24,9 @@ def status(output: Path, market: str, phase: str, **details: Any) -> None:
 
 
 def run(market_code: str, prior: Path, output: Path) -> int:
-    market = KR if market_code == "KR" else US
+    if market_code != "KR":
+        raise ValueError("Paired review supports KR only")
+    market = KR
     while True:
         plan = read_json(prior / "plan.json")
         if plan["market"] != market_code:
@@ -55,8 +57,6 @@ def run(market_code: str, prior: Path, output: Path) -> int:
             "--market", market_code, "--day", next_day, "--next-plan",
             str(handoff / "next_plan.json"), "--output", str(target),
         ]
-        if market_code == "US":
-            argv += ["--source", "/day-trader"]
         try:
             code = run_comparison(argv)
         except SystemExit as error:
@@ -71,18 +71,27 @@ def run(market_code: str, prior: Path, output: Path) -> int:
 def main() -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--market", choices=("KR", "US"), required=True)
+    parser.add_argument("--market", choices=("KR",), required=True)
     parser.add_argument("--prior", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     output = args.output.resolve(strict=True)
+    prior_error = None
+    try:
+        prior = args.prior.resolve(strict=True)
+        if read_json(prior / "plan.json")["market"] != "KR":
+            parser.error("Paired review supports KR only")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        prior_error = error
     with (output / f"{args.market}.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 2
         try:
-            return run(args.market, args.prior.resolve(strict=True), output)
+            if prior_error is not None:
+                raise prior_error
+            return run(args.market, prior, output)
         except (
             ApiError, SafetyError, OSError, RuntimeError, ValueError, KeyError, TypeError,
         ) as error:
