@@ -22,7 +22,56 @@ from tools.upstream_paper_accounts import reward_risk_profiles
 
 SLOT = "rebound-entry-cost"
 ROLES = ("incumbent", "candidate")
-MAX_RETEST_LOSS_PCT = 5.0
+
+
+def decide(
+    incumbent: float | None, candidate: float | None, *, complete: bool, traded: bool
+) -> dict[str, Any]:
+    if not complete or None in (incumbent, candidate):
+        return {"decision": "repair_evidence", "reason": "Incomplete or unmarkable comparison"}
+    assert incumbent is not None and candidate is not None
+    if not math.isfinite(incumbent) or not math.isfinite(candidate):
+        raise ValueError("Comparison must have finite returns")
+    delta = candidate - incumbent
+    action = "retest" if candidate > 0 else "revise"
+    detail = (
+        "Repeat the frozen pair on an unseen session." if candidate > 0 else "Revise the candidate."
+    )
+    if not traded:
+        action = "hold_for_new_hypothesis"
+        detail = "No completed candidate round trip. Review before scheduling."
+    return {
+        "decision": action,
+        "reason": (
+            f"Candidate net return {candidate:+.4f}%. Gap to incumbent {delta:+.4f} pp. {detail}"
+        ),
+        "candidate_net_return_pct": candidate,
+        "incumbent_net_return_pct": incumbent,
+        "candidate_minus_incumbent_pct": delta,
+    }
+
+
+def net_return(market: str, row: dict[str, Any]) -> float | None:
+    if market == "KR":
+        seed = row.get("initial_equity")
+        equity = row.get("estimated_bid_liquidation_equity")
+        if equity is None and row.get("open_positions") == 0:
+            equity = row.get("equity")
+        if equity is None or seed is None or _money(seed) <= 0:
+            return None
+        pnl = _money(equity) - _money(seed)
+    else:
+        seed = row.get("seed_usd")
+        value = row.get("net_pnl_usd")
+        if seed is None or value is None or _money(seed) <= 0:
+            return None
+        equity = row.get("liquidation_equity_usd")
+        if equity is None and row.get("positions"):
+            return None
+        pnl = _money(value)
+        if equity is not None:
+            pnl = _money(equity) - _money(seed)
+    return float(pnl / _money(seed) * 100)
 
 
 def _artifact(path: Path, root: Path) -> dict[str, str]:
@@ -196,7 +245,7 @@ def _kr_review(
     details = slot.get("comparison", {}).get("accounts", {})
     limitations = [
         (
-            "Terminal KR return uses a midpoint mark for open positions. "
+            "The terminal midpoint mark is recorded separately from the decision return. "
             "Bid liquidation equity is an estimate. The comparison records paper fills."
         )
     ]
@@ -252,51 +301,14 @@ def _recommend(
 ) -> tuple[str, str]:
     if not complete:
         return "repair_evidence", "Repair the incomplete or unmarkable paired comparison."
+    accounts = review["accounts"]
     key = "closed" if market == "KR" else "closed_positions"
-    closed = any(review["accounts"][role][key] for role in ROLES)
-    delta = review["candidate_minus_incumbent_pct"]
-    if delta is None or not closed or delta == 0:
-        return (
-            "retest",
-            (
-                "Repeat the frozen pair on the next unseen market session to collect evidence. "
-                "The qualified comparison provided no closed-fill performance difference."
-            ),
-        )
-    if delta > 0:
-        cand = review["accounts"]["candidate"]
-        cand_return = (
-            cand.get("fee_inclusive_return_pct")
-            if market == "KR"
-            else (
-                None
-                if cand.get("net_pnl_usd") is None or not cand.get("seed_usd")
-                else float(_money(cand["net_pnl_usd"]) / _money(cand["seed_usd"]) * 100)
-            )
-        )
-        if cand_return is not None and cand_return <= -MAX_RETEST_LOSS_PCT:
-            return (
-                "hold_for_new_hypothesis",
-                (
-                    f"Candidate outperformed incumbent by {delta:.2f} pct, "
-                    f"but closed with a {cand_return:.2f}% net return "
-                    f"(below the -{MAX_RETEST_LOSS_PCT:.1f}% auto-retest floor). "
-                    "Hold for a new hypothesis instead of repeating the losing strategy."
-                ),
-            )
-        return "retest", "Repeat the frozen pair on the next unseen market session."
-    if (
-        market == "US"
-        and strategies["candidate"] == {"min_reward_risk": 2.0}
-        and review["supported_threshold_observations"]
-    ):
-        strategies["candidate"] = {"min_reward_risk": 1.5}
-        return "revise", (
-            "Test a 1.5 minimum against the unchanged incumbent. The journal contains "
-            "a profitable completed incumbent position whose fill was refused by the "
-            "2.0 candidate at the same event. A future fill and return are unverified."
-        )
-    return "hold_for_new_hypothesis", "Candidate underperformed. Review a new testable hypothesis."
+    marks = [net_return(market, accounts.get(role, {})) for role in ROLES]
+    result = decide(
+        marks[0], marks[1], complete=complete,
+        traded=accounts.get("candidate", {}).get(key, 0) > 0,
+    )
+    return result["decision"], result["reason"]
 
 
 def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -352,7 +364,6 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 and b["comparison_eligible"]
                 and len(report["shared_slots"]) == 1
             )
-            marks = [row["fee_inclusive_return_pct"] for row in (a, b)]
         else:
             review["limitations"] = report.get("limitations", []).copy()
             profiles = reward_risk_profiles(
@@ -371,16 +382,14 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 and report["comparison_quality"] == "observed"
                 and _money(a["seed_usd"]) == _money(b["seed_usd"]) == _money(plan["capital"])
             )
-            marks = [
-                None
-                if row["net_pnl_usd"] is None
-                else float(_money(row["net_pnl_usd"]) / _money(row["seed_usd"]) * 100)
-                for row in (a, b)
-            ]
+        marks = [net_return(market, row) for row in (a, b)]
+        for row, mark in zip((a, b), marks, strict=True):
+            row["net_return_pct"] = mark
+        review["return_basis"] = "Estimated liquidation after costs"
         complete = (
             complete
             and decision["runner_exit"] == 0
-            and decision["decision"] in {"retest", "revise"}
+            and decision["decision"] in {"retest", "revise", "hold_for_new_hypothesis"}
             and all(value is not None and math.isfinite(value) for value in marks)
         )
         if complete:
@@ -469,10 +478,10 @@ def write_handoff(
         if calendar_link is not None and datetime.now(UTC) >= next_start:
             elapsed = "The next verified market session has already opened."
             review["limitations"].append(elapsed)
-            if action in {"retest", "revise"}:
+            if action == "retest":
                 review.update(reviewed_action=action, reviewed_reason=reason)
                 action, reason = "hold_elapsed", elapsed
-        executable = action in {"retest", "revise"}
+        executable = action == "retest"
         review.update(action=action, reason=reason, executable=executable)
         review_path = output / "review.json"
         atomic_json(review_path, review)
@@ -526,8 +535,8 @@ def load_next_plan(path: Path, market: str, day: str) -> dict[str, Any]:
     plan = read_json(path)
     if (plan["market"], plan["day"]) != (market, day) or plan["executable"] is not True:
         raise ValueError("Next-session plan is blocked or intended for another market/date")
-    if plan["action"] not in {"retest", "revise"}:
-        raise ValueError("Next-session plan has an unsupported action")
+    if plan["action"] != "retest":
+        raise ValueError("Next-session plan requires a profitable candidate retest")
     prior_path = _linked(path, plan["previous_plan"], "prior-plan.json")
     decision_path = _linked(path, plan["previous_decision"], "prior-decision.json")
     review_path = _linked(path, plan["review"], "review.json")
@@ -549,7 +558,9 @@ def load_next_plan(path: Path, market: str, day: str) -> dict[str, Any]:
         raise ValueError("Next-session plan does not reconcile with its evidence")
     strategies = prior["strategies"].copy()
     action, _ = _recommend(market, strategies, review, True)
-    if plan["action"] != action or plan["strategies"] != strategies:
+    if action != "retest":
+        raise ValueError(f"Stale executable plan: the net liquidation rule requires {action}")
+    if plan["strategies"] != strategies:
         raise ValueError("Next-session strategy settings do not match the reviewed decision")
     start, end = (datetime.fromisoformat(plan[field]) for field in ("start", "end"))
     venue = KR if market == "KR" else US
