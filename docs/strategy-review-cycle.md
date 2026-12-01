@@ -66,11 +66,30 @@ Use `--previous-decision /absolute/decision.json` only with the same market, cap
 evidence. Before opening the next session the CLI verifies the prior plan, resolves the canonical
 terminal report within its run directory, checks its digest, and recomputes the decision with
 the original runner exit and frozen profiles. A recorded host or container path is provenance.
-A verified repair may continue only if the candidate's own complete eligible data does not
-already establish a nonpositive net result. KR checks session completion, shared feed, starting
-equity and candidate quote eligibility. Incomplete pairs can therefore still prove a candidate loss.
+Both the saved and recomputed decisions must be retest. A repair blocks the linked comparison.
+An incomplete pair can still establish a candidate loss when its own evidence is eligible.
 
 A missing or unverifiable report blocks the linked run. Review the earlier record before
 explicitly starting a separate comparison with the original loss evidence. A fresh experiment
 does not inherit or erase the earlier failure. The CLI cannot identify every deliberate fresh
 rerun. No refusal starts one automatically.
+
+A KR verdict requires exactly one rebound-entry-cost slot. Its offset-aware start must
+precede the frozen plan end. A lineage or continued_from field disqualifies it, including
+null and empty values. The standard scheduler waits for the planned start before submitting
+the initial add. The slot records its processing time and does not enforce a session opening.
+The verdict imposes no lower bound. The terminal report time and its expected end do not
+replace the frozen cut.
+
+New handoffs archive the exact reviewed terminal JSON as prior-result.json. Loading an
+executable plan requires its digest, the saved retest, a qualified linked review and a
+retest recomputed from that result. The two accounts must agree on starting and closing
+equity, estimated bid liquidation, open positions, closed trades, realized net proceeds,
+eligibility, input digest and the decision-relevant closing-range values. Realized fill
+details are checked against the sealed journal during review. The portable loader cannot
+verify individual fills again. These consistency checks assume the linked evidence is
+intact. Someone able to replace the entire linked set can replace its claims.
+
+Older executable handoffs lack the result copy and are refused unchanged. Inspect them
+with the commit that ran them. A recorded lifecycle phase is historical status. The
+loader must authorize a plan before it can run.
