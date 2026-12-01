@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import threading
 from collections.abc import Callable
 from contextlib import ExitStack
-from contextvars import Context
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from typing import Any
 from unittest.mock import patch
@@ -202,14 +203,22 @@ def run_graph(
     missing_dependency_message: str,
 ) -> tuple[dict, tuple[str, ...]]:
     def isolated() -> tuple[dict, tuple[str, ...]]:
+        if importlib.util.find_spec("tradingagents") is None:
+            raise error_type(missing_dependency_message)
         try:
             from langchain_core.callbacks.manager import CallbackManager
+            from langchain_core.runnables.config import var_child_runnable_config
+            from langchain_core.tracers.context import run_collector_var, tracing_v2_callback_var
             from langsmith.run_helpers import tracing_context
             from langsmith.utils import tracing_is_enabled
-        except ImportError as error:
-            raise error_type(missing_dependency_message) from error
+        except ImportError:
+            raise IsolationError("Research tracing controls are unavailable") from None
 
-        with tracing_context(enabled=False):
+        # Changes are confined to the synchronous graph's copied context.
+        var_child_runnable_config.set(None)
+        run_collector_var.set(None)
+        tracing_v2_callback_var.set(None)
+        with tracing_context(enabled=False, parent=False):
             if tracing_is_enabled():
                 raise IsolationError("Research tracing cannot be disabled")
             try:
@@ -234,7 +243,7 @@ def run_graph(
                 missing_dependency_message=missing_dependency_message,
             )
 
-    return Context().run(isolated)
+    return copy_context().run(isolated)
 
 
 def _execute_graph(

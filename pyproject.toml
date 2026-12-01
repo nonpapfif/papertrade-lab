@@ -31,6 +31,8 @@ disallow_untyped_defs = true
 module = [
     "langsmith.*",
     "langchain_core.callbacks.*",
+    "langchain_core.tracers.context",
+    "langchain_core.runnables.config",
     "tradingagents.agents.schemas",
     "tradingagents.dataflows.config",
     "tradingagents.graph",
