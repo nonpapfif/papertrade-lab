@@ -541,7 +541,7 @@ class Simulation:
                         if row:
                             position = json.loads(row[0])
                             position["plan"] = plan
-                            self.store._update_position(symbol, position)
+                            self.store._update_position(symbol, encode(position))
                             self.store.event(
                                 "simulation_plan",
                                 {"symbol": symbol, "plan": plan, "reason": decision["reason"]},
@@ -596,7 +596,7 @@ class Simulation:
                             latest["marked_at"] = now_utc().isoformat()
                             latest["mark_quality"] = "simulation_reference"
                             latest["price_evidence"] = quote
-                            self.store._update_position(symbol, latest)
+                            self.store._update_position(symbol, encode(latest))
                 self.audit.recovered("simulation_position", symbol=symbol)
             except Exception as error:  # noqa: BLE001 - audit this independent simulation operation
                 self.audit.exception("simulation_position", error, symbol=symbol)

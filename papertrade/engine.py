@@ -24,7 +24,7 @@ from .core import (
     regular_session,
     stamp,
 )
-from .jsonio import paper_json as encode  # noqa: F401 - Public import.
+from .jsonio import paper_json as encode
 from .store import Store
 from .strategy import (
     Bar,
@@ -80,10 +80,6 @@ class Engine:
             [session for day in days if (session := regular_session(market, day))],
             key=lambda s: s.start,
         )
-
-    def _regular_session(self, market: str, at: datetime) -> Session | None:
-        day = self.calendar(market, market_date(market, at), at)["today"]
-        return regular_session(market, day)
 
     def _entry_allowed(self, session: Session, at: datetime) -> bool:
         return session.entry_allowed(at, int(self.settings.get("strategy", "entry_cutoff_minutes")))
@@ -353,7 +349,7 @@ class Engine:
             )
             return False
         position["corporate_checked_date"] = session.date
-        self.store._update_position(symbol, position)
+        self.store._update_position(symbol, encode(position))
         self.audit.recovered("corporate_action", symbol=symbol)
         return True
 
@@ -658,7 +654,8 @@ class Engine:
         reviewed = False
         active_markets = []
         for market in markets:
-            session = self._regular_session(market, at)
+            calendar = self.calendar(market, market_date(market, at), at)
+            session = regular_session(market, calendar["today"])
             if session is None or not session.contains(at):
                 continue
             active_markets.append(market)

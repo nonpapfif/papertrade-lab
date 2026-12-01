@@ -177,8 +177,8 @@ class Store:
     def _position_row(self, symbol: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT data FROM positions WHERE symbol=?", (symbol,)).fetchone()
 
-    def _update_position(self, symbol: str, position: dict[str, Any]) -> None:
-        self.db.execute("UPDATE positions SET data=? WHERE symbol=?", (encode(position), symbol))
+    def _update_position(self, symbol: str, data: str) -> None:
+        self.db.execute("UPDATE positions SET data=? WHERE symbol=?", (data, symbol))
 
     def _has_trade(self, event_key: str) -> bool:
         row = self.db.execute("SELECT 1 FROM trades WHERE event_key=?", (event_key,)).fetchone()
@@ -354,7 +354,7 @@ class Store:
             position["min_observed_mark_usd"] = str(
                 min(value_usd, decimal(position.get("min_observed_mark_usd", previous_mark)))
             )
-            self._update_position(symbol, position)
+            self._update_position(symbol, encode(position))
 
     def buy(self, position: dict[str, Any], cost: Decimal, event_key: str, at: datetime) -> None:
         if (
@@ -687,7 +687,7 @@ class Store:
                         ),
                     )
             if action["kind"] != "settlement":
-                self._update_position(action["symbol"], position)
+                self._update_position(action["symbol"], encode(position))
             self.db.execute(
                 "INSERT INTO corporate_actions VALUES (?,?,?,?,?,?)",
                 tuple(
