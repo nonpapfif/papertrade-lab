@@ -19,6 +19,7 @@ from tools.layered_paper import (
     assign,
     holding_exit_reason,
 )
+from tools.live_execution import classify_book, same_book_content
 from tools.paper_market import KR, US
 from tools.toss_order_contract import whole_share_limit
 
@@ -303,55 +304,40 @@ class AsyncLayeredPaper(LayeredPaper):
         received = seconds(event.get("source_received_at", at))
         self._processed.add(event_id)
         self._receipts[symbol] = tick
+        self.last_at = at
         if (
             not source <= received <= tick
             or not 0 <= tick - source <= 60
-            or quote.get("currency") != self.context.market.currency
         ):
             return
         previous_source = self._source_times.get(symbol, -math.inf)
         if source < previous_source:
             return
         previous = self._books.get(symbol)
-        duplicate_quote = (
-            source == previous_source
-            and previous is not None
-            and all(
-                previous[key] == quote[key] for key in ("timestamp", "currency", "asks", "bids")
-            )
-        )
-        asks = [(float(r["price"]), float(r["volume"])) for r in quote["asks"]]
-        bids = [(float(r["price"]), float(r["volume"])) for r in quote["bids"]]
-        kr = self.context.market.code == "KR"
-        if kr:
-            asks = [(price, volume) for price, volume in asks if volume != 0]
-            bids = [(price, volume) for price, volume in bids if volume != 0]
-        invalid = not asks or not bids or any(
-            not math.isfinite(price)
-            or price <= 0
-            or not math.isfinite(volume)
-            or (volume < 0 if kr else int(volume) < 0)
-            or not self.context.market.valid_quote_level(price, volume)
-            for price, volume in asks + bids
-        )
-        if invalid:
-            if not kr:
-                raise ValueError("Invalid orderbook")
+        kind, asks, bids = classify_book(self.context.market, quote)
+        intent = self.pending.get(symbol)
+        held = symbol in self.book.positions
+        one_sided = kind in ("quote_asks_only", "quote_bids_only")
+        if kind != "two_sided" and not (one_sided and self.context.market == KR):
+            if one_sided and (held or intent or symbol in self.book.liquidity):
+                self.book.observe(symbol, quote, at)
             self._source_times[symbol] = source
             self._books.pop(symbol, None)
-            self.book._failure("quote_invalid")
+            self.book._failure(kind)
             return
-        ask, bid = min(p for p, _ in asks), max(p for p, _ in bids)
-        if bid > ask:
-            if not kr:
-                raise ValueError("Crossed orderbook")
-            self._source_times[symbol] = source
-            self._books.pop(symbol, None)
-            self.book._failure("quote_crossed")
-            return
+        duplicate_quote = source == previous_source and same_book_content(
+            self.context.market, previous, quote
+        )
         if not duplicate_quote:
             self._source_times[symbol] = source
             self._books[symbol] = copy.deepcopy(quote)
+        if one_sided and (kind == "quote_asks_only" or not held):
+            if held or intent or symbol in self.book.liquidity:
+                self.book.observe(symbol, quote, at)
+            if intent is None:
+                self._forget_available_depth(symbol)
+            self.last_at = at
+            return
         self._fx = (
             event.get("fx", 0.0),
             event.get("fx_at", at),
@@ -360,13 +346,16 @@ class AsyncLayeredPaper(LayeredPaper):
             event.get("fx_provider_validity_required", False),
         )
         if not duplicate_quote:
-            self.prices[symbol], self.times[symbol] = (ask + bid) / 2, quote["timestamp"]
+            self.prices[symbol] = (min(asks) + max(bids)) / 2 if asks else max(bids)
+            self.times[symbol] = quote["timestamp"]
+            self._mark_bases[symbol] = "midpoint" if asks else "best_bid"
         intent = self.pending.get(symbol)
         if intent or symbol in self.book.positions or symbol in self.book.liquidity:
             self.book.observe(symbol, quote, at)
         if (
             not duplicate_quote
             and intent
+            and (not one_sided or intent.side == "SELL")
             and received - seconds(intent.decision_at) >= self.delay
             and source > seconds(intent.decision_at)
         ):
@@ -412,6 +401,9 @@ class AsyncLayeredPaper(LayeredPaper):
             limit, default = self.max_exit_spread_bps, DEFAULT_MAX_EXIT_SPREAD_BPS
         if limit is None and strategy == REBOUND_SPREAD_GUARDED:
             limit = default
+        if (side == "SELL" and spread is None and self.context.market == KR
+                and classify_book(KR, book)[0] == "quote_bids_only"):
+            return {}
         if limit is not None and (spread is None or spread > limit):
             return {"blocked_reason": reason, "spread_bps": spread, key: limit}
         return {}
@@ -465,6 +457,8 @@ class AsyncLayeredPaper(LayeredPaper):
         }
         if exit_reason is not None:
             decision_row["exit_reason"] = exit_reason
+        if side == "SELL" and strategy == REBOUND_SPREAD_GUARDED and book_spread_bps(event["book"]) is None:
+            decision_row["exit_spread_unavailable"] = True
         self.decisions.append(decision_row)
         if not quantity:
             return
@@ -636,7 +630,11 @@ class AsyncLayeredPaper(LayeredPaper):
                 del self.owner_policy_versions[symbol]
         self.realized_by_strategy.setdefault(intent.strategy, 0.0)
         self.realized_by_strategy[intent.strategy] += self.book.realized - before
-        self._finish_confirmation(intent)
+        flags = {}
+        if (intent.side == "SELL" and intent.strategy == REBOUND_SPREAD_GUARDED
+                and book_spread_bps(quote) is None):
+            flags["exit_spread_unavailable"] = True
+        self._finish_confirmation(intent, **flags)
         if self.book.cash < -1e-9 or self.reserved_cash > self.book.cash + 1e-9:
             raise RuntimeError("Unfunded paper execution")
 
@@ -662,9 +660,9 @@ class AsyncLayeredPaper(LayeredPaper):
                     reason = "quote_future"
                 elif age > max_age:
                     reason = "quote_stale"
-                elif any(
-                    not any(float(row["volume"]) >= 1 for row in quote[side])
-                    for side in ("bids", "asks")
+                elif classify_book(self.context.market, quote)[0] not in (
+                    ("two_sided", "quote_asks_only", "quote_bids_only")
+                    if self.context.market == KR else ("two_sided",)
                 ):
                     reason = "quote_unusable"
                 else:
@@ -704,7 +702,10 @@ class AsyncLayeredPaper(LayeredPaper):
         result.update(health)
         result["account"].update(health)
         result["account"]["stale_open_positions"] = len(health["comparison_exclusions"])
-        result["account"]["mark_basis"] = "book_midpoint_not_liquidated"
+        result["account"]["mark_basis"] = (
+            "per_position" if any(p["mark_basis"] == "best_bid" for p in result["positions"].values())
+            else "book_midpoint_not_liquidated"
+        )
         result.update(
             reserved_cash=self.reserved_cash,
             available_cash=self.available_cash,

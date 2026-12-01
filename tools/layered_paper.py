@@ -9,7 +9,13 @@ from itertools import pairwise
 from typing import Any
 from typing import TypedDict as _TypedDict
 
-from tools.live_execution import DEFAULT_FEES, KR_FEES, ExecutionBook, ExecutionContext
+from tools.live_execution import (
+    DEFAULT_FEES,
+    KR_FEES,
+    ExecutionBook,
+    ExecutionContext,
+    classify_book,
+)
 from tools.paper_market import US, PaperMarket
 from tools.strategy_catalog import REBOUND_NET_TARGET, REBOUND_SPREAD_GUARDED
 
@@ -53,10 +59,10 @@ class _MidpointChanges(_TypedDict):
 
 
 def midpoint_changes(feature: Feature, book: dict[str, Any]) -> _MidpointChanges:
-    price = (
-        min(float(row["price"]) for row in book["asks"])
-        + max(float(row["price"]) for row in book["bids"])
-    ) / 2
+    kind, asks, bids = classify_book(US, book)
+    if kind != "two_sided":
+        raise ValueError("Midpoint requires a valid two-sided USD book")
+    price = (min(asks) + max(bids)) / 2
     return {
         "price": price,
         "r5": price / (feature.price / (1 + feature.r5)) - 1,
@@ -234,6 +240,7 @@ class LayeredPaper:
         self.decisions: list[dict[str, Any]] = []
         self.prices: dict[int, float] = {}
         self.times: dict[int, str] = {}
+        self._mark_bases: dict[int, str] = {}
         self.last_at: str | None = None
 
     def step(
@@ -261,9 +268,37 @@ class LayeredPaper:
         }
         self.context.frame = frame
         self.book.observe_frame(frame)
-        self.prices.update(frame["quotes"])
-        self.times.update({s: frame.get("source_times", {}).get(s, at) for s in frame["quotes"]})
         held_before = set(self.book.positions)
+        decision_books = frame.get("decision_orderbooks", frame.get("orderbooks", {}))
+        for symbol in list(fresh):
+            initial = decision_books.get(symbol, {})
+            kind = classify_book(self.context.market, initial)[0]
+            if kind != "two_sided" and not (
+                self.context.market.code == "KR" and kind == "quote_bids_only"
+                and symbol in held_before
+            ):
+                del fresh[symbol]
+                continue
+            if not 0 <= (cutoff - datetime.fromisoformat(initial["timestamp"])).total_seconds() <= 60:
+                del fresh[symbol]
+        for symbol in frame["quotes"]:
+            snapshot = frame.get("orderbooks", {}).get(symbol, {})
+            kind, asks, bids = classify_book(self.context.market, snapshot)
+            if kind == "two_sided":
+                mark = (min(asks) + max(bids)) / 2
+            elif kind == "quote_bids_only" and self.context.market.code == "KR" and symbol in held_before:
+                mark = max(bids)
+            else:
+                fresh.pop(symbol, None)
+                continue
+            received = frame.get("confirmation_received_at", {}).get(symbol, at)
+            source = datetime.fromisoformat(snapshot["timestamp"])
+            arrival, execution = datetime.fromisoformat(received), datetime.fromisoformat(at)
+            if not source <= arrival <= execution or (execution - source).total_seconds() > 60:
+                fresh.pop(symbol, None)
+                continue
+            self.prices[symbol], self.times[symbol] = mark, snapshot["timestamp"]
+            self._mark_bases[symbol] = "midpoint" if asks else "best_bid"
         for symbol in sorted(held_before):
             if symbol not in fresh:
                 self.decisions.append({"at": at, "symbol": symbol, "action": "unknown"})
@@ -328,6 +363,8 @@ class LayeredPaper:
         if at is None:
             raise ValueError("No account event has been processed")
         cutoff = datetime.fromisoformat(at)
+        if self.last_at is not None and cutoff < datetime.fromisoformat(self.last_at):
+            raise ValueError("Cannot value an account before its last event")
         mark_times: dict[int, str] = {}
         mark_ages: dict[int, float] = {}
         for symbol in self.book.positions:
@@ -360,6 +397,7 @@ class LayeredPaper:
                     f"entry_cost_{suffix}": position.quantity * position.entry,
                     f"remaining_entry_fees_{suffix}": self.book.entry_fees[symbol],
                     "mark_price": self.prices[symbol],
+                    "mark_basis": self._mark_bases.get(symbol, "midpoint"),
                     "mark_at": mark_times.get(symbol),
                     "mark_age_seconds": mark_ages.get(symbol),
                     f"market_value_{suffix}": position.quantity * self.prices[symbol],

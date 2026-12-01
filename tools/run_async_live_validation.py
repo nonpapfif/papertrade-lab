@@ -44,7 +44,7 @@ from tools.layered_paper import (
     feature_from_bars,
     midpoint_changes,
 )
-from tools.live_execution import DEFAULT_FEES, EXECUTION_LIQUIDITY_VERSION, KR_FEES
+from tools.live_execution import DEFAULT_FEES, EXECUTION_LIQUIDITY_VERSION, KR_FEES, classify_book
 from tools.live_feed import MAX_AGE_SECONDS, LiveFeed
 from tools.market_data_adapter import MarketDataAdapter
 from tools.market_data_gateway import DataResult, MarketDataGateway
@@ -337,6 +337,7 @@ class Runtime:
         self.desired: list[str] = []
         self.books: dict[str, dict] = {}
         self.unactionable_books: set[str] = set()
+        self.exit_only_books: set[str] = set()
         self.fx: tuple[float, str, str | None, str | None] = (0, now(), None, None)
         self.queue: asyncio.Queue = asyncio.Queue()
         self.counts: Counter = Counter()
@@ -375,6 +376,7 @@ class Runtime:
             "desired",
             "books",
             "unactionable_books",
+            "exit_only_books",
             "fx",
             "counts",
             "processing_clock",
@@ -458,9 +460,15 @@ class Runtime:
                 assert isinstance(payload, str)
                 await account.cancel_pending(payload)
 
+    def account_time(self, at: str) -> str:
+        if self.end_epoch is not None and seconds(at) > self.end_epoch:
+            return datetime.fromtimestamp(self.end_epoch, UTC).isoformat()
+        return at
+
     async def prepare_shared_stop(self, sequence: int, at: str, *, cancel_pending: bool) -> None:
         self.last_account_results = {}
         if cancel_pending:
+            at = self.account_time(at)
             await self._apply_accounts(
                 sequence, {name: AccountAction("cancel", at) for name in self.accounts},
             )
@@ -580,7 +588,7 @@ class Runtime:
         observed = {
             symbol: feature
             for symbol, feature in prepared.items()
-            if feature is not None and symbol in self.entry_watch
+            if feature is not None and symbol in self.entry_watch and symbol not in self.exit_only_books
         }
         eligible = {
             symbol: feature
@@ -1052,16 +1060,13 @@ class Runtime:
                 self.counts["books_skipped_clock_regression"] += 1
                 self._feed_incident("books_skipped_clock_regression", sequence, symbol)
                 return
-            if self.adaptive and self.end_epoch is not None and seconds(at) >= self.end_epoch:
+            if self.end_epoch is not None and seconds(at) >= self.end_epoch:
                 self.counts["after_experiment_cutoff"] += 1
                 return
             currency_mismatch = book.get("currency") != self.market.currency
             if currency_mismatch:
                 self._feed_incident("book_currency_mismatch", sequence, symbol)
             if self.constrained:
-                if self.market is KR and currency_mismatch:
-                    self.counts["book_currency_mismatch"] += 1
-                    return
                 window = self.regular_window
                 if window is None or not all(
                     window[0] <= seconds(stamp) < window[1]
@@ -1069,67 +1074,35 @@ class Runtime:
                 ):
                     self.counts["outside_regular_session"] += 1
                     return
-                if self.market is US and (not book["asks"] or not book["bids"]):
-                    self.counts["missing_book_depth"] += 1
-                    self._feed_incident("missing_book_depth", sequence, symbol)
-                    return
             old = self.books.get(symbol)
             if old and seconds(old["timestamp"]) > seconds(book["timestamp"]):
                 self.counts["old_snapshot_ignored"] += 1
                 return
             paired = len(self.accounts) > 1
-            if self.market is KR:
-                self.unactionable_books.discard(symbol)
-                # The provider can pad a depth side with zero-volume placeholders.
-                bids = [row for row in book["bids"] if float(row["volume"]) != 0]
-                asks = [row for row in book["asks"] if float(row["volume"]) != 0]
-                reason = None
-                if not asks or not bids:
-                    reason = "missing_book_depth"
-                elif not all(
-                    KR.valid_quote_level(float(row["price"]), float(row["volume"]))
-                    for row in bids + asks
-                ):
-                    reason = "invalid_book_depth"
-                elif max(float(row["price"]) for row in bids) > min(
-                    float(row["price"]) for row in asks
-                ):
-                    # Integrated KRX/NXT may legitimately cross.
-                    reason = "integrated_cross_uncertain"
-                if reason is not None:
-                    self.unactionable_books.add(symbol)
-                    self.counts[reason] += 1
-                    self._feed_incident(reason, sequence, symbol)
-                    self.record(
-                        "book_unactionable",
-                        reason=reason,
-                        sequence=sequence,
-                        symbol=symbol,
-                        source_at=book["timestamp"],
-                    )
-            elif (
-                (paired or self.constrained)
-                and book.get("currency") == self.market.currency
-                and book["asks"]
-                and book["bids"]
-                and max(float(row["price"]) for row in book["bids"])
-                > min(float(row["price"]) for row in book["asks"])
-            ):
-                self.counts["crossed_orderbook_rejected"] += 1
-                self._feed_incident("crossed_orderbook_rejected", sequence, symbol)
-                self.record(
-                    "book_rejected",
-                    reason="crossed_orderbook",
-                    sequence=sequence,
-                    symbol=symbol,
-                    source_at=book["timestamp"],
-                )
-                return
+            classified = classify_book(self.market, book)
+            kind = classified[0]
+            self.exit_only_books.discard(symbol)
+            if self.market == KR and kind == "quote_bids_only":
+                self.exit_only_books.add(symbol)
+            self.unactionable_books.discard(symbol)
+            if kind != "two_sided" and not (self.market == KR and kind == "quote_bids_only"):
+                self.unactionable_books.add(symbol)
+                reason = {
+                    "quote_currency": "book_currency_mismatch",
+                    "quote_invalid": "invalid_book_depth",
+                    "quote_empty_depth": "missing_book_depth",
+                    "quote_crossed": ("integrated_cross_uncertain" if self.market == KR
+                                      else "crossed_orderbook_rejected"),
+                }.get(kind, kind)
+                self.counts[reason] += 1
+                self._feed_incident(reason, sequence, symbol)
+                self.record("book_unactionable", reason=reason, sequence=sequence,
+                            symbol=symbol, source_at=book["timestamp"])
             if not currency_mismatch and symbol not in self.unactionable_books:
                 self._resolve_feed_incidents(sequence, symbol)
             self.books[symbol] = book
             f = self.features.get(symbol)
-            if f is not None and not self.constrained:
+            if f is not None and not self.constrained and kind == "two_sided":
                 f = replace(f, **midpoint_changes(f, book))
             use_prepared = paired or self.constrained
             prepared = {s: self._feature_at(s, at) for s in self.candidates} if use_prepared else {}
@@ -1168,7 +1141,7 @@ class Runtime:
                 ).encode()
                 + b"\n"
             )
-            if self.adaptive and saved is None and not replaying:
+            if self.adaptive and saved is None and not replaying and kind == "two_sided":
                 self._consider_review(sequence, at, prepared)
             actions: dict[str, AccountAction] = {}
             offsets = {
@@ -1181,6 +1154,7 @@ class Runtime:
                     1,
                     sum(
                         self.ids.get(x) not in excluded
+                        and x not in self.exit_only_books and x not in self.unactionable_books
                         and (
                             candidate_feature := (
                                 prepared.get(x) if use_prepared else self.features.get(x)
@@ -1278,6 +1252,7 @@ class Runtime:
     async def _advance(
         self, sequence: int, at: str, observation: bytes, *, marker: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
+        at = self.account_time(at)
         offsets = {name: len(account.outcomes) for name, account in self.accounts.items()}
         actions = {name: AccountAction("advance", at, marker=marker) for name in self.accounts}
         if self.concurrent_accounts:
@@ -1749,30 +1724,8 @@ async def recover_held_quotes(
 
 
 def book_has_usable_depth(record: DataRecord, market: PaperMarket) -> bool:
-    book = record.payload
-    try:
-        asks, bids = (
-            [(float(level["price"]), float(level["volume"])) for level in book[side]]
-            for side in ("asks", "bids")
-        )
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return False
-    if market is KR:
-        asks = [(price, volume) for price, volume in asks if volume != 0]
-        bids = [(price, volume) for price, volume in bids if volume != 0]
-    return (
-        all(
-            math.isfinite(price)
-            and price > 0
-            and math.isfinite(volume)
-            and market.valid_quote_level(price, volume)
-            and volume >= 0
-            for price, volume in asks + bids
-        )
-        and all(any(volume >= 1 for _, volume in side) for side in (asks, bids))
-        and max(price for price, volume in bids if volume > 0)
-        <= min(price for price, volume in asks if volume > 0)
-    )
+    kind, _, _ = classify_book(market, record.payload)
+    return kind == "two_sided" or (market == KR and kind == "quote_bids_only")
 
 
 def completed_candle_before(at: str, *, timestamp_is_end: bool) -> str:
@@ -1981,6 +1934,8 @@ async def _campaign(
     )
 
     def record(kind: str, **payload: Any) -> None:
+        if kind == "stream_symbol_failure" and payload.get("code") == "invalid_response":
+            stats["malformed_books"]["stream_invalid_response"] += 1
         log.write(json.dumps({"at": now(), "kind": kind, **payload}) + "\n")
         if kind == "slot_command" and payload["disposition"] == "applied":
             resync.set()
@@ -2030,6 +1985,7 @@ async def _campaign(
         **({"capital": capital} if slots is None else {"experiment": "shared_feed_slots"}),
         **({"market": market.code, "currency": market.currency} if constrained else {}),
         "duration_seconds": duration,
+        "malformed_books": {"stream_invalid_response": 0, "rest_invalid_payload": 0},
         "rest_cycles": [],
         "price_sweeps": {
             "delays": 0, "wait_seconds": 0.0, "successful": 0,
@@ -2263,6 +2219,9 @@ async def _campaign(
             async def symbol_failure(
                 symbol: str, error: ApiError, *, chart_request: bool = False,
             ) -> None:
+                if not chart_request and error.code == "invalid_payload":
+                    stats["malformed_books"]["rest_invalid_payload"] += 1
+
                 async def before_chart_wait() -> None:
                     await recover_held()
                     collector_progress(waiting=True)

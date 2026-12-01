@@ -25,6 +25,7 @@ from papertrade.jsonio import journal_json as encode
 from tools.adaptive_journal import AdaptiveJournal, JournalError, _header
 from tools.async_layered_paper import AsyncLayeredPaper, seconds
 from tools.layered_paper import Feature, assign
+from tools.live_execution import classify_book
 from tools.paper_market import KR
 from tools.run_async_live_validation import Runtime, journal_identity, subscription_set
 from tools.shared_feed_slots import SharedFeedSlots
@@ -54,11 +55,11 @@ class ReplayJournal(AdaptiveJournal):
             yield entry
 
 
-def quote_bounds(book: dict[str, Any]) -> tuple[float, float]:
-    return (
-        max(float(row["price"]) for row in book["bids"] if float(row["volume"]) >= 1),
-        min(float(row["price"]) for row in book["asks"] if float(row["volume"]) >= 1),
-    )
+def quote_bounds(book: dict[str, Any]) -> tuple[float, float | None]:
+    kind, asks, bids = classify_book(KR, book)
+    if kind not in ("two_sided", "quote_bids_only"):
+        raise ValueError(f"Unusable KR replay quote: {kind}")
+    return max(bids), min(asks) if asks else None
 
 
 class Experiment(AsyncLayeredPaper):
@@ -102,6 +103,8 @@ class Experiment(AsyncLayeredPaper):
         bid, ask = quote_bounds(event["book"])
         veto = False
         if side == "BUY":
+            if ask is None:
+                raise ValueError("A buy requires an executable ask")
             if self.variant == "selection_spread_23bp":
                 veto = (ask - bid) / ((ask + bid) / 2) > 0.0023
             elif self.variant.startswith("entry_rebound_net_target") and strategy == "rebound":
@@ -136,7 +139,7 @@ class LossRuntime(Runtime):
             market=KR,
         )
         self.experiments: dict[str, dict[str, Experiment]] = {}
-        self.confirmations: dict[str, list[tuple[float, float]]] = defaultdict(list)
+        self.confirmations: dict[str, list[tuple[float, float | None]]] = defaultdict(list)
         self.candidates_at_book: dict[tuple[str, str, str], list[int]] = {}
         self.observation: bytes | None = None
 
@@ -146,7 +149,7 @@ class LossRuntime(Runtime):
             self.candidates_at_book[key] = [
                 self.ids[symbol]
                 for symbol in self.candidates
-                if symbol in self.entry_watch
+                if symbol in self.entry_watch and symbol not in self.exit_only_books
                 and (f := self._feature_at(symbol, at)) is not None
                 and 0 <= seconds(at) - seconds(f.bar_end) <= 90
                 and assign(f, policy) is not None
@@ -198,7 +201,7 @@ class LossRuntime(Runtime):
         elif entry["kind"] == "clock" and self.observation is not None:
             for variants in self.experiments.values():
                 for account in variants.values():
-                    await account.advance(entry["at"])
+                    await account.advance(self.account_time(entry["at"]))
         elif entry["kind"] == "book" and self.observation is not None:
             event = json.loads(self.observation)
             for name, account in self.accounts.items():
@@ -216,7 +219,7 @@ class LossRuntime(Runtime):
 
 def account_attribution(
     account: AsyncLayeredPaper,
-    confirmations: list[tuple[float, float]],
+    confirmations: list[tuple[float, float | None]],
     symbols: dict[int, str],
     listings: dict[str, str],
 ) -> dict[str, Any]:
@@ -226,19 +229,25 @@ def account_attribution(
     open_entries: dict[int, dict[str, Any]] = {}
     last_exits: dict[int, dict[str, Any]] = {}
     by_symbol: dict[int, Counter[str]] = defaultdict(Counter)
+    missing_spreads: set[int] = set()
     durations: list[float] = []
     for trade, outcome, (bid, ask) in zip(account.book.trades, fills, confirmations, strict=True):
         intent = intents[outcome["intent_id"]]
         symbol = intent.symbol
         quantity = trade["quantity_normalized"]
-        midpoint = (ask + bid) / 2
-        spread = abs(quantity) * (ask - bid) / 2
-        depth = quantity * (trade["price"] - (ask if quantity > 0 else bid))
+        midpoint = (ask + bid) / 2 if ask is not None else None
+        spread = abs(quantity) * (ask - bid) / 2 if ask is not None else None
+        touch = ask if quantity > 0 else bid
+        if touch is None:
+            raise JournalError("A recorded buy has no executable ask")
+        if spread is None:
+            missing_spreads.add(symbol)
+        depth = quantity * (trade["price"] - touch)
         total = by_symbol[symbol]
         total.update(
             {
                 "fills": 1,
-                "quoted_half_spread_krw": spread,
+                **({"quoted_half_spread_krw": spread} if spread is not None else {}),
                 "execution_vs_touch_krw": depth,
                 "fees_krw": trade["fee_krw"],
             }
@@ -333,14 +342,16 @@ def account_attribution(
         if not math.isclose(attributed, recorded, rel_tol=0, abs_tol=1e-7):
             raise JournalError(f"Fill attribution does not reconcile with replayed {measure}")
     return {
-        "totals": dict(summed),
+        "totals": {**summed, **({"quoted_half_spread_krw": None} if missing_spreads else {})},
         "fixed_fill_mark_pnl_without_fees_krw": net + explicit,
         "fixed_fill_mark_pnl_at_midpoints_without_fees_krw": (
             net + explicit + summed["quoted_half_spread_krw"] + summed["execution_vs_touch_krw"]
+            if not missing_spreads else None
         ),
         "median_completed_position_seconds": median(durations) if durations else None,
         "by_symbol": [
-            {"symbol": symbols[key], "name": listings.get(symbols[key]), **total}
+            {"symbol": symbols[key], "name": listings.get(symbols[key]), **total,
+             **({"quoted_half_spread_krw": None} if key in missing_spreads else {})}
             for key, total in sorted(by_symbol.items(), key=lambda row: row[1]["net_mark_pnl_krw"])
         ],
         "fills": rows,
@@ -461,7 +472,7 @@ async def replay(capture: Path, output: Path) -> None:
             for name, variants in runtime.experiments.items():
                 shadows[name] = {}
                 for variant, alternative in variants.items():
-                    await alternative.cancel_pending(slot.stopped_at)
+                    await alternative.cancel_pending(runtime.account_time(slot.stopped_at))
                     shadows[name][variant] = {
                         **ledger_snapshot(alternative),
                         "vetoed_symbol_side_bars": len(alternative.vetoed_bars),
