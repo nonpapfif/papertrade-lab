@@ -4,21 +4,19 @@ from __future__ import annotations
 
 from typing import Any
 
+from papertrade.ai import strict_object_schema
 from papertrade.core import SafetyError, Settings
 from tools.kr_comparison_ai import ASTRA, SOL, request_review
 from tools.strategy_catalog import ENTRY_OPTIONS
 
 ACTIONS = ("keep", "change", "defer")
-SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["action", "reason", *ENTRY_OPTIONS],
-    "properties": {
+SCHEMA: dict[str, Any] = strict_object_schema(
+    {
         "action": {"type": "string", "enum": list(ACTIONS)},
         "reason": {"type": "string"},
         **{key: {"type": "string", "enum": list(values)} for key, values in ENTRY_OPTIONS.items()},
-    },
-}
+    }
+)
 INSTRUCTIONS = """Review the paper experiment using only the supplied observations.
 Use the supplied market and native accounting currency for every monetary field.
 The account objective is virtual profit under unchanged whole-share, cost, session and
