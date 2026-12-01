@@ -960,6 +960,14 @@ class ExecutionBook(_Ledger):
 
     def summary(self, prices: dict[int, float], times: dict[int, str], at: str) -> dict[str, Any]:
         instant = _instant(at)
+        if not self.detailed and any((
+            self.opened, self.closed, self.turnover, self.positions, self.liquidity,
+            self.quote_failure_counts, self.zero_quantity, self.rejected_unaffordable,
+            self.cash != self.initial_equity, any(self.fee_totals.values()),
+        )):
+            frame_at = self.context.frame.get("at")
+            if not isinstance(frame_at, str) or instant < _instant(frame_at):
+                raise ValueError("Cannot value an active non-detailed book before its frame")
         if self.order_attempts and instant < _instant(self.order_attempts[-1]["at"]):
             raise ValueError("Cannot value an account before its last order attempt")
         view = copy.copy(self)

@@ -68,7 +68,8 @@ class LiveExecutionTests(unittest.TestCase):
 
         target = book()
         target.context.frame["orderbooks"][0] = orderbook()
-        for at in (stamp(1), "2026-11-02T14:30:00", "bad", None):
+        invalid_times: tuple[Any, ...] = (stamp(1), "2026-11-02T14:30:00", "bad", None)
+        for at in invalid_times:
             with self.subTest(at=at):
                 before = pickle.dumps(target)
                 with self.assertRaises((TypeError, ValueError)):
@@ -285,6 +286,65 @@ class LiveExecutionTests(unittest.TestCase):
         target.context.probing = False
         target.summary({0: 10}, {0: stamp(1)}, stamp(1))
         self.assertEqual(target.liquidity, before)
+
+    def test_non_detailed_summary_cut_requires_frame_after_activity(self) -> None:
+        import pickle
+
+        def at(second: int) -> str:
+            return (START + timedelta(seconds=second)).isoformat()
+
+        for fill_second in (5, 15):
+            for round_trip in (False, True):
+                target = book()
+                target.detailed = False
+                target.context.frame.update(at=at(30), orderbooks={0: orderbook()})
+                self.assertEqual(target.summary({}, {}, at(10))["open_positions"], 0)
+                target.context.frame["at"] = at(fill_second)
+                target.fill(0, 1, 10, at(fill_second), 0, "entry")
+                if round_trip:
+                    target.fill(0, -1, 10, at(fill_second), 0, "exit")
+                target.context.frame["at"] = at(30)
+                for cut in (30, 31):
+                    self.assertEqual(target.summary({0: 10}, {0: at(0)}, at(cut))["open_positions"],
+                                     int(not round_trip))
+                for frame_time in (at(30), "invalid", None):
+                    target.context.frame["at"] = frame_time
+                    before = pickle.dumps(target)
+                    with self.assertRaises(ValueError):
+                        target.summary({0: 10}, {0: at(0)}, at(10))
+                    self.assertEqual(pickle.dumps(target), before)
+
+        rejected = book()
+        rejected.detailed = False
+        rejected.context.frame["at"] = at(30)
+        with self.assertRaises(RuntimeError):
+            rejected.fill(0, 1, 10, at(30), 0, "entry")
+        self.assertFalse(rejected.positions)
+        with self.assertRaises(ValueError):
+            rejected.summary({}, {}, at(10))
+
+    def test_summary_uses_requested_cut_for_quote_and_receipt_without_mutation(self) -> None:
+        target = book()
+        target.context.frame["orderbooks"] = {0: orderbook(volume=4)}
+        target.fill(0, 1, 10, stamp(0), 0, "entry")
+        target.context.frame["confirmation_received_at"] = {0: stamp(1)}
+        def summary(cut: str) -> dict[str, Any]:
+            return target.summary({0: 10}, {0: stamp(0)}, cut)
+
+        frame_before = target.context.frame
+        before = copy.deepcopy(target).__getstate__()
+        self.assertIsNone(summary(stamp(0))["bid_liquidation_equity_estimate_usd"])
+        self.assertIsNotNone(summary(stamp(1))["bid_liquidation_equity_estimate_usd"])
+        late = (START + timedelta(seconds=60, microseconds=1)).isoformat()
+        self.assertIsNone(summary(late)["bid_liquidation_equity_estimate_usd"])
+        self.assertEqual(summary(late)["bid_liquidation_as_of"], late)
+        for cut in ("invalid", "2026-11-02T14:31:00", stamp(-1)):
+            with self.subTest(cut=cut), self.assertRaises(ValueError):
+                summary(cut)
+        with patch.object(target, "fees", side_effect=ArithmeticError), self.assertRaises(ArithmeticError):
+            summary(stamp(1))
+        self.assertIs(target.context.frame, frame_before)
+        self.assertEqual(target.__getstate__(), before)
 
     def test_execution_plan_failure_precedes_all_account_changes(self) -> None:
         target = book()
