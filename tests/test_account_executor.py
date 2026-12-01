@@ -71,6 +71,7 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
             await reference.submit(row)
+            self.assertEqual(mirror.book.liquidity, reference.book.liquidity)
             self.assertEqual(mirror.summary(), reference.summary())
             self.assertEqual(mirror.__getstate__()["pending"], reference.pending)
             self.assertEqual(mirror.owner_policy_versions, reference.owner_policy_versions)
@@ -424,7 +425,7 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
             (advance, "account", "pending", pending_quote({"price": "10"})),
             (advance, "book", "positions", {0: Position(1, float("inf"), 0)}),
             (advance, "book", "entry_fees", {0.0: 0}),
-            (advance, "book", "depth_used", {(False, "BUY"): 1}),
+            (advance, "book", "liquidity", {(False, "BUY"): 1}),
             (advance, "context", "requested", {False}),
             (advance, "context", "tax_realized_krw", {"fixture": float("nan")}),
             (cancel, "book", "realized", "0"),

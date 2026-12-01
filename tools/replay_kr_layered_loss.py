@@ -429,6 +429,8 @@ async def replay(capture: Path, output: Path) -> None:
             KR,
             slot_control=Path(identity["slot_control"]),
         )
+        if identity.get("execution_liquidity_version") != expected["execution_liquidity_version"]:
+            raise JournalError("Liquidity rules differ; replay using the executed historical commit")
         if identity != expected:
             raise JournalError("Run replay from the matching frozen source tree")
         journal = ReplayJournal(db, identity)

@@ -21,7 +21,7 @@ from papertrade.core import Settings
 from tools.adaptive_journal import AdaptiveJournal, JournalError, read_status
 from tools.layered_paper import Feature
 from tools.paper_market import KR
-from tools.run_async_live_validation import Runtime, campaign
+from tools.run_async_live_validation import Runtime, campaign, journal_identity
 from tools.runtime_audit import RuntimeAudit, RuntimeAuditError
 
 BASE = datetime(2026, 11, 5, 15, tzinfo=UTC)
@@ -322,6 +322,35 @@ class DirectRuntimePublicationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
+    def test_liquidity_version_on_resume_and_repair(self) -> None:
+        current = journal_identity(100, DEADLINE)
+        key = "execution_liquidity_version"
+        for version in (None, -1, current[key]):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "journal.db"
+                identity = current.copy()
+                if version is None:
+                    del identity[key]
+                else:
+                    identity[key] = version
+                with AdaptiveJournal.open(path, identity, resume=False) as journal:
+                    journal.append({"kind": "initial"})
+                before = read_status(path)
+                for repair in (False, True):
+                    expected = dict(current)
+                    if repair:
+                        expected["source_sha256"] = {"repaired": "test"}
+                    opened = AdaptiveJournal.open(
+                        path, expected, resume=True, repair_anchor=before if repair else None,
+                    )
+                    if version == current[key]:
+                        with opened as journal:
+                            self.assertEqual(len(list(journal.events())), 1)
+                    else:
+                        with self.assertRaises(JournalError), opened:
+                            self.fail("Incompatible liquidity model was accepted")
+                    self.assertEqual(read_status(path), before)
+
     async def test_review_requires_new_affordable_rule_or_allocation_blocker(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "journal.db"
@@ -439,6 +468,8 @@ class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
                             await recovered.restore(journal)
                         await inputs(clean, 0, through)
                         self.assertEqual(clean.checkpoint(), recovered.checkpoint())
+                        for name, account in clean.accounts.items():
+                            self.assertEqual(account.book.liquidity, recovered.accounts[name].book.liquidity)
                         a, b = recovered.accounts.values()
                         if through == 4:
                             self.assertEqual(a.pending, b.pending)

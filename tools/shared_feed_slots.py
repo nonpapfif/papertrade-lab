@@ -135,6 +135,7 @@ class SharedFeedSlots:
                                 "market",
                                 "profile",
                                 "source_sha256",
+                                "execution_liquidity_version",
                                 "settings_sha256",
                             )
                         )

@@ -530,6 +530,11 @@ class KRAsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(
             summary["positions"]["0"]["remaining_entry_fees_krw"], 2 * entry_commission / 3
         )
+        self.assertIsNone(summary["account"]["bid_liquidation_equity_estimate_krw"])
+        passive = kr_event(6, ask=4990, bid=4985, volume=4)
+        passive["feature"] = None
+        await account.submit(passive)
+        self.assertEqual(account.book.liquidity[0][1]["SELL", 4985], (4, 3))
         krw_account = summary["account"]
         self.assertEqual(krw_account["accounting_currency"], "KRW")
         sale_tax = 4985 * 0.002

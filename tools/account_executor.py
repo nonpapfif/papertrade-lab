@@ -12,6 +12,7 @@ import time
 from collections.abc import Mapping
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, fields
+from datetime import datetime
 from multiprocessing.connection import Connection, Pipe, wait
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -232,7 +233,7 @@ class _Patch:
         versions = self.account["owner_policy_versions"]
         positions = self.book["positions"]
         fees = self.book["fee_totals"]
-        depth, requested = self.book["depth_used"], self.context["requested"]
+        depth, requested = self.book["liquidity"], self.context["requested"]
         frame, last_enqueued = self.context["frame"], self.account["_last_enqueued"]
         if (
             not all(
@@ -260,9 +261,16 @@ class _Patch:
             )
             or not isinstance(depth, dict)
             or not all(
-                isinstance(key, tuple) and len(key) == 2 and type(key[0]) is int
-                and type(quantity) is int
-                for key, quantity in depth.items()
+                type(symbol) is int and isinstance(state, tuple) and len(state) == 2
+                and isinstance(state[0], datetime) and state[0].tzinfo is not None
+                and isinstance(state[1], dict) and all(
+                    isinstance(key, tuple) and len(key) == 2 and key[0] in ("BUY", "SELL")
+                    and _finite_amount(key[1]) and key[1] > 0
+                    and isinstance(pair, tuple) and len(pair) == 2
+                    and all(type(value) is int for value in pair) and 0 <= pair[1] <= pair[0]
+                    for key, pair in state[1].items()
+                )
+                for symbol, state in depth.items()
             )
             or not isinstance(requested, set)
             or not all(type(symbol) is int for symbol in requested)
