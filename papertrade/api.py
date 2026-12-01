@@ -5,6 +5,8 @@ from __future__ import annotations
 import fcntl
 import gzip
 import hashlib
+import http.client
+import io
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -23,6 +26,7 @@ from .core import SafetyError, Settings
 from .jsonio import private_json
 
 BASE_URL = "https://openapi.tossinvest.com"
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 GET_PATHS = frozenset(
     {
         "/api/v1/prices",
@@ -60,6 +64,11 @@ class ApiError(Exception):
     ) -> None:
         super().__init__(message)
         self.status, self.code, self.retry_at = status, code, retry_at
+
+
+class _OversizedResponse(ApiError):
+    def __init__(self) -> None:
+        super().__init__("Market-data response exceeds size limit", code="invalid_response")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -102,7 +111,7 @@ class MarketClient:
     ) -> None:
         self.settings = settings
         self.audit = audit or (lambda record: None)
-        self.opener = urllib.request.build_opener(NoRedirect())
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         self.last_request = 0.0
         self.calls = 0
         self.token: str | None = None
@@ -225,9 +234,18 @@ class MarketClient:
 
     @staticmethod
     def _payload(response: Any) -> dict[str, Any]:
-        raw = response.read()
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise _OversizedResponse()
+        # HTTPResponse.read(n) can return early on EOF despite a declared length.
+        source = response.fp if isinstance(response, urllib.error.HTTPError) else response
+        if isinstance(source, http.client.HTTPResponse) and source.length:
+            raise EOFError("Incomplete HTTP response")
         if raw.startswith(b"\x1f\x8b"):
-            raw = gzip.decompress(raw)
+            with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
+                raw = stream.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise _OversizedResponse()
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ApiError("Unexpected market-data response", code="invalid_response")
@@ -282,28 +300,37 @@ class MarketClient:
             self.calls += 1
             try:
                 with self.opener.open(request, timeout=15) as response:
+                    record = {
+                        **context,
+                        "status": response.status,
+                        "attempt": attempt + 1,
+                        "request_id": response.headers.get("X-Request-Id"),
+                        "rate_limit": {
+                            key: response.headers.get(key)
+                            for key in (
+                                "X-RateLimit-Limit",
+                                "X-RateLimit-Remaining",
+                                "X-RateLimit-Reset",
+                                "Retry-After",
+                            )
+                        },
+                    }
                     payload = self._payload(response)
                     self._rate_result(group, response.headers, False)
-                    self.audit(
-                        {
-                            **context,
-                            "status": response.status,
-                            "attempt": attempt + 1,
-                            "request_id": response.headers.get("X-Request-Id"),
-                            "rate_limit": {
-                                key: response.headers.get(key)
-                                for key in (
-                                    "X-RateLimit-Limit",
-                                    "X-RateLimit-Remaining",
-                                    "X-RateLimit-Reset",
-                                    "Retry-After",
-                                )
-                            },
-                        }
-                    )
+                    self.audit(record)
                     if self.store:
                         Audit(self.store).recovered("http", group=group)
                     return payload
+            except _OversizedResponse as error:
+                error.status = response.status
+                self._rate_result(group, response.headers, False)
+                record["code"] = error.code
+                self.audit(record)
+                if self.store:
+                    Audit(self.store).record(
+                        "http", error.code, record, state="rejected_observation"
+                    )
+                raise
             except urllib.error.HTTPError as error:
                 try:
                     detail = self._payload(error).get("error", {})
@@ -315,8 +342,10 @@ class MarketClient:
                     request_id = detail.get("requestId") if isinstance(detail, dict) else None
                     if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", code):
                         code = "http_error"
-                except (ValueError, OSError, ApiError, EOFError):
+                except (ValueError, OSError, ApiError, EOFError, zlib.error):
                     code, request_id = "http_error", None
+                finally:
+                    error.close()
                 rate_headers = dict(error.headers.items())
                 if error.code == 403:
                     rate_headers["retry-after"] = "300"
@@ -364,6 +393,7 @@ class MarketClient:
                 OSError,
                 ValueError,
                 EOFError,
+                zlib.error,
                 ApiError,
             ) as error:
                 retry_at = self._rate_result(group, {}, True)
