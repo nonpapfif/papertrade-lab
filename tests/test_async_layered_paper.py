@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import pickle
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -49,6 +50,20 @@ class AsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         a = AsyncLayeredPaper(capital, **kwargs)
         self.addAsyncCleanup(a.close)
         return a
+
+    async def test_summary_cannot_precede_last_event_without_an_order_attempt(self) -> None:
+        account = await self.account()
+        await account.submit(event(at=10, eligible=False))
+        self.assertEqual(account.last_at, stamp(10))
+        self.assertTrue(account.book.detailed)
+        self.assertEqual(account.book.order_attempts, [])
+        before = pickle.dumps(account)
+        with self.assertRaisesRegex(ValueError, "^Cannot value an account before its last event$"):
+            account.summary(stamp(9))
+        self.assertEqual(pickle.dumps(account), before)
+        for cut in (stamp(10), "2026-11-04T00:00:10+09:00", stamp(11)):
+            self.assertEqual(account.summary(cut)["quote_health_as_of"], cut)
+            self.assertEqual(pickle.dumps(account), before)
 
     async def test_release_after_partial_fill_keeps_depletion(self) -> None:
         account = await self.account()
