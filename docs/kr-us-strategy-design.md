@@ -292,8 +292,14 @@ one-sided books support no action. A locked book follows the usual two-sided rul
 Fills consume the eligible levels in price order. Each newer valid source timestamp adds
 only the increase in displayed quantity and caps the remainder at the current display.
 A missing price counts as zero. Its return is assumed to be new supply. The lossy feed proves
-neither replenishment nor queue priority. The first valid observation at a source timestamp
-wins. Conflicting quotes at that timestamp cannot fund fills. Estimates read remaining levels.
+neither replenishment nor queue priority. For tracked liquidity, the first valid display on
+each side at a source instant sets its fingerprint. A conflicting display on that side
+cannot fund a fill or its liquidation estimate. Marks and decisions instead follow delivery
+order at equal source times. A new unusable book clears the usable quote. Valid books compare
+currency and both ordered row lists, ignoring KR zero/zero padding. Padding alone does not
+change a mark or add depth. If the first book was unusable and no liquidity was tracked,
+it creates no depth history. A later valid book may provide the first display and inform
+a decision. Confirming a new intent still requires a later source than the decision.
 
 A full level needs no consumption record. If its previous display and remainder were both
 `d`, the next remainder is `min(q, d + max(0, q - d)) = q`. Each side therefore stores only

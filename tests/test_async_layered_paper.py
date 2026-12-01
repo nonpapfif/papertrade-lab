@@ -387,14 +387,14 @@ class AsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         await a.submit(e)
         self.assertEqual(a.intents, [])
 
-    async def test_changed_book_with_same_source_timestamp_cannot_create_an_intent(self) -> None:
+    async def test_changed_book_with_same_source_timestamp_can_create_an_intent(self) -> None:
         a = await self.account()
         await a.submit(event(eligible=False))
         changed = event(at=0.1, price=9.9)
         changed["book"]["timestamp"] = stamp(0)
         await a.submit(changed)
-        self.assertFalse(a.intents)
-        self.assertEqual(a.book.quote_failure_counts["quote_conflict"], 1)
+        self.assertEqual(a.intents[-1].side, "BUY")
+        self.assertFalse(a.book.trades)
 
     async def test_new_exit_feature_is_processed_with_duplicate_quote(self) -> None:
         a = await self.account()
@@ -542,6 +542,49 @@ def kr_event(at: int, ask: int = 5000, bid: int = 4995, volume: int = 100) -> di
 
 
 class KRAsyncLayerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_valid_display_after_untracked_refusal_needs_a_later_confirmation(
+        self,
+    ) -> None:
+        a = AsyncLayeredPaper(25_000, market=KR, policy="trend")
+        self.addAsyncCleanup(a.close)
+        invalid = kr_event(1, bid=5010)
+        await a.submit(invalid)
+        self.assertFalse(a.book.liquidity)
+        decision = kr_event(2)
+        decision["book"]["timestamp"] = invalid["book"]["timestamp"]
+        await a.submit(decision)
+        self.assertEqual(a.pending[0].side, "BUY")
+        self.assertIn(0, a.book.liquidity)
+        conflict = kr_event(4, volume=1)
+        conflict["book"]["timestamp"] = invalid["book"]["timestamp"]
+        await a.submit(conflict)
+        self.assertFalse(a.book.trades)
+        self.assertIn(0, a.pending)
+        await a.submit(kr_event(5))
+        self.assertEqual(len(a.book.trades), 1)
+
+    async def test_changed_confirmation_cannot_spend_conflicting_depth(self) -> None:
+        for side in ("BUY", "SELL"):
+            a = AsyncLayeredPaper(25_000, market=KR, policy="trend", delay=3)
+            self.addAsyncCleanup(a.close)
+            if side == "SELL":
+                await a.submit(kr_event(0))
+                await a.submit(kr_event(3))
+            decision = kr_event(5)
+            if side == "SELL":
+                decision["feature"] = replace(decision["feature"], r15=-0.01)
+            await a.submit(decision)
+            self.assertEqual(a.pending[0].side, side)
+            early = kr_event(6)
+            await a.submit(early)
+            before = len(a.book.trades), a.book.cash
+            late = kr_event(9, volume=101)
+            late["book"]["timestamp"] = early["book"]["timestamp"]
+            await a.submit(late)
+            self.assertEqual((len(a.book.trades), a.book.cash), before)
+            self.assertEqual(a.outcomes[-1]["status"], "unfilled")
+            self.assertEqual(a.book.quote_failure_counts["quote_conflict"], 1)
+
     async def test_reservation_partial_exit_and_native_krw_ledger(self) -> None:
         account = AsyncLayeredPaper(25_000, market=KR, policy="trend")
         self.addAsyncCleanup(account.close)

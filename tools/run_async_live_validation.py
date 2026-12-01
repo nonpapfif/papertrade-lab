@@ -1080,10 +1080,6 @@ class Runtime:
                 return
             paired = len(self.accounts) > 1
             classified = classify_book(self.market, book)
-            if (old and seconds(old["timestamp"]) == seconds(book["timestamp"])
-                    and classify_book(self.market, old) != classified):
-                self.counts["quote_conflict"] += 1
-                return
             kind = classified[0]
             self.exit_only_books.discard(symbol)
             if self.market == KR and kind == "quote_bids_only":

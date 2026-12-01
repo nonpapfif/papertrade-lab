@@ -19,7 +19,7 @@ from tools.layered_paper import (
     assign,
     holding_exit_reason,
 )
-from tools.live_execution import classify_book
+from tools.live_execution import classify_book, same_book_content
 from tools.paper_market import KR, US
 from tools.toss_order_contract import whole_share_limit
 
@@ -315,12 +315,6 @@ class AsyncLayeredPaper(LayeredPaper):
             return
         previous = self._books.get(symbol)
         kind, asks, bids = classify_book(self.context.market, quote)
-        duplicate_quote = source == previous_source
-        if duplicate_quote and (
-            previous is None or classify_book(self.context.market, previous) != (kind, asks, bids)
-        ):
-            self.book._failure("quote_conflict")
-            return
         intent = self.pending.get(symbol)
         held = symbol in self.book.positions
         one_sided = kind in ("quote_asks_only", "quote_bids_only")
@@ -331,6 +325,9 @@ class AsyncLayeredPaper(LayeredPaper):
             self._books.pop(symbol, None)
             self.book._failure(kind)
             return
+        duplicate_quote = source == previous_source and same_book_content(
+            self.context.market, previous, quote
+        )
         if not duplicate_quote:
             self._source_times[symbol] = source
             self._books[symbol] = copy.deepcopy(quote)

@@ -143,6 +143,22 @@ def classify_book(
     return kind, asks, bids
 
 
+def same_book_content(
+    market: PaperMarket, previous: dict[str, Any] | None, current: dict[str, Any],
+) -> bool:
+    """Compare valid observations at one source instant, ignoring only KR zero/zero padding."""
+    if previous is None or previous["currency"] != current.get("currency"):
+        return False
+
+    def rows(book: dict[str, Any], side: str) -> list[dict[str, Any]]:
+        levels = book[side]
+        if market == KR:
+            return [r for r in levels if float(r["price"]) != 0 or float(r["volume"]) != 0]
+        return levels
+
+    return all(rows(previous, side) == rows(current, side) for side in ("asks", "bids"))
+
+
 @dataclass
 class ExecutionPlan:
     quantity: int
