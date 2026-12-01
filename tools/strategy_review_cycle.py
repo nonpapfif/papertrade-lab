@@ -17,21 +17,19 @@ from typing import Any
 from papertrade.api import ApiError, MarketClient
 from papertrade.core import SafetyError, Settings
 from papertrade.jsonio import atomic_json, read_json
-from tools.paper_campaign.evidence import compact_rows
 from tools.paper_campaign.schedule_paths import run_status_path
 from tools.paper_market import KR
 from tools.source_identity import command, file_digest, tree_digest
 from tools.strategy_catalog import ENTRY_OPTIONS, REBOUND_NET_TARGET
 from tools.strategy_review_handoff import (
     SLOT,
-    account_decision,
     decide,  # noqa: F401 (public review API)
+    evaluate,
     load_next_plan,
     net_return,
     result_path_for,
     return_range,
     run_artifact,
-    valuation_fields,
     write_handoff,
 )
 
@@ -91,35 +89,14 @@ def run_kr(output: Path, plan: dict[str, Any]) -> tuple[int, Path]:
     return result.returncode, run_status_path(schedule, status)
 
 
-def evaluate(
-    market: str, report: dict[str, Any], ok: bool
-) -> dict[str, Any]:
-    if market != "KR":
-        raise ValueError("Paired review supports KR only")
-    slots = report.get("shared_slots", [])
-    pair = slots[0].get("comparison", {}).get("accounts", {}) if len(slots) == 1 else {}
-    shared_input = pair.get("incumbent", {}).get("input_sha256")
-    accounts = compact_rows(report, "KRW").get(SLOT, {})
-    a, b = (accounts.get(key, {}) for key in ("incumbent", "candidate"))
-    complete = (
-        ok and report.get("state") == "complete"
-        and report.get("shared_feed", {}).get("complete") is True
-        and bool(shared_input) and shared_input == pair.get("candidate", {}).get("input_sha256")
-        and a.get("initial_equity") == b.get("initial_equity")
-        and all(row.get("comparison_eligible") is True for row in (a, b))
-    )
-    for role, row in (("incumbent", a), ("candidate", b)):
-        row["input_sha256"] = pair.get(role, {}).get("input_sha256")
-    traded = b.get("closed", 0) > 0
-    a, b = dict(a), dict(b)
-    for row in (a, b):
-        row.update(valuation_fields(row))
-    return {
-        **account_decision(a, b, complete, traded),
-        "return_basis": "Estimated liquidation after costs",
-        "incumbent": a,
-        "candidate": b,
-    }
+def verified_report(artifact: Path, digest: str | None, name: str) -> dict[str, Any]:
+    contents = artifact.read_bytes()
+    if hashlib.sha256(contents).hexdigest() != digest:
+        raise ValueError(f"Missing or mismatched previous {name} digest")
+    record = json.loads(contents)
+    if not isinstance(record, dict):
+        raise TypeError(f"Malformed previous {name}")
+    return record
 
 
 def verify_previous(
@@ -128,15 +105,6 @@ def verify_previous(
     if market != "KR":
         raise ValueError("Paired review supports KR only")
     run = path.parent
-    def verified_report(artifact: Path, digest: str | None, name: str) -> dict[str, Any]:
-        contents = artifact.read_bytes()
-        if hashlib.sha256(contents).hexdigest() != digest:
-            raise ValueError(f"Missing or mismatched previous {name} digest")
-        record = json.loads(contents)
-        if not isinstance(record, dict):
-            raise TypeError(f"Malformed previous {name}")
-        return record
-
     previous = read_json(run_artifact(run, path))
     if previous["market"] != "KR":
         raise ValueError("Paired review supports KR only")
@@ -152,7 +120,7 @@ def verify_previous(
     report = verified_report(result_path, previous.get("result_sha256"), "result")
     if type(previous.get("runner_exit")) is not int:
         raise ValueError("Missing or malformed runner exit")
-    result = evaluate(market, report, previous["runner_exit"] == 0)
+    result = evaluate(market, report, previous["runner_exit"] == 0, prior.get("end"))
     action = result["decision"]
     row = result["candidate"]
     qualified = (
@@ -171,7 +139,7 @@ def verify_previous(
         upper = interval[1] if interval else None
     if qualified and upper is not None and upper <= 0:
         raise ValueError("Verified candidate has no net profit under the recorded fill model")
-    if previous["decision"] != action or action not in {"retest", "repair_evidence"}:
+    if previous["decision"] != action or action != "retest":
         raise ValueError(f"Verified decision does not allow this comparison: {action}")
     return {"path": str(path.resolve()), "sha256": file_digest(path)}, prior["strategies"]
 
@@ -293,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
             plan["next_plan"] = next_plan_link
         plan_path = out / "plan.json"
         atomic_json(plan_path, plan)
+        plan_digest = file_digest(plan_path)
         atomic_json(out / "calendar.json", calendar)
         result_link: dict[str, Any] = {}
         try:
@@ -305,8 +274,9 @@ def main(argv: list[str] | None = None) -> int:
                 except OSError as error:
                     raise ValueError(f"Could not hash terminal result: {error}") from error
             result = evaluate(
-                args.market, read_json(result_path) if result_path.is_file() else {},
-                exit_code == 0,
+                args.market, verified_report(result_path, result_link["result_sha256"], "result")
+                if "result_sha256" in result_link else {},
+                exit_code == 0, verified_report(plan_path, plan_digest, "plan").get("end"),
             )
         except (
             ApiError, SafetyError, OSError, ValueError, KeyError, TypeError, AttributeError,
@@ -315,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
             exit_code = 1
             result = {"decision": "repair_evidence", "reason": str(error)}
         atomic_json(out / "decision.json", {
-            "market": KR.code, "day": day, "plan_sha256": file_digest(plan_path),
+            "market": KR.code, "day": day, "plan_sha256": plan_digest,
             **result_link, **result,
         })
         if args.handoff:
