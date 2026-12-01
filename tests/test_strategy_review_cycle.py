@@ -250,20 +250,20 @@ class TestStrategyReviewCycle(unittest.TestCase):
         def account(pnl: float) -> dict[str, Any]:
             return {"input_sha256": "same", "paper": {"account": {
                 "comparison_eligible": True, "initial_equity": 1_000_000, "return_pct": pnl,
-                "closed": 2, "open_positions": 1,
+                "closed": 2, "open_positions": 1, "equity": 1_000_000, "closed_net_realized_krw": 0,
                 "bid_liquidation_equity_estimate_krw": 999_000,
             }}}
 
         pair = {"incumbent": account(1.0), "candidate": account(0.5)}
         report: dict[str, Any] = {
             "state": "complete", "shared_feed": {"complete": True},
-            "shared_slots": [{"slot_id": SLOT, "comparison": {"accounts": pair}}],
+            "shared_slots": [{"slot_id": SLOT, "started_at": "2026-11-04T09:00:00+09:00", "comparison": {"accounts": pair}}],
         }
-        self.assertEqual(evaluate("KR", report, True)["decision"], "revise")
+        self.assertEqual(evaluate("KR", report, True, "2026-11-04T15:20:00+09:00")["decision"], "revise")
         raw = pair["candidate"]["paper"]["account"]
         raw["bid_liquidation_equity_estimate_krw"] = None
-        self.assertEqual(evaluate("KR", report, True)["decision"], "repair_evidence")
+        self.assertEqual(evaluate("KR", report, True, "2026-11-04T15:20:00+09:00")["decision"], "repair_evidence")
         raw["bid_liquidation_equity_estimate_krw"] = 1_001_000
-        self.assertEqual(evaluate("KR", report, True)["decision"], "retest")
+        self.assertEqual(evaluate("KR", report, True, "2026-11-04T15:20:00+09:00")["decision"], "retest")
         pair["candidate"]["input_sha256"] = "different"
-        self.assertEqual(evaluate("KR", report, True)["decision"], "repair_evidence")
+        self.assertEqual(evaluate("KR", report, True, "2026-11-04T15:20:00+09:00")["decision"], "repair_evidence")
