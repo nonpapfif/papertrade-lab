@@ -68,6 +68,10 @@ Current US paper profits cannot qualify as strategy evidence.
 | Positive point or lower return, eligible fills and comparable incumbent | Retest the frozen pair on an unseen session |
 | Positive result with uncertain fill eligibility or no comparable incumbent | Hold for human review |
 
+A handoff can run only when both the saved terminal decision and the recomputed verdict
+are `retest`. A disagreement records both verdicts and requires human review. The loader
+checks the archived decision again before accepting an executable plan.
+
 A comparable incumbent range yields a range for the gap. A missing incumbent valuation cannot
 turn a known candidate loss into a repair. A single session cannot establish an edge or promote
 a strategy.

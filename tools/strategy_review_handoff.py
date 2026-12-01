@@ -455,6 +455,7 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         "day": plan["day"],
         "accounts": {},
         "previous_artifacts": {},
+        "saved_decision": None,
         "candidate_minus_incumbent_pct": None,
         "supported_threshold_observations": [],
         "quality": "incomplete",
@@ -468,6 +469,7 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         artifacts["calendar"] = _artifact(run / "calendar.json", run)
         artifacts["decision"] = _artifact(decision_path, run)
         decision = read_json(decision_path)
+        review["saved_decision"] = decision.get("decision")
         if decision["plan_sha256"] != artifacts["plan"]["sha256"] or (
             decision["market"],
             decision["day"],
@@ -613,6 +615,17 @@ def write_handoff(
             complete = False
         strategies = plan["strategies"].copy()
         action, reason = _recommend(plan["market"], strategies, review, complete)
+        saved = review["saved_decision"]
+        review["recomputed_decision"] = action
+        if saved != action:
+            reason = (
+                f"Saved decision {saved!r} differs from recomputed decision {action!r}. "
+                f"Human review required. {reason}"
+            )
+            if saved not in ("retest", "revise", "hold_for_new_hypothesis") or not complete:
+                action = "repair_evidence"
+            elif saved != "retest" and action != "repair_evidence":
+                action = "hold_for_new_hypothesis"
         if calendar_link is not None and datetime.now(UTC) >= next_start:
             elapsed = "The next verified market session has already opened."
             review["limitations"].append(elapsed)
@@ -685,6 +698,8 @@ def load_next_plan(path: Path, market: str, day: str) -> dict[str, Any]:
     review_path = _linked(path, plan["review"], "review.json")
     calendar_path = _linked(path, plan["calendar"], "next-calendar.json")
     prior, decision, review = map(read_json, (prior_path, decision_path, review_path))
+    if decision.get("decision") != "retest":
+        raise ValueError("Stale executable plan: the saved decision must be retest")
     if (
         not plan["previous_day"] == prior["day"] == decision["day"] == review["day"] < day
         or not prior["market"] == decision["market"] == review["market"] == market
@@ -693,6 +708,7 @@ def load_next_plan(path: Path, market: str, day: str) -> dict[str, Any]:
         or plan["evidence"] != prior["evidence"]
         or decision["plan_sha256"] != plan["previous_plan"]["sha256"]
         or decision["result_sha256"] != plan["previous_artifacts"]["result"]["sha256"]
+        or plan["previous_decision"]["sha256"] != plan["previous_artifacts"]["decision"]["sha256"]
         or plan["previous_artifacts"] != review["previous_artifacts"]
         or decision.get("runner_exit") != 0
         or review["quality"] != "qualified"

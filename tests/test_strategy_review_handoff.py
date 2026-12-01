@@ -353,6 +353,70 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Stale executable plan"):
             load_next_plan(path, "KR", NEXT_DAY)
 
+    def test_saved_and_recomputed_verdict_matrix(self) -> None:
+        decisions = ("retest", "revise", "hold_for_new_hypothesis", "repair_evidence")
+        root = self.prior.parent
+        for recomputed in decisions:
+            for saved in (*decisions, None, "unknown"):
+                with self.subTest(saved=saved, recomputed=recomputed):
+                    case = root / f"{saved}-{recomputed}"
+                    self.prior, self.output = case / "run", case / "handoff"
+                    when = self.make_kr(
+                        pnl=-5 if recomputed == "revise" else 5,
+                        closed=int(recomputed != "hold_for_new_hypothesis"),
+                    )
+                    if recomputed == "repair_evidence":
+                        report_path = self.prior / "schedule/attempts/2/run/status.json"
+                        report = read_json(report_path)
+                        pair = report["shared_slots"][0]["comparison"]["accounts"]
+                        pair["candidate"]["paper"]["account"]["open_positions"] = 1
+                        atomic_json(report_path, report)
+                        self.close("KR", report_path, recomputed)
+                    decision_path = self.prior / "decision.json"
+                    decision = read_json(decision_path)
+                    if saved is None:
+                        del decision["decision"]
+                    else:
+                        decision["decision"] = saved
+                    atomic_json(decision_path, decision)
+                    prior = {
+                        path: file_digest(path) for path in self.prior.rglob("*") if path.is_file()
+                    }
+                    allowed = saved == recomputed == "retest"
+                    self.assertEqual(
+                        write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output), allowed
+                    )
+                    plan_path = self.output / "next_plan.json"
+                    review_path = self.output / "review.json"
+                    plan, review = read_json(plan_path), read_json(review_path)
+                    self.assertEqual(review["saved_decision"], saved)
+                    self.assertEqual(review["recomputed_decision"], recomputed)
+                    self.assertEqual(review["executable"], allowed)
+                    if saved == recomputed or saved == "retest" or recomputed == "repair_evidence":
+                        self.assertEqual(review["action"], recomputed)
+                    elif saved in (None, "unknown", "repair_evidence"):
+                        self.assertEqual(review["action"], "repair_evidence")
+                    else:
+                        self.assertEqual(review["action"], "hold_for_new_hypothesis")
+                    if saved != recomputed:
+                        self.assertIn("Human review required", review["reason"])
+                    if allowed:
+                        load_next_plan(plan_path, "KR", NEXT_DAY)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "blocked"):
+                            load_next_plan(plan_path, "KR", NEXT_DAY)
+                        # Simulate an older executable handoff with consistent artifact digests.
+                        review.pop("saved_decision")
+                        review.pop("recomputed_decision")
+                        review.update(action="retest", executable=True, quality="qualified")
+                        atomic_json(review_path, review)
+                        plan.update(action="retest", executable=True)
+                        plan["review"]["sha256"] = file_digest(review_path)
+                        atomic_json(plan_path, plan)
+                        with self.assertRaisesRegex(ValueError, "Stale executable plan"):
+                            load_next_plan(plan_path, "KR", NEXT_DAY)
+                    self.assertEqual(prior, {path: file_digest(path) for path in prior})
+
     def verify_link(self, market: str = "KR") -> None:
         verify_previous(
             self.prior / "decision.json", market, NEXT_DAY,
