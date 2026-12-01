@@ -107,6 +107,7 @@ SOURCES = (
 )
 HELD_QUOTE_RETRY_SECONDS = 5.0
 STALE_BOOK_RETRY_SECONDS = 2 * HELD_QUOTE_RETRY_SECONDS
+EXECUTION_OPTIONS = ("delay_seconds", "capital", "fee_schedule")
 
 MARKET_CAPABILITY_SNAPSHOT = {
     "source": "https://openapi.tossinvest.com/openapi-docs/latest/openapi.json",
@@ -261,6 +262,17 @@ class DeadlineMarketClient(CachedTokenClient):
         return token
 
 
+def _account_configuration(account: AsyncLayeredPaper) -> dict[str, Any]:
+    return {
+        "capital": account.book.initial_equity,
+        "policy": account.policy,
+        "selection": account.selection,
+        "allocation": account.allocation,
+        "delay_seconds": account.delay,
+        "fee_schedule": account.context.schedule,
+    }
+
+
 class Runtime:
     def __init__(
         self,
@@ -323,14 +335,7 @@ class Runtime:
         elif candidate_policy is not None:
             self.accounts["candidate"] = AsyncLayeredPaper(capital, policy=candidate_policy)
         self.configurations = {
-            name: {
-                "capital": capital,
-                "policy": account.policy,
-                "selection": account.selection,
-                "allocation": account.allocation,
-                "delay_seconds": account.delay,
-                "fee_schedule": copy.deepcopy(account.context.schedule),
-            }
+            name: copy.deepcopy(_account_configuration(account))
             for name, account in self.accounts.items()
         }
         self.delivered = dict.fromkeys(self.accounts, 0)
@@ -434,16 +439,7 @@ class Runtime:
             return None
         if self.constrained:
             return feature
-        price = (
-            min(float(r["price"]) for r in book["asks"])
-            + max(float(r["price"]) for r in book["bids"])
-        ) / 2
-        return replace(
-            feature,
-            price=price,
-            r5=price / (feature.price / (1 + feature.r5)) - 1,
-            r15=price / (feature.price / (1 + feature.r15)) - 1,
-        )
+        return feature.at_book_midpoint(book)
 
     def _record_delivery(self, name: str, observation: bytes) -> None:
         self.delivered[name] += 1
@@ -922,9 +918,7 @@ class Runtime:
             feature_cut=feature_cut if self.concurrent_accounts else None,
         )
         if recorded is not None:
-            self.reviewed_fills = recorded["reviewed_fills"]
-            self.reviewed_families = set(recorded["reviewed_families"])
-            self.allocation_blocked = recorded["allocation_blocked"]
+            self._restore_review_progress(recorded)
         book_delivered = self.book_delivered["incumbent"] > book_count
         output: dict[str, Any] = {
             "progress": (
@@ -1149,16 +1143,7 @@ class Runtime:
             self.books[symbol] = book
             f = self.features.get(symbol)
             if f is not None and not self.constrained:
-                price = (
-                    min(float(r["price"]) for r in book["asks"])
-                    + max(float(r["price"]) for r in book["bids"])
-                ) / 2
-                f = replace(
-                    f,
-                    price=price,
-                    r5=price / (f.price / (1 + f.r5)) - 1,
-                    r15=price / (f.price / (1 + f.r15)) - 1,
-                )
+                f = f.at_book_midpoint(book)
             use_prepared = paired or self.constrained
             prepared = {s: self._feature_at(s, at) for s in self.candidates} if use_prepared else {}
             if use_prepared:
@@ -1411,9 +1396,7 @@ class Runtime:
                     )
                 ):
                     raise JournalError("Journal replay diverged from committed account results")
-                self.reviewed_fills = saved["reviewed_fills"]
-                self.reviewed_families = set(saved["reviewed_families"])
-                self.allocation_blocked = saved["allocation_blocked"]
+                self._restore_review_progress(saved)
                 self._acknowledge_cut(entry["sequence"], durable=True)
         except BaseException:
             self.abort_accounts()
@@ -1421,6 +1404,11 @@ class Runtime:
         finally:
             self.record = original_record
         self.journal = journal
+
+    def _restore_review_progress(self, saved: dict[str, Any]) -> None:
+        self.reviewed_fills = saved["reviewed_fills"]
+        self.reviewed_families = set(saved["reviewed_families"])
+        self.allocation_blocked = saved["allocation_blocked"]
 
     async def _advance_marker(self, entry: dict[str, Any]) -> None:
         at = self.processing_clock.stamp(entry, entry["at"], self.record)
@@ -1455,6 +1443,14 @@ class Runtime:
             )
         self.record(kind, sequence=self.sequence, previous_at=last, at=at)
 
+    def _configuration_matches(
+        self, account: AsyncLayeredPaper, name: str, *, include_entry: bool = True,
+    ) -> bool:
+        frozen = self.configurations[name]
+        actual = _account_configuration(account)
+        keys = (*ENTRY_OPTIONS, *EXECUTION_OPTIONS) if include_entry else EXECUTION_OPTIONS
+        return all(actual[key] == frozen[key] for key in keys)
+
     def status(self, at: str | None = None) -> dict[str, Any]:
         result = {
             "counts": dict(self.counts),
@@ -1477,12 +1473,7 @@ class Runtime:
                 and len(set(self.delivered.values())) == 1
                 and len({h.hexdigest() for h in self.delivery_hashes.values()}) == 1,
                 "configuration_unchanged": all(
-                    account.policy == self.configurations[name]["policy"]
-                    and account.selection == self.configurations[name]["selection"]
-                    and account.allocation == self.configurations[name]["allocation"]
-                    and account.delay == self.configurations[name]["delay_seconds"]
-                    and account.book.initial_equity == self.configurations[name]["capital"]
-                    and account.context.schedule == self.configurations[name]["fee_schedule"]
+                    self._configuration_matches(account, name)
                     for name, account in self.accounts.items()
                 ),
                 "accounts": {
@@ -1506,9 +1497,7 @@ class Runtime:
                 "policy_history": self.policy_history,
                 "position_policy_versions": candidate.owner_policy_versions.copy(),
                 "execution_contract_preserved": all(
-                    account.delay == self.configurations[name]["delay_seconds"]
-                    and account.book.initial_equity == self.configurations[name]["capital"]
-                    and account.context.schedule == self.configurations[name]["fee_schedule"]
+                    self._configuration_matches(account, name, include_entry=False)
                     for name, account in self.accounts.items()
                 )
                 and all(
@@ -1542,16 +1531,7 @@ def write_comparison(
     runtime_status = runtime.status(stats.get("at") or stats.get("ended_at"))
     comparison = runtime_status.get("comparison", {})
     if len(runtime.accounts) == 1:
-        account = runtime.account
-        frozen = runtime.configurations["incumbent"]
-        configuration_unchanged = (
-            account.policy == frozen["policy"]
-            and account.selection == frozen["selection"]
-            and account.allocation == frozen["allocation"]
-            and account.delay == frozen["delay_seconds"]
-            and account.book.initial_equity == frozen["capital"]
-            and account.context.schedule == frozen["fee_schedule"]
-        )
+        configuration_unchanged = runtime._configuration_matches(runtime.account, "incumbent")
     else:
         configuration_unchanged = comparison.get("configuration_unchanged", False)
     freeze_matches = (
