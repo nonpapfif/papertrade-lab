@@ -250,7 +250,7 @@ class TestStrategyReviewCycle(unittest.TestCase):
         def account(pnl: float) -> dict[str, Any]:
             return {"input_sha256": "same", "paper": {"account": {
                 "comparison_eligible": True, "initial_equity": 1_000_000, "return_pct": pnl,
-                "closed": 2, "open_positions": 1,
+                "closed": 2, "open_positions": 1, "equity": 1_000_000, "closed_net_realized_krw": 0,
                 "bid_liquidation_equity_estimate_krw": 999_000,
             }}}
 

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -184,6 +185,63 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "prior-decision.json"):
             load_next_plan(path, "KR", NEXT_DAY)
 
+    def test_failed_accounts_keep_the_complete_diagnostic_verdict(self) -> None:
+        from tools.paper_campaign.evidence import compact_rows
+
+        self.make_kr()
+        report = read_json(self.prior / "schedule/attempts/2/run/status.json")
+        end = read_json(self.prior / "plan.json")["end"]
+        details = report["shared_slots"][0]["comparison"]["accounts"]
+        report["state"] = "failed"
+        for name in ("incumbent", "candidate"):
+            details[name].update(paper=None, observations=2, book_observations=0)
+            expected = compact_rows(report, "KRW")["rebound-entry-cost"]
+            for role, row in expected.items():
+                row.update(input_sha256="same", unfilled_closing_shares=None)
+                if details[role]["paper"] is None:
+                    row.update(net_return_pct=None, valuation_basis="unavailable")
+                else:
+                    row.update(net_return_pct=0.0002, valuation_basis="flat_account_equity")
+            self.assertEqual(evaluate("KR", report, True, end), {
+                "decision": "repair_evidence", "reason": "Incomplete or unmarkable comparison",
+                "return_basis": "Estimated liquidation after costs", **expected,
+            })
+
+    def test_malformed_account_preserves_its_peer_and_blocks_retest(self) -> None:
+        from copy import deepcopy
+
+        self.make_kr()
+        report = read_json(self.prior / "schedule/attempts/2/run/status.json")
+        end = read_json(self.prior / "plan.json")["end"]
+        base = evaluate("KR", report, True, end)
+        malformed: tuple[Any, ...] = (None, [], False, "bad", float("inf"))
+        for value in malformed:
+            changed = deepcopy(report)
+            role = changed["shared_slots"][0]["comparison"]["accounts"]["incumbent"]
+            if value is None:
+                role["paper"]["account"] = None
+            elif isinstance(value, list):
+                role["paper"] = value
+            else:
+                role["paper"]["account"]["closed_net_realized_krw"] = value
+            result = evaluate("KR", changed, True, end)
+            self.assertEqual(result["decision"], "repair_evidence")
+            self.assertEqual(result["candidate"], base["candidate"])
+            self.assertEqual(result["incumbent"]["input_sha256"], "same")
+        for key in ("closed", "open_positions", "closed_net_realized_krw", "initial_equity", "equity"):
+            changed = deepcopy(report)
+            del changed["shared_slots"][0]["comparison"]["accounts"]["incumbent"]["paper"]["account"][key]
+            self.assertEqual(evaluate("KR", changed, True, end)["decision"], "repair_evidence")
+        details = report["shared_slots"][0]["comparison"]["accounts"]
+        details["candidate"]["paper"]["account"]["closing_liquidation_range"] = None
+        self.assertEqual(evaluate("KR", report, True, end), base)
+        feeds: tuple[Any, ...] = (None, [], "bad")
+        for feed in feeds:
+            self.assertEqual(evaluate("KR", {**report, "shared_feed": feed}, True, end)["decision"],
+                             "repair_evidence")
+        report["shared_slots"][0]["comparison"] = None
+        self.assertEqual(evaluate("KR", report, True, end)["decision"], "repair_evidence")
+
     def test_frozen_slot_boundary_across_verdict_readers(self) -> None:
         from copy import deepcopy
 
@@ -355,7 +413,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         losing["shared_slots"][0]["comparison"]["accounts"]["candidate"]["paper"]["account"][
             "equity"
         ] = 900000
-        for replacement in (changed, losing):
+        for replacement in (changed, losing, {**json.loads(data), "shared_feed": None}):
             atomic_json(result, replacement)
             digest = file_digest(result)
             decision_path = self.prior / "prior-decision.json"
