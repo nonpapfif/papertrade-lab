@@ -260,6 +260,7 @@ class LayeredPaper:
             and 0 <= (cutoff - datetime.fromisoformat(f.bar_end)).total_seconds() <= 90
         }
         self.context.frame = frame
+        self.book.observe_frame(frame)
         self.prices.update(frame["quotes"])
         self.times.update({s: frame.get("source_times", {}).get(s, at) for s in frame["quotes"]})
         held_before = set(self.book.positions)

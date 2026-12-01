@@ -131,6 +131,28 @@ class ReplayAttributionTests(unittest.TestCase):
 
 
 class SealedReplayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_loss_replay_refuses_old_execution_identity(self) -> None:
+        for version in (None, -1):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                (root / "run").mkdir()
+                identity = journal_identity(10_000, seconds(START), KR, slot_control=root / "ctrl")
+                if version is None:
+                    del identity["execution_liquidity_version"]
+                else:
+                    identity["execution_liquidity_version"] = version
+                path = root / "journal.sqlite3"
+                with AdaptiveJournal.open(path, identity, resume=False) as journal:
+                    journal.complete()
+                    status = {"state": "complete", "shared_slots": [{}],
+                              "journal": journal.evidence()}
+                (root / "run/status.json").write_text(json.dumps(status))
+                before = path.read_bytes()
+                with self.assertRaisesRegex(JournalError, "executed historical commit"):
+                    await replay(root, root / "report.json")
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse((root / "report.json").exists())
+
     async def test_sealed_replay_refuses_status_divergence_without_touching_journal(self) -> None:
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

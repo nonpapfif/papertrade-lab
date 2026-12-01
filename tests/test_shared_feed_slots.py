@@ -531,6 +531,7 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
         prior_path = root / "prior.sqlite"
         prior_identity = {
             **self.identity,
+            "execution_liquidity_version": 1,
             "campaign_seeds": {},
             "end_epoch": (START + timedelta(hours=1)).timestamp(),
         }
@@ -614,6 +615,20 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
         wrong_source = next_slots({"one": {**seed, "chain_sha256": "0" * 64}})
         with self.assertRaisesRegex(RuntimeError, "different hash"):
             await wrong_source.load_predecessors(runtime_at)
+        for version in (None, -1):
+            old_identity = dict(prior_identity)
+            if version is None:
+                del old_identity["execution_liquidity_version"]
+            else:
+                old_identity["execution_liquidity_version"] = version
+            old_path = root / f"prior-version-{version}.sqlite"
+            with AdaptiveJournal.open(old_path, old_identity, resume=False) as old:
+                old.complete()
+                old_seed = {**seed, "journal": str(old_path),
+                            "chain_sha256": old.evidence()["chain_sha256"]}
+            incompatible = next_slots({"one": old_seed})
+            with self.assertRaisesRegex(RuntimeError, "Predecessor campaign identity"):
+                await incompatible.load_predecessors(runtime_at)
         self.slots = next_slots(seeds)
         self.addAsyncCleanup(self.slots.close)
         await self.slots.load_predecessors(runtime_at)

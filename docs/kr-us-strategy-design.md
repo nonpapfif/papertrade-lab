@@ -278,3 +278,41 @@ The smallest next implementation is the shared fee-inclusive account contract an
 runner selection. New strategy families, a parameter-search platform, automatic promotion and
 cross-market funding optimizers are outside that slice. A change earns scope only when an
 acceptance criterion fails without it.
+
+### Account liquidity between observations
+
+Each account tracks displayed and remaining whole shares per symbol, bid or ask, and price.
+Each side has its own source timestamp. A present list with no executable whole shares is
+a valid empty display. A missing side or malformed row leaves that side at its last valid
+observation. Direct execution validates the requested side. Async delivery keeps its existing
+whole-book admission checks before forwarding a book to the account.
+Fills consume the eligible levels in price order. Each newer valid source timestamp adds
+only the increase in displayed quantity and caps the remainder at the current display.
+A missing price counts as zero. Its return is assumed to be new supply. The lossy feed proves
+neither replenishment nor queue priority. The first valid observation at a source timestamp
+wins. Conflicting quotes at that timestamp cannot fund fills. Estimates read remaining levels.
+
+A full level needs no consumption record. If its previous display and remainder were both
+`d`, the next remainder is `min(q, d + max(0, q - d)) = q`. Each side therefore stores only
+prices with remaining quantity below the display, plus the last valid source time and SHA-256
+of its sorted whole-share price/quantity pairs. The fingerprint also detects changes to
+untouched levels at the same source time. A disappeared depleted level drops out of the map.
+
+Async accounts observe pending, held and previously depleted symbols. They discard the symbol
+after an observation or intent release leaves it flat, with no pending intent or depleted
+levels. The async intake already rejects older sources. A new entry intent requires a later
+confirmation source than its decision receipt, which is at least as late as the observed
+source. Thus a conflicting or repeated source cannot execute a new position after eviction.
+If either side still has depletion, closing or releasing an intent retains it.
+
+LiveWeekEngine, CombinedHedge and LayeredPaper can execute directly against a frame. Frame
+time alone does not guarantee increasing source time. Those callers retain both side timestamps
+and fingerprints for previously tracked flat symbols, even when neither side has depletion.
+Untouched symbols never allocate this history.
+
+Each worker action sends changed liquidity entries and explicit deletions. Only the event
+symbol and symbols with pending intents can change during an action. Rollback saves the
+pre-action values for the transmitted keys. A bootstrapped worker receives the committed mirror.
+
+The journal identity records the execution liquidity version. Resume and approved source repair
+require the same version. Replay historical fills under their executed historical commits.

@@ -270,7 +270,7 @@ class AsyncLayeredPaper(LayeredPaper):
         for symbol, intent in list(self.pending.items()):
             if seconds(at) - seconds(intent.decision_at) > 30:
                 self.outcomes.append({"intent_id": intent.id, "at": at, "status": "expired"})
-                del self.pending[symbol]
+                self._release_intent(symbol)
 
     async def cancel_pending(self, at: str) -> None:
         """Release a stopped slot's reservations while preserving its last observed marks."""
@@ -282,7 +282,8 @@ class AsyncLayeredPaper(LayeredPaper):
             self._last_enqueued = tick
             for intent in self.pending.values():
                 self.outcomes.append({"intent_id": intent.id, "at": at, "status": "slot_stopped"})
-            self.pending.clear()
+            for symbol in list(self.pending):
+                self._release_intent(symbol)
             if self.last_at is not None:
                 self.last_at = at
 
@@ -361,6 +362,8 @@ class AsyncLayeredPaper(LayeredPaper):
         if not duplicate_quote:
             self.prices[symbol], self.times[symbol] = (ask + bid) / 2, quote["timestamp"]
         intent = self.pending.get(symbol)
+        if intent or symbol in self.book.positions or symbol in self.book.liquidity:
+            self.book.observe(symbol, quote, at)
         if (
             not duplicate_quote
             and intent
@@ -388,6 +391,10 @@ class AsyncLayeredPaper(LayeredPaper):
                 strategy = assign(f, self.policy) if active else None
                 if strategy:
                     self._intent(event, f, strategy, "BUY")
+        if symbol in self.pending:
+            self.book.observe(symbol, quote, at)
+        else:
+            self._forget_available_depth(symbol)
         self.last_at = at
         self.book.mark(self.prices)
         if self.reserved_cash > self.book.cash + 1e-9:
@@ -524,7 +531,18 @@ class AsyncLayeredPaper(LayeredPaper):
         if blocked:
             self.book._attempt(intent.symbol, intent.side, intent.quantity, 0)
         self.outcomes.append({"intent_id": intent.id, **self.book.order_attempts[-1], **blocked})
-        del self.pending[intent.symbol]
+        self._release_intent(intent.symbol)
+
+    def _release_intent(self, symbol: int) -> None:
+        del self.pending[symbol]
+        self._forget_available_depth(symbol)
+
+    def _forget_available_depth(self, symbol: int) -> None:
+        state = self.book.liquidity.get(symbol)
+        if state and symbol not in self.book.positions and not any(
+            side[1] for side in state.values()
+        ):
+            del self.book.liquidity[symbol]
 
     def _confirm(self, intent: Intent, quote: dict, event: dict) -> None:
         symbol, at = intent.symbol, event["received_at"]
@@ -669,7 +687,6 @@ class AsyncLayeredPaper(LayeredPaper):
 
     def summary(self, at: str | None = None) -> dict[str, Any]:
         previous_frame = self.context.frame
-        previous_depth_at, previous_depth_used = self.book.depth_at, self.book.depth_used
         self.context.frame = {
             "at": self.last_at if at is None else at,
             "orderbooks": self._books,
@@ -683,7 +700,6 @@ class AsyncLayeredPaper(LayeredPaper):
             result = super().summary(at)
         finally:
             self.context.frame = previous_frame
-            self.book.depth_at, self.book.depth_used = previous_depth_at, previous_depth_used
         health = self.quote_health(at)
         result.update(health)
         result["account"].update(health)
