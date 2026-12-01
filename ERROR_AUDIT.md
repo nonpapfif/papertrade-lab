@@ -1,8 +1,8 @@
 # Error audit and recovery history
 
 This is a technical history of fixes recorded on October 30-31, 2026 KST.
-It is not a statement that any service is currently running. Early sections describe superseded
-v1/v2 behavior; the free simulation contract in [AGENTS.md](AGENTS.md) takes precedence.
+It is not a statement that any service is currently running. The commands below belong to retired versions. Inspect historical ledgers using
+the private-copy procedure in [execution](docs/execution.md).
 All fills are virtual. Real brokerage order paths remain outside the HTTP allowlist.
 
 Operational ledgers, individual trades, balances, token-use snapshots, backups, and verification

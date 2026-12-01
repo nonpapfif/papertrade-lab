@@ -5,7 +5,7 @@
 On 2026-11-09 the user authorized a continuing KR/US live-data paper campaign, daily Astra
 review and next-session selection, capacity-based parallel experiments, and exact-cut account
 branching. This supersedes the earlier finite M1-M4 scope for this campaign only. The existing
-free simulation and archived experiments keep their original contracts.
+historical free simulation and archived experiments keep their original contracts.
 
 Real trades are absolutely forbidden. OAuth, stock information and market data are the only
 allowed broker operations. Never call account, order, order-history, amendment, cancellation

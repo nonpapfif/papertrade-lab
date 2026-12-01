@@ -2,7 +2,7 @@
 
 Keep shared mechanisms in one owner. Callers import that owner directly; compatibility exports
 refer to the same implementation. Preserve the existing paper-account economics and artifact
-formats. The constrained and historical free-simulation rules remain distinct.
+formats. Historical free-simulation rules apply only to archived results.
 
 ## Dependency direction
 
