@@ -61,51 +61,6 @@ class RuntimeDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         migrated.record("features", "invalid", context)
         self.assertEqual(self.incidents()[0]["severity"], "error")
 
-    def test_supervisor_uses_shared_diagnostics_before_initialization(self) -> None:
-        from tools.autotest_supervisor import main
-
-        output = self.root / "supervisor"
-
-        def fail_initialization(*args: Any, **kwargs: Any) -> None:
-            warnings.warn("fixture startup warning", UserWarning, stacklevel=1)
-            raise ValueError("fixture startup failure")
-
-        with (
-            patch(
-                "sys.argv",
-                [
-                    "supervisor",
-                    "--repo",
-                    str(self.root),
-                    "--output",
-                    str(output),
-                    "--inherited",
-                    str(self.root),
-                    "--codex",
-                    "/fixture/codex",
-                ],
-            ),
-            patch("tools.autotest_supervisor.Supervisor", side_effect=fail_initialization),
-            patch("warnings.showwarning"),
-            self.assertRaisesRegex(ValueError, "fixture startup failure"),
-        ):
-            main()
-        with closing(sqlite3.connect(output / "runtime-audit.sqlite3")) as db:
-            rows = db.execute("SELECT component,code FROM runtime_incidents").fetchall()
-        self.assertEqual(
-            set(rows),
-            {
-                ("engineering_handoff", "python_warning"),
-                ("engineering_handoff", "supervisor_failed"),
-            },
-        )
-        self.assertFalse(
-            any(
-                thread.name == "paper-audit-engineering-supervisor"
-                for thread in threading.enumerate()
-            )
-        )
-
     async def test_scoped_hooks_keep_diagnostics_and_restore_existing_handlers(self) -> None:
         loop = asyncio.get_running_loop()
         prior_loop = loop.get_exception_handler()

@@ -28,7 +28,6 @@ from papertrade.api import (
 )
 from papertrade.audit import Audit
 from papertrade.core import SafetyError, Settings, decimal
-from papertrade.usage import quota_report
 from tools.probe_toss_websocket import connect_market_stream
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,45 +154,6 @@ class SharedChecks(unittest.TestCase):
             "ai_input_bytes",
         ):
             self.assertNotIn(key, loaded.data["limits"])
-
-    def test_quota_reports_all_buckets_and_does_not_invent_remaining_tokens(self) -> None:
-        result = quota_report(
-            {
-                "rateLimitsByLimitId": {
-                    "codex": {
-                        "primary": {
-                            "usedPercent": 2,
-                            "windowDurationMins": 10080,
-                            "resetsAt": 1793776181,
-                        }
-                    },
-                    "other": {
-                        "primary": {"usedPercent": 40, "windowDurationMins": 300},
-                        "secondary": {"usedPercent": None},
-                    },
-                }
-            }
-        )
-        self.assertEqual([row["remaining_percent"] for row in result["windows"]], [98, 60, None])
-        self.assertIsNone(result["exact_remaining_tokens"])
-        self.assertTrue(result["windows"][0]["resets_at_seoul"].endswith("+09:00"))
-
-    def test_quota_falls_back_to_documented_legacy_bucket(self) -> None:
-        result = quota_report(
-            {
-                "rateLimits": {
-                    "limitId": "codex",
-                    "primary": {"usedPercent": 5, "windowDurationMins": 300},
-                }
-            }
-        )
-        self.assertEqual(result["windows"][0]["remaining_percent"], 95)
-
-    def test_missing_quota_is_unknown_rather_than_zero_usage(self) -> None:
-        result = quota_report({})
-        self.assertEqual(result["status"], "unavailable")
-        self.assertEqual(result["windows"], [])
-        self.assertIsNone(result["exact_remaining_tokens"])
 
     def test_incidents_recover_without_losing_original_history_or_secrets(self) -> None:
         self.store = self.audit_store()

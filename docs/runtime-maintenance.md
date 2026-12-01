@@ -8,18 +8,16 @@ formats. Historical free-simulation rules apply only to archived results.
 
 ```mermaid
 flowchart TD
-    Campaign[Campaign and engineering orchestration] --> Runner[Shared paper runner]
-    Campaign --> Policy[Strategy catalog and capacity admission]
+    Schedule[Paired review and scheduler] --> Runner[Shared paper runner]
+    Runner --> Policy[Strategy catalog]
     Runner --> Gateway[Market-data gateway]
     Gateway --> Adapter[Provider adapter]
     Gateway --> Store[Observation repository]
     Runner --> Accounts[Account processes]
     Runner --> Journal[Ordered journal commits and exact-cut forks]
-    Campaign --> Audit[Runtime audit]
     Runner --> Audit
     Gateway --> Audit
     Accounts --> Audit
-    Campaign --> Helpers[Clock, artifact IO and source identity]
     Runner --> Helpers
     Audit --> Helpers
 ```
@@ -70,10 +68,7 @@ without replacing the original exception.
 | Strategy registry | Configuration validation and policy-version operations |
 | Account forks | Copy operation and committed state requirements |
 | Journal and recovery | Durable append, rollback and replay interfaces |
-| Campaign operations | Tick, session polling and blocked-session handoff |
 | Evidence and capacity | Coverage, projections and measurement interfaces |
-| Strategic review | Launch, poll, model response and cleanup |
-| Engineering supervision | Step, test job, review and publication interfaces |
 
 Audit storage failure emits emergency evidence and marks the audit unhealthy. Economic commits
 must stop until a new validated recovery can establish usable storage. A process killed by the
@@ -87,10 +82,7 @@ and identical executable function bodies. The full test suite also enforces low-
 direction and complete transitive source coverage in the frozen runtime manifest. Exact AST
 matching is a regression guard, not a proof that every semantically similar algorithm is identical.
 
-The local gate in `tools/local_validation.py` runs Ruff, whole-repository mypy and all tests.
-It rejects skipped or empty suites and source changes during validation. Golden-byte tests cover
-artifact compatibility. Process, storage, malformed-input and diagnostic-hook tests exercise
-failure paths. Keep the validation logs and independent review tied to the source being pushed.
-
-Publication updates the open pull request. It does not merge, redeploy, restart a failed historical
-run or authorize real brokerage transactions. Sustained live-market performance is a separate check.
+Run Ruff, mypy and the test suites from the repository instructions. Keep the validation
+results and independent review tied to the exact source under review. Job claims, scheduler
+retries, full journal replay, source identity and capacity checks have dedicated fixtures.
+Use the repository Git workflow for publication.
