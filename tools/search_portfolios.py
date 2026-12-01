@@ -17,7 +17,6 @@ import sys
 import time
 from bisect import bisect_left
 from collections.abc import Iterable
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
 from itertools import product
@@ -29,6 +28,7 @@ if __package__ in (None, ""):
 
 from papertrade.clock import utc_iso
 from papertrade.jsonio import canonical_json as encode
+from tools.live_execution import _Ledger
 from tools.research_metadata import read_metadata as meta
 from tools.research_metadata import write_metadata
 from tools.source_identity import file_digest as digest
@@ -235,48 +235,8 @@ def rank_frame(
     return result
 
 
-@dataclass(slots=True)
-class Position:
-    quantity: float
-    entry: float
-    tick: int
-    peak_return: float = 0.0
-
-
-@dataclass(slots=True)
-class Book:
-    config: dict[str, Any]
-    market: str
-    phase: str
-    detailed: bool = False
-    cash: float = INITIAL
-    equity: float = INITIAL
-    peak: float = INITIAL
-    drawdown: float = 0.0
-    realized: float = 0.0
-    gross_peak: float = 0.0
-    debt_peak: float = 0.0
-    turnover: float = 0.0
-    opened: int = 0
-    closed: int = 0
-    wins: int = 0
-    bankrupt: bool = False
-    positions: dict[int, Position] = field(default_factory=dict)
-    cooldowns: dict[int, int] = field(default_factory=dict)
-    trades: list[dict[str, Any]] = field(default_factory=list)
-    curve: list[dict[str, Any]] = field(default_factory=list)
-    initial_equity: float = INITIAL
-    whole_shares: bool = False
-    rejected_unaffordable: int = 0
-    zero_quantity: int = 0
-
-    def __post_init__(self) -> None:
-        if not math.isfinite(self.initial_equity) or self.initial_equity <= 0:
-            raise ValueError("Initial equity must be positive and finite")
-        if self.initial_equity != INITIAL:
-            self.cash = self.equity = self.peak = self.initial_equity
-        if self.whole_shares and self.config["leverage"] != 1:
-            raise ValueError("Whole-share accounts require cash-only leverage one")
+class Book(_Ledger):
+    __slots__ = ()
 
     def affordable_quantity(self, amount: float, price: float) -> int:
         available = max(0.0, min(amount, self.cash))
@@ -335,69 +295,6 @@ class Book:
             selected = [row for row, quantity in orders if quantity > 0]
             if exhausted and not selected:
                 return []
-
-    def mark(self, prices: dict[int, float]) -> None:
-        values = [p.quantity * prices[s] for s, p in self.positions.items()]
-        self.equity = self.cash + sum(values)
-        self.peak = max(self.peak, self.equity)
-        self.drawdown = max(self.drawdown, (self.peak - self.equity) / self.peak)
-        self.gross_peak = max(self.gross_peak, sum(abs(v) for v in values))
-        self.debt_peak = max(self.debt_peak, -self.cash, 0)
-        self.bankrupt |= self.equity <= 0
-        if not math.isfinite(self.equity):
-            raise ValueError("Non-finite virtual equity")
-
-    def fill(
-        self,
-        symbol: int,
-        quantity: float,
-        price: float,
-        at: str,
-        tick: int,
-        reason: str,
-        strength: float | None = None,
-    ) -> None:
-        if self.whole_shares:
-            if not math.isfinite(quantity) or quantity == 0 or not float(quantity).is_integer():
-                raise ValueError("Whole-share fills require a nonzero integer quantity")
-            if not math.isfinite(price) or price <= 0:
-                raise ValueError("Whole-share prices must be positive and finite")
-            if reason == "entry":
-                if quantity < 0 or quantity * price > self.cash or symbol in self.positions:
-                    raise ValueError("Whole-share entries cannot short or borrow cash")
-            elif symbol not in self.positions or quantity != -self.positions[symbol].quantity:
-                raise ValueError("Whole-share sales must close an existing long position")
-        self.cash -= quantity * price
-        self.turnover += abs(quantity * price)
-        pnl = None
-        entry_price = price
-        if reason == "entry":
-            self.positions[symbol] = Position(quantity, price, tick)
-            self.opened += 1
-        else:
-            position = self.positions.pop(symbol)
-            entry_price = position.entry
-            pnl = position.quantity * (price - position.entry)
-            self.realized += pnl
-            self.closed += 1
-            self.wins += pnl > 0
-            if self.config["cooldown"]:
-                self.cooldowns[symbol] = tick + self.config["cooldown"]
-        if self.detailed:
-            self.trades.append(
-                {
-                    "symbol_id": symbol,
-                    "quantity_normalized": quantity,
-                    "price": price,
-                    "source_at": at,
-                    "fill_at": at,
-                    "reason": reason,
-                    "strength": strength,
-                    "cash": self.cash,
-                    "entry_price": entry_price,
-                    "realized_pnl": pnl,
-                }
-            )
 
     def step(
         self,
@@ -478,45 +375,6 @@ class Book:
                     "open_positions": len(self.positions),
                 }
             )
-
-    def summary(self, prices: dict[int, float], times: dict[int, str], at: str) -> dict[str, Any]:
-        self.mark(prices)
-        unrealized = sum(p.quantity * (prices[s] - p.entry) for s, p in self.positions.items())
-        if not math.isclose(
-            self.equity,
-            self.initial_equity + self.realized + unrealized,
-            rel_tol=1e-9,
-            abs_tol=1e-6,
-        ):
-            raise ValueError("Virtual ledger does not reconcile")
-        result = {
-            "configuration": self.config["id"],
-            "market": self.market,
-            "phase": self.phase,
-            "initial_equity": self.initial_equity,
-            "equity": self.equity,
-            "return_pct": (self.equity / self.initial_equity - 1) * 100,
-            "cash": self.cash,
-            "debt": max(-self.cash, 0),
-            "realized": self.realized,
-            "unrealized": unrealized,
-            "max_drawdown_pct": self.drawdown * 100,
-            "gross_exposure_peak": self.gross_peak,
-            "debt_peak": self.debt_peak,
-            "turnover": self.turnover,
-            "entries": self.opened,
-            "closed": self.closed,
-            "wins": self.wins,
-            "open_positions": len(self.positions),
-            "ever_nonpositive_equity": self.bankrupt,
-            "stale_open_positions": sum(times[s] != at for s in self.positions),
-            "oldest_open_quote_at": min((times[s] for s in self.positions), default=None),
-        }
-        if self.whole_shares:
-            result["whole_shares"] = True
-            result["rejected_unaffordable"] = self.rejected_unaffordable
-            result["zero_quantity"] = self.zero_quantity
-        return result
 
 
 def boundaries(scope: dict[str, Any]) -> list[str]:
@@ -675,7 +533,10 @@ class Worker:
         script = Path(__file__).resolve()
         profile = sandbox_profile(
             script, dataset, output,
-            source_dependencies=("tools/research_metadata.py", "tools/replay_market_day.py"),
+            source_dependencies=(
+                "tools/research_metadata.py", "tools/replay_market_day.py",
+                "tools/live_execution.py", "tools/paper_market.py",
+            ),
         )
         self.process, self.target, self.source = start_worker(
             script, profile, output, "Worker pipes unavailable"

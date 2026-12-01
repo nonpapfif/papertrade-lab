@@ -189,7 +189,10 @@ def load_worker_modules() -> Any:
     package = types.ModuleType("tools")
     vars(package)["__path__"] = []
     sys.modules["tools"] = package
-    for name in ("source_identity", "research_metadata", "search_portfolios", "week_hypotheses"):
+    for name in (
+        "source_identity", "research_metadata", "paper_market", "live_execution",
+        "search_portfolios", "week_hypotheses",
+    ):
         spec = importlib.util.spec_from_file_location(
             "tools." + name, ROOT / "tools" / (name + ".py")
         )
@@ -257,6 +260,7 @@ class IsolatedWorker:
             source_dependencies=(
                 "tools/research_metadata.py", "tools/search_portfolios.py",
                 "tools/week_hypotheses.py", "tools/replay_market_day.py",
+                "tools/live_execution.py", "tools/paper_market.py",
             ),
         )
         for path in forbidden:
@@ -910,6 +914,8 @@ def make_manifest(
                 for name in (
                     "run_week_experiment.py",
                     "week_hypotheses.py",
+                    "live_execution.py",
+                    "paper_market.py",
                     "search_portfolios.py",
                     "search_up_candles.py",
                     "replay_market_day.py",

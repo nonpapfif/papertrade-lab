@@ -25,17 +25,18 @@ from papertrade.core import Settings
 from papertrade.jsonio import canonical_json as encode
 from papertrade.jsonio import save_canonical_json as save
 from tools.combined_hedge import CombinedHedge
-from tools.live_execution import LiveWeekEngine
 from tools.live_feed import LiveFeed, SnapshotHistory
 from tools.run_week_experiment import long_policies
 from tools.search_portfolios import configurations, rank_frame, signals
 from tools.source_identity import file_digest as digest
+from tools.week_hypotheses import LiveWeekEngine
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = (
     "tools/run_live_parallel.py",
     "tools/combined_hedge.py",
     "tools/live_execution.py",
+    "tools/paper_market.py",
     "tools/live_feed.py",
     "tools/week_hypotheses.py",
     "tools/run_week_experiment.py",

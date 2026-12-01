@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import random
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterator
-from datetime import timedelta
-from typing import Any
+from datetime import datetime, timedelta
+from typing import Any, cast
 
+from tools.live_execution import DEFAULT_FEES, ExecutionBook, ExecutionContext
 from tools.search_portfolios import INITIAL, Book, parse, regular
 
 MODES = frozenset(
@@ -335,7 +337,7 @@ class WeekEngine:
                 targets.append(row)
                 if len(targets) == config["slots"]:
                     break
-        book.step(at, tick, fresh, self.prices, targets, False)
+        Book.step(book, at, tick, fresh, self.prices, targets, False)
         if allowed:
             capital = max(book.equity, 0) if config["compound"] else self.initial_equity
             free = max(0, config["slots"] - len(book.positions))
@@ -403,7 +405,7 @@ class WeekEngine:
                     state["owners"][symbol] = config["id"]
                     if book.detailed:
                         book.trades[-1].update(configuration=config["id"], day=self.day)
-        book.step(at, tick, {}, self.prices, [], False)
+        Book.step(book, at, tick, {}, self.prices, [], False)
         if book.curve:
             book.curve[-1]["day"] = self.day
 
@@ -479,7 +481,7 @@ class WeekEngine:
                     book.trades[-1].update(configuration=config["id"], day=self.day)
                 remaining = max(0.0, remaining - investment)
         book.config = self.config_by_id[state["chosen"]]
-        book.step(at, tick, {}, self.prices, [], False)
+        Book.step(book, at, tick, {}, self.prices, [], False)
         if book.curve:
             book.curve[-1]["day"] = self.day
 
@@ -514,7 +516,8 @@ class WeekEngine:
             book.config = config
             curve_length = len(book.curve)
             trade_length = len(book.trades)
-            book.step(
+            Book.step(
+                book,
                 at, tick, owned, self.prices, ranks[config["signal"]][self.market_index], False
             )
             del book.curve[curve_length:]
@@ -536,7 +539,8 @@ class WeekEngine:
         }
         before = set(book.positions)
         trade_length = len(book.trades)
-        book.step(
+        Book.step(
+            book,
             at,
             tick,
             available,
@@ -604,7 +608,8 @@ class WeekEngine:
             if self.whole_shares:
                 self._whole_shadow_step(book, frame, fresh, allowed)
             else:
-                book.step(
+                Book.step(
+                    book,
                     at,
                     tick,
                     fresh,
@@ -828,4 +833,196 @@ class WeekEngine:
                 "ranking screens affordability. Rounded-zero candidates are skipped in rank "
                 "order without transferring shadow profit or refilling actual cash."
             )
+        return result
+
+
+class LiveWeekEngine(WeekEngine):
+    """Use live market-data snapshots for virtual accounts, with a cheap declared training proxy."""
+
+    def __init__(
+        self,
+        configs: list[dict[str, Any]],
+        specs: list[dict[str, Any]],
+        policies: list[dict[str, Any]],
+        *,
+        mode: str,
+        capital: float = 100.0,
+        fee_schedule: dict[str, float] | None = None,
+        market: str = "US",
+    ) -> None:
+        if mode not in {"last", "quotes"} or market != "US":
+            raise ValueError("Virtual live execution supports US last/quotes models")
+        schedule = {**DEFAULT_FEES, **(fee_schedule or {})}
+        if any(
+            not math.isfinite(value) or (value < 0 and key != "annual_realized_before_run_krw")
+            for key, value in schedule.items()
+        ):
+            raise ValueError(
+                "Fee rates and freshness must be finite and nonnegative; prior gains finite"
+            )
+        self.execution = ExecutionContext(mode, schedule)
+        super().__init__(
+            configs,
+            specs,
+            {},
+            policies,
+            market=market,
+            long_only=True,
+            initial_equity=capital,
+            whole_shares=True,
+        )
+
+    def _new_book(self, config: dict[str, Any], phase: str, detailed: bool) -> Book:
+        book = ExecutionBook(
+            config,
+            self.market,
+            phase,
+            detailed,
+            context=self.execution,
+            initial_equity=self.initial_equity,
+        )
+        return cast(Book, book)
+
+    def step(self, frame: dict[str, Any]) -> None:
+        self.execution.frame = frame
+        for state in self.states:
+            state["book"].observe_frame(frame)
+        super().step(frame)
+
+    def _position_exit_prices(
+        self,
+        book: Book,
+        frame: dict[str, Any],
+        fresh: dict[int, float],
+        symbols: Iterator[int],
+    ) -> dict[int, float]:
+        if self.execution.mode != "quotes":
+            return super()._position_exit_prices(book, frame, fresh, symbols)
+        execution_book = cast(ExecutionBook, book)
+        executable: dict[int, float] = {}
+        for symbol in symbols:
+            if symbol not in book.positions:
+                continue
+            initial = frame.get("decision_orderbooks", {}).get(symbol)
+            if initial is None and self.execution.schedule.get("allow_partial_exits", 0):
+                initial = frame.get("orderbooks", {}).get(symbol)
+            if initial is not None:
+                try:
+                    age = (
+                        datetime.fromisoformat(frame.get("decision_at", frame["at"]))
+                        - datetime.fromisoformat(initial["timestamp"])
+                    ).total_seconds()
+                    bids = [float(row["price"]) for row in initial["bids"] if float(row["volume"]) >= 1]
+                    if (
+                        initial.get("currency") == "USD"
+                        and 0 <= age <= 60
+                        and bids
+                        and all(math.isfinite(price) and price > 0 for price in bids)
+                    ):
+                        executable[symbol] = max(bids)
+                except (KeyError, TypeError, ValueError):
+                    execution_book._failure("decision_quote_invalid")
+            else:
+                execution = execution_book._execution(
+                    symbol, "SELL", int(book.positions[symbol].quantity), self.prices[symbol],
+                )
+                if execution is not None:
+                    executable[symbol] = execution[0]
+        return executable
+
+    def quote_requests(self, frame: dict[str, Any]) -> set[int]:
+        if self.execution.mode == "last":
+            return set()
+        trial = copy.deepcopy(self)
+        trial.execution.probing = True
+        trial.execution.requested.clear()
+        trial.execution.frame = frame
+        for state in trial.states:
+            book = state["book"]
+            for symbol in book.positions:
+                book._quote(symbol, "SELL", trial.prices[symbol])
+        trial.step(frame)
+        return trial.execution.requested
+
+    def required_symbols(self, frame: dict[str, Any]) -> set[int]:
+        return self.quote_requests(frame)
+
+    def report(self) -> dict[str, Any]:
+        result = super().report()
+        result["execution_model"] = self.execution.mode
+        result["training_proxy"] = (
+            "Last-price whole-share execution with the verified fee schedule; "
+            "shadow portfolios do not request live orderbooks."
+            if self.execution.mode == "quotes"
+            else "Last-price whole-share execution with zero fees."
+        )
+        result["fee_schedule"] = self.execution.schedule
+        result["trading_fees_enabled"] = self.execution.mode == "quotes"
+        result["fee_assumptions"] = (
+            "US commission 0.1% above USD 10/order; SEC sales rate 0.0000206. "
+            "SEC ceil-to-cent and USD 0.01 minimum are estimated broker pass-through. "
+            "FINRA TAF is zero for the verified October 1-December 31, 2026 holiday."
+        )
+        result["depth_assumption"] = (
+            "Each virtual account independently uses the supplied visible depth; consumed "
+            "depth stays consumed until displayed size increases at that price. "
+            "Active live IOC estimates "
+            "require a post-decision quote update after a one-second assumed latency floor. "
+            "The initial best ask/bid sets a limit. Available confirmed depth can fill only "
+            "part of a request; the remainder is canceled, not queued. These are conditional "
+            "fill estimates, not broker-confirmed executions or calibrated fill probabilities. "
+            "Missing, stale, future or non-USD books cannot execute actual trades. "
+            "Last-price affordability screens define eligibility before requesting depth."
+        )
+        result["exit_decision_basis"] = (
+            "Initial best bid for confirmed live decisions; legacy books use executable depth, "
+            "including held symbols whose last trade is stale. Entry eligibility retains "
+            "the fresh last-price feature screen."
+            if self.execution.mode == "quotes"
+            else "Observed fresh last prices."
+        )
+        result["realism_limits"] = (
+            "Queue priority, hidden liquidity, market impact, broker rejection and routing "
+            "are unobserved. Selector shadow scores retain the declared last-price fee proxy "
+            "and are not reported as executable profits."
+        )
+        for hypothesis in result["hypotheses"]:
+            state = next(s for s in self.states if s["policy"]["id"] == hypothesis["id"])
+            hypothesis["order_attempts"] = list(state["book"].order_attempts)
+            if hypothesis["policy"].get("reset_daily") and hypothesis["daily"]:
+                for key in (
+                    "fees_usd",
+                    "commission_usd",
+                    "sec_usd",
+                    "taf_usd",
+                    "closed_net_realized_usd",
+                ):
+                    hypothesis["summary"][key] = sum(
+                        row["summary"][key] for row in hypothesis["daily"]
+                    )
+                failures: Counter[str] = Counter()
+                for day in hypothesis["daily"]:
+                    failures.update(day["summary"]["quote_failure_counts"])
+                hypothesis["summary"]["quote_failure_counts"] = dict(failures)
+                summary = hypothesis["summary"]
+                reserve, fx = (
+                    summary["estimated_capital_tax_reserve_krw"],
+                    self.states[0]["book"]._current_fx() if self.states else None,
+                )
+                summary["after_tax_mark_equity_estimate_usd"] = (
+                    summary["equity"] - reserve / fx
+                    if reserve is not None and fx is not None and fx > 0
+                    else None
+                )
+                if len(hypothesis["daily"]) > 1:
+                    summary.pop("closing_liquidation_range", None)
+                    summary["bid_liquidation_equity_estimate_usd"] = None
+                    summary["bid_liquidation_coverage"] = None
+                    summary["bid_liquidation_as_of"] = None
+                    summary["after_tax_bid_liquidation_estimate_usd"] = None
+                    summary["estimated_annual_realized_if_liquidated_krw"] = None
+                    summary["estimated_capital_tax_reserve_if_liquidated_krw"] = None
+                    summary["bid_liquidation_basis"] = (
+                        "Independent daily accounts have different valuation times."
+                    )
         return result
