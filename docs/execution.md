@@ -12,7 +12,7 @@ working directory. The common data root on this Mac is `~/Projects/Finance/state
 | --- | --- | --- |
 | KR paired review | Detached `tools.autotest_jobs` job, `/usr/bin/caffeinate -i`, then `python -m tools.strategy_review_cycle --market KR`. Checkout `Finance-strategy-review/` at `4b0995b`. Runtime `Finance/state/runtime/research-session-venv/bin/python`. | Running and waiting for the November 23 continuous session. The plan and scheduler waiting state were saved at 01:38 KST. |
 | US paired review | Separate detached job with the same checkout and runtime and `--market US`. Uses the Day Trader checkout at `Finance/state/runtime/day-trader-3d0f4ef/` at `3d0f4ef`. | Running and waiting for the US premarket scan. The universe was saved at 01:39 KST. Neither market had a decision at inspection. |
-| Recurring KR/US campaign | `~/Library/LaunchAgents/com.elsholtzia.papertrade.recurring.plist` runs `tools.run_paper_campaign` with `caffeinate -i`. Checkout `Finance/state/runtime/recurring-paper-20261112-recovery-source/` at `7528a89`. Runtime `Finance/state/runtime/paper-recovery-venv/bin/python`. | Controller running. KR remains blocked at its November 12 failed session and US at its November 11 failed session. |
+| Recurring KR/US campaign | `~/Library/LaunchAgents/com.elsholtzia.papertrade.recurring.plist` runs `tools.run_paper_campaign` with `caffeinate -i`. Checkout `Finance/state/runtime/recurring-paper-20261112-recovery-source/` at `7528a89`. Runtime `Finance/state/runtime/paper-recovery-venv/bin/python`. | Unloaded and disabled December 2, 2026 (KST). Campaign state files were preserved unchanged. |
 | Refactor validation supervisor | `~/Library/LaunchAgents/com.elsholtzia.papertrade.test-supervisor-refactor.plist` invokes `tools.autotest_supervisor --scope concurrent-refactor` with `caffeinate -i`. Checkout `Finance/` at inspection was `0a4f06b`. Runtime `Finance/state/runtime/us-night-venv/bin/python`. | Registered and stopped. Last recorded phase on November 10 was blocked by a model-call failure. |
 | Free-simulation market, scan, risk, review, and supervise | The [five launchd templates](../launchd/) dispatch `python3 -m papertrade --root ~/Projects/Finance worker ROLE` from `Finance/`, using `~/.local/bin/python3`. | All five labels disabled. The preserved ledger is available for inspection. |
 
@@ -57,6 +57,13 @@ Use the labels from the deployment table. Both definitions start at load and res
 an unsuccessful process exit. A blocked application state may leave the controller waiting
 without launching another session.
 
+For an authorized campaign rollback, run:
+
+```sh
+launchctl enable "gui/$(id -u)/com.elsholtzia.papertrade.recurring"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.elsholtzia.papertrade.recurring.plist"
+```
+
 The campaign stores market state, dated plans, journals and repair handoffs in
 `Finance/state/runtime/recurring-paper-20261112-recovery-source/state/campaign/`.
 Its stdout and stderr are under
@@ -87,9 +94,8 @@ sidecars, audit events, and backups. Do not start a second set of workers agains
 All commands below use `python3.12 -m <module>` from the checkout root unless a guide
 specifies a frozen historical checkout. WebSocket and optional research dependencies follow
 the README. The input and saved result in each row give the success check. Use `--help` to
-inspect parameters before any live invocation. `load_toss_env.sh` is a shell helper for
-authorized commands that need environment variables. Source it from zsh or bash when
-required. The normal market client reads the private credential files directly.
+inspect parameters before any live invocation.
+Reproduce retired one-off runners from their executed commits in Git.
 
 | Task | Entry point | Representative input and saved evidence |
 | --- | --- | --- |
@@ -107,24 +113,17 @@ required. The normal market client reads the private credential files directly.
 | Refactor validation | `tools.autotest_supervisor` | Repository, inherited evidence and scope. Check the durable phase and reviewed requirements. |
 | Detached job launcher | `tools.autotest_jobs` | Internal `--child /path/to/job` uses an existing job specification and saves `exit.json`. Inspect existing jobs through their status files. |
 | Parallel US paper accounts | `tools.run_live_parallel` | A market date and starting capital. The isolated output contains `live.sqlite3` and run reports. [Guide](live-parallel.md) |
-| KR allocation and AI comparison | `tools.run_kr_paper_comparison` | An end time and profile. Inspect the independent account results on a shared feed. [Guide](kr-paper-comparison.md) |
-| Continue KR comparison | `tools.continue_kr_paper_comparison` | Previous job and feed paths. Inspect the continuation's preserved prefix and new output. [Guide](kr-paper-comparison.md) |
-| KR Sol/Astra side account | `tools.run_kr_sol_astra` | Shared snapshots and a cutoff. Inspect the independent KR account output. [Guide](kr-paper-comparison.md) |
-| KR cost reconstruction | `tools.replay_kr_paper_costs` | Saved comparisons and listing metadata. Check fee-inclusive outputs in a separate directory. [Guide](kr-paper-comparison.md) |
 | KR loss replay | `tools.replay_kr_layered_loss` | Sealed capture and frozen source. Check reconciled baseline and rule alternatives. [Guide](kr-loss-replay-20261109.md) |
 | Layered stream replay | `tools.replay_layered_stream` | Recorded market stream. Inspect per-account results and recorded limitations. [Guide](async-live-validation.md) |
 | TossTradingLab selection comparison | `tools.compare_research_selection` | Capture, freeze, FX history and completed research selection. Compare isolated output accounts. [Guide](research-selection-comparison.md) |
 | Session capacity measurement | `tools.paper_capacity` | Sealed observed journal and measured workload. Check report and source identity. [Guide](recurring-paper-campaign.md) |
 | Market-day download | `tools.download_market_day` | A date. `--status` checks an existing output's `market.sqlite3` and completion status. [Guide](market-day-download.md) |
 | Reverse monthly download | `tools.download_market_month` | A month and seed. `--status` shows per-day progress from the collection output. [Guide](month-download.md) |
-| October event archive | `tools.archive_october_events` | Output directory and optional saved excerpts. `--status` checks an existing archive. [Guide](event-sources.md) |
 | Five-minute replay | `tools.replay_market_day` | Saved market database and new output. Inspect causal forecasts and planned calls. [Guide](five-minute-replay.md) |
 | Upward-candle rules | `tools.search_up_candles` | Market dataset and output. `--status` reads the existing search output. [Guide](up-candle-search.md) |
 | Portfolio rules | `tools.search_portfolios` | Market dataset and saved feature database. `--status` reads its portfolio search output. [Guide](portfolio-search.md) |
 | Weekly hypotheses, long-only and whole-share sweeps | `tools.run_week_experiment` | Prepared historical inputs and a finite deadline. `--status` reads an existing experiment. [Guide](week-hypotheses.md) |
-| Ledger round review | `tools.review_round` | Read-only ledger snapshot and report file. Check transaction attribution and reconciliation. [Guide](round-review.md) |
 | WebSocket probe | `tools.probe_toss_websocket` | Explicit market, symbols and finite duration. Check acknowledgment and frame summary in its output. |
-| Streaming load validation | `tools.validate_toss_stream` | A finite duration and separate output directory. Inspect subscription, REST and OHLCV evidence. |
 | Local verification | `tools.local_validation` | Frozen repo, Python and fresh output directory. Check its validation report and command logs. |
 | Architecture report | `tools.check_architecture` | `--root .` inspects local imports, cycles and duplicate bodies and prints a JSON report. |
 

@@ -22,7 +22,7 @@ class ArchitectureTests(unittest.TestCase):
         graph = import_graph(ROOT)
         leaves = {
             "papertrade.clock", "papertrade.jsonio", "tools.source_identity",
-            "tools.strategy_catalog", "tools.capacity_admission", "tools.kr_comparison_account",
+            "tools.strategy_catalog", "tools.capacity_admission",
         }
         self.assertTrue(leaves <= graph.keys())
         for module in leaves:
