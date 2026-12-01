@@ -9,12 +9,14 @@ from typing import Any
 
 from tools.live_execution import (
     DEFAULT_FEES,
+    KR_FEES,
     ExecutionBook,
     ExecutionContext,
     LiveWeekEngine,
     transaction_fees,
     us_limit_price,
 )
+from tools.paper_market import KR
 from tools.run_live_parallel import live_design
 from tools.run_week_experiment import long_policies
 from tools.search_portfolios import configurations, signals
@@ -130,6 +132,65 @@ class LiveExecutionTests(unittest.TestCase):
             self.assertTrue(all(row["summary"]["cash"] >= 0 for row in result["hypotheses"]))
         self.assertTrue(any(row["summary"]["partial_orders"] for row in result["hypotheses"]))
 
+    def test_legacy_checkpoint_refuses_missing_consumption(self) -> None:
+        target = book()
+        legacy = {key: value for key, value in vars(target).items() if key != "liquidity"}
+        with self.assertRaisesRegex(ValueError, "Legacy liquidity checkpoint"):
+            target.__setstate__(({**legacy, "depth_used": {}, "depth_at": stamp(0)}, {}))
+
+    def test_ten_displayed_shares_cannot_sell_one_hundred(self) -> None:
+        context = ExecutionContext("quotes", {**KR_FEES, "allow_partial_exits": 1}, market=KR)
+        target = ExecutionBook(configurations(1)[0], "KR", "actual", True, context=context,
+                               initial_equity=200_000)
+        for minute in range(11):
+            snapshot = orderbook(minute, ask=1000, bid=990)
+            snapshot["currency"] = "KRW"
+            snapshot["bids"][0]["volume"] = 10
+            context.frame = {**frame(minute), "orderbooks": {0: snapshot}}
+            if minute == 0:
+                target.fill(0, 100, 1000, stamp(0), 0, "entry")
+            else:
+                target.fill(0, -target.positions[0].quantity, 990, stamp(minute), minute, "exit")
+        self.assertEqual(sum(a["filled_quantity"] for a in target.order_attempts[1:]), 10)
+
+
+    def test_level_availability_after_flat_position_and_passive_observations(self) -> None:
+        target, other = book(), book()
+        snapshot = orderbook(volume=4)
+        snapshot["asks"].append({"price": 11, "volume": 3})
+        target.context.frame["orderbooks"] = {0: snapshot}
+        target.fill(0, 5, 10, stamp(0), 0, "entry")
+        target.context.schedule["allow_partial_exits"] = 1
+        target.fill(0, -5, 10, stamp(0), 0, "holding_period")
+        self.assertEqual(target.positions[0].quantity, 1)
+        snapshot = orderbook(1, volume=5)
+        target.context.frame = {**frame(1), "orderbooks": {0: snapshot}}
+        target.fill(0, -1, 10, stamp(1), 1, "holding_period")
+        self.assertFalse(target.positions)
+        target.fill(0, 1, 10, stamp(1), 1, "entry")
+        self.assertIsNone(target._quote(0, "BUY", 10))
+        other.context.frame = target.context.frame
+        self.assertEqual(other._buy_quantity(0, 100, 10), 5)
+        for minute, size, available in ((2, 3, 0), (3, 6, 3), (4, 6, 3)):
+            snapshot = orderbook(minute, volume=size)
+            target.observe(0, snapshot, stamp(minute))
+            self.assertEqual(target.liquidity[0][1]["BUY", 10], (size, available))
+        target.observe(0, orderbook(5, ask=11), stamp(5))
+        target.observe(0, orderbook(6, volume=7), stamp(6))
+        before = target.liquidity.copy()
+        for minute, received in ((6, 6), (5, 6), (10, 6), (7, 10)):
+            target.observe(0, orderbook(minute, volume=500), stamp(received))
+            self.assertEqual(target.liquidity, before)
+        self.assertEqual(target.liquidity[0][1]["BUY", 10], (7, 7))
+        target.context.frame = {**frame(7), "orderbooks": {0: orderbook(7, volume=200)}}
+        target.context.probing = True
+        target._quote(0, "BUY", 10)
+        target.context.probing = False
+        target.summary({0: 10}, {0: stamp(7)}, stamp(7))
+        with self.assertRaises(ValueError):
+            target.fill(0, 100, 10, stamp(7), 7, "entry")
+        self.assertEqual(target.liquidity, before)
+
     def confirmed(
         self,
         target: ExecutionBook,
@@ -236,7 +297,7 @@ class LiveExecutionTests(unittest.TestCase):
         target = book()
         self.confirmed(target)
         target.fill(0, 9, 10, target.context.frame["at"], 1, "entry")
-        self.confirmed(target, 5, bid=11, initial_bid=11, volume=4)
+        self.confirmed(target, 5, ask=11, bid=11, initial_bid=11, volume=4)
         target.fill(0, -9, 11, target.context.frame["at"], 2, "holding_period")
         self.assertEqual(target.positions[0].quantity, 5)
         self.assertEqual(target.closed, 0)
@@ -276,7 +337,7 @@ class LiveExecutionTests(unittest.TestCase):
         target = book()
         self.confirmed(target)
         target.fill(0, 9, 10, target.context.frame["at"], 1, "entry")
-        self.confirmed(target, 5, bid=12, initial_bid=12, volume=4)
+        self.confirmed(target, 5, ask=12, bid=12, initial_bid=12, volume=4)
         target.fill(0, -9, 12, target.context.frame["at"], 2, "holding_period")
         self.confirmed(target, 10, bid=9, initial_bid=9, volume=5)
         target.fill(0, -5, 9, target.context.frame["at"], 3, "holding_period")

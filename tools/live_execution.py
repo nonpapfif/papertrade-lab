@@ -90,6 +90,10 @@ class ExecutionContext:
     market: PaperMarket = US
 
 
+EXECUTION_LIQUIDITY_VERSION = 1
+Depth = dict[tuple[str, float], tuple[int, int]]
+
+
 class ExecutionBook(Book):
     """One independent paper account with fees, exact depth and original whole-share holdings."""
 
@@ -116,13 +120,20 @@ class ExecutionBook(Book):
         self.entry_fees: dict[int, float] = {}
         self.entry_cost_krw: dict[int, float | None] = {}
         self.quote_failure_counts: Counter[str] = Counter()
-        self.depth_at: str | None = None
-        self.depth_used: dict[tuple[int, str], int] = {}
+        self.liquidity: dict[int, tuple[datetime, Depth]] = {}
         self.closed_net = 0.0
         self.order_attempts: list[dict[str, Any]] = []
         self.position_net: dict[int, float] = {}
         self.position_net_usd = self.position_net
         self.entry_requested: dict[int, int] = {}
+
+    def __setstate__(self, saved: tuple[dict[str, Any], dict[str, Any]]) -> None:
+        state, slots = saved
+        if "liquidity" not in state or "depth_used" in state or "depth_at" in state:
+            raise ValueError("Legacy liquidity checkpoint requires the executed historical commit")
+        vars(self).update(state)
+        for name, value in slots.items():
+            setattr(self, name, value)
 
     def fees(self, notional: float, quantity: int, side: str) -> dict[str, float]:
         return transaction_fees(
@@ -224,6 +235,75 @@ class ExecutionBook(Book):
         if not self.context.probing:
             self.quote_failure_counts[reason] += 1
 
+    def _depth(
+        self, symbol: int, snapshot: dict[str, Any], at: str, received: str | None = None
+    ) -> tuple[datetime, Depth]:
+        source = datetime.fromisoformat(snapshot["timestamp"])
+        age = (datetime.fromisoformat(at) - source).total_seconds()
+        if age < 0 or received is not None and source > datetime.fromisoformat(received):
+            raise ValueError("quote_future")
+        if age > self.context.schedule["max_quote_age_seconds"]:
+            raise ValueError("quote_stale")
+        if snapshot.get("currency") != self.context.market.currency:
+            raise ValueError("quote_currency")
+        previous = self.liquidity.get(symbol)
+        if previous and source < previous[0]:
+            raise ValueError("quote_stale")
+        old = previous[1] if previous else {}
+        displayed: dict[tuple[str, float], int] = {}
+        best = {}
+        for side, side_field in (("BUY", "asks"), ("SELL", "bids")):
+            prices = []
+            for row in snapshot[side_field]:
+                price, volume = float(row["price"]), float(row["volume"])
+                if self.context.market.code == "KR" and volume == 0:
+                    continue
+                if not (math.isfinite(price) and price > 0 and math.isfinite(volume)
+                        and volume >= 0 and self.context.market.valid_quote_level(price, volume)):
+                    raise ValueError("quote_invalid")
+                prices.append(price)
+                key = side, price
+                displayed[key] = displayed.get(key, 0) + math.floor(volume)
+            if not prices:
+                raise ValueError("quote_empty_depth")
+            best[side] = min(prices) if side == "BUY" else max(prices)
+        if best["SELL"] > best["BUY"]:
+            raise ValueError("quote_crossed")
+        if previous and source == previous[0]:
+            if displayed != {key: value[0] for key, value in old.items()}:
+                raise ValueError("quote_conflict")
+            return previous
+        depth = {}
+        for key, quantity in displayed.items():
+            prior, left = old.get(key, (0, 0))
+            depth[key] = quantity, min(quantity, left + max(0, quantity - prior))
+        return source, depth
+
+    def observe(
+        self, symbol: int, snapshot: dict[str, Any], at: str, received: str | None = None
+    ) -> None:
+        if self.context.probing or self.training_proxy or self.context.mode != "quotes":
+            return
+        try:
+            observed = self._depth(symbol, snapshot, at, received)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return
+        self.liquidity[symbol] = observed
+
+    def observe_frame(self, frame: dict[str, Any]) -> None:
+        for field_name, at in (
+            ("decision_orderbooks", frame.get("decision_at", frame["at"])),
+            ("orderbooks", frame["at"]),
+        ):
+            for key, snapshot in frame.get(field_name, {}).items():
+                symbol = int(key)
+                if snapshot and (symbol in self.positions or symbol in self.liquidity):
+                    received = (
+                        frame.get("confirmation_received_at", {}).get(symbol)
+                        if field_name == "orderbooks" else None
+                    )
+                    self.observe(symbol, snapshot, at, received)
+
     def _quote(
         self,
         symbol: int,
@@ -234,12 +314,9 @@ class ExecutionBook(Book):
     ) -> tuple[list[tuple[float, int]], str] | None:
         frame = self.context.frame
         at = frame["at"]
-        if self.depth_at != at:
-            self.depth_at, self.depth_used = at, {}
         capacity = (
             (abs(int(self.positions[symbol].quantity)) if symbol in self.positions else 0)
             + math.ceil(max(self.cash, 0) / last)
-            + self.depth_used.get((symbol, side), 0)
         )
         if self.context.mode == "last" or self.training_proxy:
             source = frame.get("source_times", {}).get(symbol, at)
@@ -254,43 +331,22 @@ class ExecutionBook(Book):
         else:
             try:
                 source = snapshot["timestamp"]
-                age = (datetime.fromisoformat(at) - datetime.fromisoformat(source)).total_seconds()
-                received = frame.get("confirmation_received_at", {}).get(symbol)
-                if (
-                    age < 0
-                    or received is not None
-                    and datetime.fromisoformat(source) > datetime.fromisoformat(received)
-                ):
-                    reason = "quote_future"
-                elif age > self.context.schedule["max_quote_age_seconds"]:
-                    reason = "quote_stale"
-                elif snapshot.get("currency") != self.context.market.currency:
-                    reason = "quote_currency"
-                else:
-                    levels = []
-                    for row in snapshot["asks" if side == "BUY" else "bids"]:
-                        price, volume = float(row["price"]), float(row["volume"])
-                        if self.context.market.code == "KR" and volume == 0:
-                            continue
-                        if not math.isfinite(price) or price <= 0 or not math.isfinite(volume):
-                            raise ValueError("Invalid depth level")
-                        if volume < 0:
-                            raise ValueError("Negative depth volume")
-                        if volume and not self.context.market.valid_quote_level(price, volume):
-                            raise ValueError("Invalid depth tick or quantity")
-                        if math.floor(volume):
-                            levels.append((price, math.floor(volume)))
-                    levels.sort(reverse=side == "SELL")
-                    if levels:
-                        confirmed = (
-                            self._confirmation_levels(symbol, side, levels, source)
-                            if record_failure
-                            else levels
-                        )
-                        return (confirmed, source) if confirmed else None
-                    reason = "quote_empty_depth"
-            except (KeyError, TypeError, ValueError, OverflowError):
-                reason = "quote_invalid"
+                _, depth = self._depth(
+                    symbol, snapshot, at, frame.get("confirmation_received_at", {}).get(symbol)
+                )
+                levels = sorted(
+                    ((price, left) for (direction, price), (_, left) in depth.items()
+                     if direction == side and left), reverse=side == "SELL",
+                )
+                if levels:
+                    confirmed = (
+                        self._confirmation_levels(symbol, side, levels, source)
+                        if record_failure else levels
+                    )
+                    return (confirmed, source) if confirmed else None
+                reason = "quote_empty_depth"
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                reason = str(exc) if str(exc).startswith("quote_") else "quote_invalid"
         if self.context.probing and not attempted and reason in {"quote_missing", "quote_stale"}:
             self.context.requested.add(symbol)
             return [(last, max(1, capacity))], at
@@ -311,12 +367,9 @@ class ExecutionBook(Book):
         if quote is None:
             return None
         levels, source = quote
-        used = self.depth_used.get((symbol, side), 0)
         remaining, notional = quantity, 0.0
         for price, volume in levels:
-            skip = min(used, volume)
-            used -= skip
-            take = min(remaining, volume - skip)
+            take = min(remaining, volume)
             notional += take * price
             remaining -= take
             if remaining == 0:
@@ -341,9 +394,7 @@ class ExecutionBook(Book):
         if quote is None:
             return 0
         levels, _ = quote
-        available = max(
-            0, sum(volume for _, volume in levels) - self.depth_used.get((symbol, "BUY"), 0)
-        )
+        available = sum(volume for _, volume in levels)
         budget = max(0.0, min(amount, self.cash))
         low, high = 0, min(available, math.floor(budget / levels[0][0]))
         if (
@@ -499,7 +550,7 @@ class ExecutionBook(Book):
         if not entry and self.context.schedule.get("allow_partial_exits", 0):
             quote = self._quote(symbol, side, price)
             available = (
-                sum(volume for _, volume in quote[0]) - self.depth_used.get((symbol, side), 0)
+                sum(volume for _, volume in quote[0])
                 if quote is not None
                 else 0
             )
@@ -563,7 +614,22 @@ class ExecutionBook(Book):
                 if fx is not None and entry_basis is not None
                 else None
             )
-        self.depth_used[(symbol, side)] = self.depth_used.get((symbol, side), 0) + count
+        if self.context.mode == "quotes" and not self.training_proxy and not self.context.probing:
+            frame = self.context.frame
+            books = frame["orderbooks"]
+            snapshot = books.get(symbol, books.get(str(symbol)))
+            timestamp, depth = self._depth(symbol, snapshot, frame["at"])
+            quote = self._quote(symbol, side, price)
+            assert quote is not None
+            depth = depth.copy()
+            remaining = count
+            for level, left in quote[0]:
+                take = min(remaining, left)
+                depth[side, level] = depth[side, level][0], left - take
+                remaining -= take
+                if not remaining:
+                    break
+            self.liquidity[symbol] = timestamp, depth
         self._attempt(symbol, side, requested, count)
         if self.detailed:
             trade = self.trades[-1]
@@ -733,6 +799,8 @@ class LiveWeekEngine(WeekEngine):
 
     def step(self, frame: dict[str, Any]) -> None:
         self.execution.frame = frame
+        for state in self.states:
+            state["book"].observe_frame(frame)
         super().step(frame)
 
     def _position_exit_prices(
@@ -811,7 +879,7 @@ class LiveWeekEngine(WeekEngine):
         )
         result["depth_assumption"] = (
             "Each virtual account independently uses the supplied visible depth; consumed "
-            "depth is shared within that account and frame. Active live IOC estimates "
+            "depth stays consumed until displayed size increases at that price. Active live IOC estimates "
             "require a post-decision quote update after a one-second assumed latency floor. "
             "The initial best ask/bid sets a limit. Available confirmed depth can fill only "
             "part of a request; the remainder is canceled, not queued. These are conditional "
