@@ -1829,31 +1829,22 @@ async def campaign(
         raise ValueError("A repair requires an existing shared-slot journal")
     if resume and journal_path is None:
         raise ValueError("Recovery requires an existing journal")
-    if journal_path is None:
-        await _campaign(
-            output,
-            duration,
-            capital,
-            candidate_policy=candidate_policy,
-            profile=profile,
-            adaptive=adaptive,
-            end_epoch=end_epoch,
-            market=market,
-        )
-        return
-    if not adaptive or profile != "broker-constrained" or end_epoch is None:
-        raise ValueError("Recovery journals require the constrained adaptive profile")
-    if not math.isfinite(end_epoch) or time.time() >= end_epoch:
-        raise ValueError("Campaign cutoff reached before journal open")
-    os.umask(0o077)
-    journal_path.parent.mkdir(parents=True, exist_ok=True)
-    identity = journal_identity(
-        capital, end_epoch, market, slot_control=slot_control, campaign_seeds=campaign_seeds
-    )
+
     with ExitStack() as contexts:
-        journal = contexts.enter_context(
-            AdaptiveJournal.open(journal_path, identity, resume=resume, repair_anchor=repair_anchor)
-        )
+        journal = None
+        if journal_path is not None:
+            if not adaptive or profile != "broker-constrained" or end_epoch is None:
+                raise ValueError("Recovery journals require the constrained adaptive profile")
+            if not math.isfinite(end_epoch) or time.time() >= end_epoch:
+                raise ValueError("Campaign cutoff reached before journal open")
+            os.umask(0o077)
+            journal_path.parent.mkdir(parents=True, exist_ok=True)
+            identity = journal_identity(
+                capital, end_epoch, market, slot_control=slot_control, campaign_seeds=campaign_seeds,
+            )
+            journal = contexts.enter_context(
+                AdaptiveJournal.open(journal_path, identity, resume=resume, repair_anchor=repair_anchor)
+            )
         control = contexts.enter_context(SlotControl.open(slot_control)) if slot_control else None
         await _campaign(
             output,
@@ -1865,7 +1856,7 @@ async def campaign(
             end_epoch=end_epoch,
             journal=journal,
             control=control,
-            resume=resume,
+            resume=resume if journal is not None else False,
             market=market,
             campaign_seeds=campaign_seeds,
             research_protection=research_protection,
@@ -1975,25 +1966,25 @@ async def _campaign(
             await slots.load_predecessors(make_runtime)
             if resume:
                 await slots.restore()
-                stats["recovered_from"] = slots.journal.evidence()
-                recovered_at = now()
-                if end_epoch is None or seconds(recovered_at) >= end_epoch:
-                    raise CampaignCutoff("Campaign cutoff reached during replay")
-                await slots.marker("recovery_gap", recovered_at)
         elif journal is not None:
             assert isinstance(runtime, Runtime)
             if resume:
                 await runtime.restore(journal)
                 if journal.evidence()["records"] == 0:
                     journal.append({"kind": "initial", "fx_at": runtime.fx[1]})
-                stats["recovered_from"] = journal.evidence()
-                recovered_at = now()
-                if end_epoch is None or seconds(recovered_at) >= end_epoch:
-                    raise CampaignCutoff("Campaign cutoff reached during replay")
-                await runtime.mark_advance("recovery_gap", recovered_at)
             else:
                 runtime.journal = journal
                 journal.append({"kind": "initial", "fx_at": runtime.fx[1]})
+        if resume and journal is not None:
+            stats["recovered_from"] = journal.evidence()
+            recovered_at = now()
+            if end_epoch is None or seconds(recovered_at) >= end_epoch:
+                raise CampaignCutoff("Campaign cutoff reached during replay")
+            if slots is not None:
+                await slots.marker("recovery_gap", recovered_at)
+            else:
+                assert isinstance(runtime, Runtime)
+                await runtime.mark_advance("recovery_gap", recovered_at)
         settings = Settings.load(ROOT)
         if journal is not None and (
             end_epoch is None

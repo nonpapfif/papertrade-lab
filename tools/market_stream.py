@@ -12,7 +12,13 @@ from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Protocol, TextIO
 
 from papertrade.api import ApiError
-from tools.probe_toss_websocket import URL, declaration, error_details
+from tools.probe_toss_websocket import (
+    URL,
+    connect_market_stream,
+    declaration,
+    error_details,
+    subscription_topics,
+)
 
 if TYPE_CHECKING:
     from tools.market_data_gateway import MarketDataGateway
@@ -65,7 +71,6 @@ async def receive_market_stream(
     clock: Callable[[], str],
 ) -> None:
     """Maintain the connection and forward valid orderbooks until the observation cutoff."""
-    from websockets.asyncio.client import connect
     from websockets.exceptions import ConnectionClosed, InvalidStatus
 
     stream_market = market.lower()
@@ -103,15 +108,7 @@ async def receive_market_stream(
             continue
         transport = True
         try:
-            async with connect(
-                URL,
-                additional_headers={"Authorization": "Bearer " + token},
-                proxy=None,
-                ping_interval=20,
-                ping_timeout=20,
-                open_timeout=15,
-                close_timeout=5,
-            ) as ws:
+            async with connect_market_stream(URL, token) as ws:
                 transport = False
                 stats["connections"] += 1
                 record("connected", connection=stats["connections"])
@@ -149,11 +146,7 @@ async def receive_market_stream(
                         and tick - declaration_at >= 1
                     ):
                         selected = list(target.desired)
-                        expected = {
-                            f"{c}:{stream_market}:{s}"
-                            for c in ("trade", "orderbook")
-                            for s in selected
-                        }
+                        expected = subscription_topics(stream_market, selected)
                         subscription = json.dumps(declaration(stream_market, selected))
                         transport = True
                         await ws.send(subscription)
