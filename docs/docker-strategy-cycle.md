@@ -32,3 +32,9 @@ The sealed US plans record Finance commit `4b0995b2db975032454916ead3e4878ae6780
 on November 23 and `87881f216d818149aa8c9531ac3f6fee7960f9a8` on November 24.
 Read historical reports with their execution source. The external Day Trader checkout,
 sealed reports, journals and images remain preserved.
+
+The detached handoff carries its verified prior-result.json alongside the prior plan
+and decision. An old executable handoff without that copy is refused unchanged. Its
+lifecycle.json can still show next_plan_ready. The Docker cycle records the current
+failure in its separate KR-lifecycle.json and exits before launching the comparison.
+Neither status file authorizes a run.

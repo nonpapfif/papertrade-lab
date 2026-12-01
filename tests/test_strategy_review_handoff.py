@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -8,8 +9,8 @@ from unittest.mock import patch
 from papertrade.jsonio import atomic_json, read_json
 from tools.adaptive_journal import AdaptiveJournal
 from tools.source_identity import file_digest
-from tools.strategy_review_cycle import verify_previous
-from tools.strategy_review_handoff import SLOT, _kr_review, load_next_plan, write_handoff
+from tools.strategy_review_cycle import evaluate, verify_previous
+from tools.strategy_review_handoff import SLOT, _kr_review, fresh_slot, load_next_plan, write_handoff
 
 DAY = datetime.now(UTC).date().isoformat()
 NEXT_DAY = (datetime.now(UTC).date() + timedelta(days=2)).isoformat()
@@ -49,6 +50,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
                 "day": DAY,
                 "market": market,
                 "strategies": strategies,
+                "end": f"{DAY}T15:20:00+09:00",
                 "capital": capital,
                 "evidence": "/old/archived-loss.json",
                 "evidence_sha256": "a" * 64,
@@ -151,7 +153,7 @@ class StrategyReviewHandoffTest(unittest.TestCase):
                 "journal": evidence,
                 "shared_feed": {"complete": True},
                 "shared_slots": [
-                    {"slot_id": "rebound-entry-cost", "comparison": {"accounts": accounts}}
+                    {"slot_id": "rebound-entry-cost", "started_at": f"{DAY}T09:00:00+09:00", "comparison": {"accounts": accounts}}
                 ],
             },
         )
@@ -202,6 +204,358 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         atomic_json(self.output / "prior-decision.json", {"tampered": True})
         with self.assertRaisesRegex(ValueError, "prior-decision.json"):
             load_next_plan(path, "KR", NEXT_DAY)
+
+    def test_failed_accounts_keep_the_complete_diagnostic_verdict(self) -> None:
+        from tools.paper_campaign.evidence import compact_rows
+
+        self.make_kr()
+        report = read_json(self.prior / "schedule/attempts/2/run/status.json")
+        end = read_json(self.prior / "plan.json")["end"]
+        details = report["shared_slots"][0]["comparison"]["accounts"]
+        report["state"] = "failed"
+        for name in ("incumbent", "candidate"):
+            details[name].update(paper=None, observations=2, book_observations=0)
+            expected = compact_rows(report, "KRW")["rebound-entry-cost"]
+            for role, row in expected.items():
+                row.update(input_sha256="same", unfilled_closing_shares=None)
+                if details[role]["paper"] is None:
+                    row.update(net_return_pct=None, valuation_basis="unavailable")
+                else:
+                    row.update(net_return_pct=0.0002, valuation_basis="flat_account_equity")
+            self.assertEqual(evaluate("KR", report, True, end), {
+                "decision": "repair_evidence", "reason": "Incomplete or unmarkable comparison",
+                "return_basis": "Estimated liquidation after costs", **expected,
+            })
+
+    def test_malformed_account_preserves_its_peer_and_blocks_retest(self) -> None:
+        from copy import deepcopy
+
+        self.make_kr()
+        report = read_json(self.prior / "schedule/attempts/2/run/status.json")
+        end = read_json(self.prior / "plan.json")["end"]
+        base = evaluate("KR", report, True, end)
+        malformed: tuple[Any, ...] = (None, [], False, "bad", float("inf"))
+        for value in malformed:
+            changed = deepcopy(report)
+            role = changed["shared_slots"][0]["comparison"]["accounts"]["incumbent"]
+            if value is None:
+                role["paper"]["account"] = None
+            elif isinstance(value, list):
+                role["paper"] = value
+            else:
+                role["paper"]["account"]["closed_net_realized_krw"] = value
+            result = evaluate("KR", changed, True, end)
+            self.assertEqual(result["decision"], "repair_evidence")
+            self.assertEqual(result["candidate"], base["candidate"])
+            self.assertEqual(result["incumbent"]["input_sha256"], "same")
+        for key in ("closed", "open_positions", "closed_net_realized_krw", "initial_equity", "equity"):
+            changed = deepcopy(report)
+            del changed["shared_slots"][0]["comparison"]["accounts"]["incumbent"]["paper"]["account"][key]
+            self.assertEqual(evaluate("KR", changed, True, end)["decision"], "repair_evidence")
+        details = report["shared_slots"][0]["comparison"]["accounts"]
+        details["candidate"]["paper"]["account"]["closing_liquidation_range"] = None
+        self.assertEqual(evaluate("KR", report, True, end), base)
+        feeds: tuple[Any, ...] = (None, [], "bad")
+        for feed in feeds:
+            self.assertEqual(evaluate("KR", {**report, "shared_feed": feed}, True, end)["decision"],
+                             "repair_evidence")
+        report["shared_slots"][0]["comparison"] = None
+        self.assertEqual(evaluate("KR", report, True, end)["decision"], "repair_evidence")
+
+    def test_frozen_slot_boundary_across_verdict_readers(self) -> None:
+        from copy import deepcopy
+
+        when = self.make_kr()
+        result = self.prior / "schedule/attempts/2/run/status.json"
+        report = read_json(result)
+        slot = report["shared_slots"][0]
+        plan_path = self.prior / "plan.json"
+        plan = read_json(plan_path)
+        end = plan["end"]
+        cases = [
+            ([{**slot, "started_at": f"{DAY}T06:19:59.999999Z"}], end, True),
+            ([{**slot, "started_at": f"{DAY}T06:20:00Z"}], end, False),
+            ([{**slot, "started_at": f"{DAY}T15:20:01+09:00"}], end, False),
+            ([{**slot, "started_at": f"{DAY}T08:30:00+09:00"}], end, True),
+            ([{**slot, "started_at": f"{DAY}T09:00:00"}], end, False),
+            ([{**slot, "started_at": "bad"}], end, False),
+            ([{k: v for k, v in slot.items() if k != "started_at"}], end, False),
+            ([{**slot, "slot_id": "other"}], end, False),
+            ([], end, False), ([slot, slot], end, False), (None, end, False),
+            ({"bad": slot}, end, False), ([None], end, False),
+            ([slot], None, False), ([slot], "bad", False), ([slot], DAY, False),
+        ]
+        inherited: tuple[object, ...] = (None, {}, "")
+        cases.extend(([{**slot, field: value}], end, False)
+                     for field in ("continued_from", "lineage") for value in inherited)
+        for index, (rows, cut, valid) in enumerate(cases):
+            with self.subTest(index=index):
+                changed = deepcopy(report)
+                changed.update(shared_slots=rows, at="2000-01-01T00:00:00Z",
+                               expected_end_epoch=9999999999)
+                atomic_json(result, changed)
+                atomic_json(plan_path, {**plan, "end": cut})
+                self.close("KR", result, "retest")
+                self.assertEqual(fresh_slot(changed, cut) is not None, valid)
+                verdict = evaluate("KR", changed, True, cut)
+                self.assertEqual(verdict["decision"], "retest" if valid else "repair_evidence")
+                if valid:
+                    self.verify_link()
+                else:
+                    with self.assertRaises(ValueError):
+                        self.verify_link()
+                destination = self.output / str(index)
+                self.assertEqual(write_handoff(self.prior, NEXT_DAY, when,
+                                              output_dir=destination), valid)
+                if not valid:
+                    self.assertEqual(read_json(destination / "review.json")["accounts"], {})
+
+    def test_realized_summary_and_sealed_quality(self) -> None:
+        when = self.make_kr()
+        result = self.prior / "schedule/attempts/2/run/status.json"
+        data = read_json(result)
+        data["shared_slots"][0]["comparison"]["accounts"]["candidate"]["paper"]["account"][
+            "closed_net_realized_krw"
+        ] = 2.00000001
+        atomic_json(result, data)
+        self.close("KR", result, "retest")
+        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
+        self.prior.rename(self.prior.with_name("moved"))
+        path = self.output / "next_plan.json"
+        load_next_plan(path, "KR", NEXT_DAY)
+        review_path = self.output / "review.json"
+        original = read_json(review_path)
+        plan = read_json(path)
+        for role in ("incumbent", "candidate"):
+            row = original["accounts"][role]
+            for delta in (1e-8, 1):
+                with self.subTest(role=role, delta=delta):
+                    updated = {**row, "closed_net_realized": row["closed_net_realized"] + delta}
+                    atomic_json(review_path, {**original, "accounts": {
+                        **original["accounts"], role: updated,
+                    }})
+                    plan["review"]["sha256"] = file_digest(review_path)
+                    atomic_json(path, plan)
+                    with self.assertRaisesRegex(ValueError, "account differs"):
+                        load_next_plan(path, "KR", NEXT_DAY)
+        atomic_json(review_path, {**original, "quality": "incomplete"})
+        with self.assertRaisesRegex(ValueError, "review.json"):
+            load_next_plan(path, "KR", NEXT_DAY)
+        plan["review"]["sha256"] = file_digest(review_path)
+        atomic_json(path, plan)
+        with self.assertRaisesRegex(ValueError, "reconcile"):
+            load_next_plan(path, "KR", NEXT_DAY)
+
+    def test_every_common_decision_input_is_bound_to_the_result(self) -> None:
+        from copy import deepcopy
+
+        when = self.make_kr()
+        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when))
+        path = self.prior / "next_plan.json"
+        review_path = self.prior / "review.json"
+        plan, original = read_json(path), read_json(review_path)
+        changes = {
+            "initial_equity": 999999, "equity": 1000003,
+            "estimated_bid_liquidation_equity": 1000004, "open_positions": 1,
+            "closed": 4, "comparison_eligible": False, "input_sha256": "different",
+            "closed_net_realized": True, "low": 1000001, "high": 1000005,
+            "point_eligible": False, "ineligible_quote": True, "reason": "net_proceeds_inverted",
+        }
+        for role in ("incumbent", "candidate"):
+            for name, value in changes.items():
+                with self.subTest(role=role, name=name):
+                    review = deepcopy(original)
+                    row = review["accounts"][role]
+                    if name in row:
+                        row[name] = value
+                    else:
+                        row["closing_liquidation_range"] = {name: value}
+                    atomic_json(review_path, review)
+                    plan["review"]["sha256"] = file_digest(review_path)
+                    atomic_json(path, plan)
+                    with self.assertRaises(ValueError):
+                        load_next_plan(path, "KR", NEXT_DAY)
+
+    def test_old_fast_path_preserves_files_and_blocks_cycle_main(self) -> None:
+        from tools.strategy_review_cycle import main
+
+        when = self.make_kr()
+        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
+        path = self.output / "next_plan.json"
+        plan = read_json(path)
+        del plan["previous_result"]
+        atomic_json(path, plan)
+        (self.output / "prior-result.json").unlink()
+
+        def snapshot() -> dict[str, tuple[int, bytes]]:
+            return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.output.iterdir()}
+
+        before = snapshot()
+        with self.assertRaisesRegex(ValueError, "prior-result"):
+            write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output)
+        self.assertEqual(before, snapshot())
+        with (patch("tools.strategy_review_cycle.MarketClient") as client,
+              patch("tools.strategy_review_cycle.run_kr") as runner,
+              patch("tools.strategy_review_cycle.os.umask"), self.assertRaises(SystemExit)):
+            main(["--market", "KR", "--day", NEXT_DAY, "--next-plan", str(path),
+                  "--output", str(self.prior.parent / "new")])
+        client.assert_not_called()
+        runner.assert_not_called()
+        self.assertFalse((self.prior.parent / "new").exists())
+
+    def test_loader_requires_verified_result_and_recomputes_it(self) -> None:
+        when = self.make_kr()
+        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when))
+        path = self.prior / "next_plan.json"
+        result = self.prior / "prior-result.json"
+        data = result.read_bytes()
+        plan = read_json(path)
+        for link in (None, {"path": "../prior-result.json", "sha256": file_digest(result)},
+                     {"path": "prior-result.json", "sha256": "0" * 64}):
+            atomic_json(path, {**plan, "previous_result": link})
+            with self.assertRaises(ValueError):
+                load_next_plan(path, "KR", NEXT_DAY)
+        atomic_json(path, plan)
+        result.unlink()
+        result.symlink_to(self.prior / "schedule/attempts/2/run/status.json")
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            load_next_plan(path, "KR", NEXT_DAY)
+        result.unlink()
+        result.write_bytes(data + b" ")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            load_next_plan(path, "KR", NEXT_DAY)
+        result.write_bytes(data)
+        changed = read_json(result)
+        changed["shared_slots"][0]["lineage"] = None
+        atomic_json(result, changed)
+        losing = read_json(result)
+        del losing["shared_slots"][0]["lineage"]
+        losing["shared_slots"][0]["comparison"]["accounts"]["candidate"]["paper"]["account"][
+            "equity"
+        ] = 900000
+        for replacement in (changed, losing, {**json.loads(data), "shared_feed": None}):
+            atomic_json(result, replacement)
+            digest = file_digest(result)
+            decision_path = self.prior / "prior-decision.json"
+            review_path = self.prior / "review.json"
+            decision, review = read_json(decision_path), read_json(review_path)
+            decision["result_sha256"] = digest
+            atomic_json(decision_path, decision)
+            artifacts = plan["previous_artifacts"]
+            artifacts["result"]["sha256"] = digest
+            artifacts["decision"]["sha256"] = file_digest(decision_path)
+            review["previous_artifacts"] = artifacts
+            atomic_json(review_path, review)
+            plan["previous_result"]["sha256"] = digest
+            plan["previous_decision"]["sha256"] = file_digest(decision_path)
+            plan["review"]["sha256"] = file_digest(review_path)
+            atomic_json(path, plan)
+            with self.assertRaisesRegex(ValueError, "copied result"):
+                load_next_plan(path, "KR", NEXT_DAY)
+
+    def test_main_cannot_freeze_an_executable_handoff_from_a_late_slot(self) -> None:
+        from shutil import copytree
+
+        from tools.strategy_review_cycle import main
+
+        self.make_kr()
+        source = self.prior / "schedule"
+        calendar = read_json(self.prior / "calendar.json")
+        today = calendar["nextBusinessDay"]
+        following = str(datetime.fromisoformat(NEXT_DAY).date() + timedelta(days=1))
+        calendar = {"today": today, "nextBusinessDay": {
+            **today, "date": following, "integrated": {"regularMarket": {
+                field: value.replace(NEXT_DAY, following)
+                for field, value in today["integrated"]["regularMarket"].items()
+            }},
+        }}
+
+        def run_fixture(output: Path, plan: dict[str, Any]) -> tuple[int, Path]:
+            schedule = copytree(source, output / "schedule")
+            terminal = schedule / "attempts/2/run/status.json"
+            report = read_json(terminal)
+            report["shared_slots"][0]["started_at"] = plan["end"]
+            atomic_json(terminal, report)
+            return 0, terminal
+
+        with (patch("tools.strategy_review_cycle.os.umask"),
+              patch("tools.strategy_review_cycle.review_loss", return_value={"day": DAY}),
+              patch("tools.strategy_review_cycle.Settings"),
+              patch("tools.strategy_review_cycle.MarketClient") as client,
+              patch("tools.strategy_review_cycle.command", return_value="fixture"),
+              patch("tools.strategy_review_cycle.tree_digest", return_value="fixture"),
+              patch("tools.strategy_review_cycle.run_kr", side_effect=run_fixture)):
+            client.return_value.calendar.return_value = calendar
+            code = main(["--market", "KR", "--day", NEXT_DAY, "--output", str(self.output),
+                         "--evidence", str(self.prior / "plan.json"), "--handoff"])
+        self.assertEqual(code, 1)
+        self.assertEqual(read_json(self.output / "decision.json")["decision"], "repair_evidence")
+        self.assertFalse(read_json(self.output / "next_plan.json")["executable"])
+
+    def test_refuse_source_symlink_before_publishing(self) -> None:
+        when = self.make_kr()
+        source = self.prior / "schedule/attempts/2/run/status.json"
+        target = source.with_name("substituted.json")
+        source.rename(target)
+        source.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "regular result"):
+            write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output)
+        self.assertFalse((self.output / "next_plan.json").exists())
+
+    def test_in_run_copy_survives_relocation_without_schedule(self) -> None:
+        when = self.make_kr()
+        self.assertTrue(write_handoff(self.prior, NEXT_DAY, when))
+        relocated = self.prior.rename(self.output)
+        (relocated / "schedule").rename(relocated.parent / "archived-schedule")
+        load_next_plan(relocated / "next_plan.json", "KR", NEXT_DAY)
+
+    def test_result_changed_after_review_prevents_publication(self) -> None:
+        from tools import strategy_review_handoff as handoff
+
+        when = self.make_kr()
+        original = handoff._review
+
+        def change(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+            reviewed = original(run, plan)
+            source = run / "schedule/attempts/2/run/status.json"
+            source.write_bytes(source.read_bytes() + b" ")
+            return reviewed
+
+        with (patch.object(handoff, "_review", side_effect=change),
+              self.assertRaisesRegex(ValueError, "changed")):
+            write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output)
+        self.assertFalse((self.output / "next_plan.json").exists())
+        self.assertNotEqual(read_json(self.output / "lifecycle.json")["phase"], "next_plan_ready")
+
+    def test_change_during_result_copy_prevents_publication(self) -> None:
+        when = self.make_kr()
+        source = self.prior / "schedule/attempts/2/run/status.json"
+
+        def change_source(fd: int) -> None:
+            if not any(self.output.glob(".prior-result-*")):
+                return
+            source.write_bytes(source.read_bytes() + b" ")
+
+        with (patch("tools.strategy_review_handoff.os.fsync", side_effect=change_source),
+              self.assertRaisesRegex(ValueError, "changed during copy")):
+            write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output)
+        self.assertFalse((self.output / "next_plan.json").exists())
+        self.assertFalse((self.output / "prior-result.json").exists())
+
+    def test_interrupted_result_copy_and_missing_result(self) -> None:
+        when = self.make_kr()
+        def interrupt_copy(fd: int) -> None:
+            if any(self.output.glob(".prior-result-*")):
+                raise OSError("interrupted")
+
+        with (patch("tools.strategy_review_handoff.os.fsync", side_effect=interrupt_copy),
+              self.assertRaises(OSError)):
+            write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output)
+        self.assertFalse((self.output / "next_plan.json").exists())
+        self.assertFalse((self.output / "prior-result.json").exists())
+        (self.prior / "schedule/attempts/2/run/status.json").unlink()
+        self.assertFalse(write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output))
+        self.assertIsNone(read_json(self.output / "next_plan.json")["previous_result"])
 
     def test_kr_loss_requires_revision(self) -> None:
         when = self.make_kr(pnl=-5)
@@ -315,12 +669,14 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         rows["candidate"]["paper"]["account"]["comparison_eligible"] = False
         atomic_json(path, report)
         self.close("KR", path, "repair_evidence")
-        self.verify_link()
+        with self.assertRaisesRegex(ValueError, "does not allow"):
+            self.verify_link()
         report["state"] = "failed"
         rows["candidate"]["paper"]["account"]["comparison_eligible"] = True
         atomic_json(path, report)
         self.close("KR", path, "repair_evidence")
-        self.verify_link()
+        with self.assertRaisesRegex(ValueError, "does not allow"):
+            self.verify_link()
         decision_path = self.prior / "decision.json"
         decision = read_json(decision_path)
         decision.update(decision="retest", candidate_net_return_pct=10)
