@@ -1590,7 +1590,7 @@ def write_comparison(
         "observation_status": "observed_short_sample"
         if all(runtime.book_delivered.values()) and stats.get("checks", {}).get(
             "price_sweep_coverage", True,
-        ) else "inconclusive",
+        ) and complete else "inconclusive",
         "input_files_sha256": hashes,
         "freeze": manifest.get("comparison"),
         "symbol_ids": runtime.ids,
@@ -2029,6 +2029,10 @@ async def _campaign(
             "last_sweep_outcome": "not_started", "replacement_pending": False,
         },
         "connections": 0,
+        "stream_symbols": 0,
+        "rejected_topics": 0,
+        "subscription_rejection_codes": {},
+        "ignored_market_frames": {},
         "acks": [],
         "faults": [],
     }
@@ -2586,11 +2590,12 @@ async def _campaign(
         )
         sweep = stats["price_sweeps"]
         coverage = sweep["successful"] > 0 and not sweep["replacement_pending"]
-        stats.update(state="complete" if coverage else "incomplete",
+        stream_coverage = stats.get("stream_symbols", 0) > 0 and stats.get("market_messages", 0) > 0
+        stats.update(state="complete" if coverage and stream_coverage else "incomplete",
                      at=report_at, ended_at=at, **runtime.status(report_at))
         checks = {
             "price_sweep_coverage": coverage,
-            "stream_observed": stats.get("market_messages", 0) > 0,
+            "stream_observed": stream_coverage,
             "features_observed": runtime.counts[
                 "feature" if slots is not None else "features_valid"
             ]
@@ -2602,7 +2607,7 @@ async def _campaign(
             "queue_p95_under_one_second": latency_summary(runtime.queue_delays).get("p95", math.inf)
             < 1,
             "subscription_replaced": len({tuple(a["symbols"]) for a in stats["acks"]}) >= 2,
-            "protected_subscription_retained": all(
+            "protected_subscription_retained": bool(stats["acks"]) and all(
                 set(a["protected"]) <= set(a["symbols"]) for a in stats["acks"]
             ),
             "cash_not_overreserved": all(

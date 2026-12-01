@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 from papertrade.api import ApiError, MarketClient
@@ -226,6 +227,36 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.client.book.assert_called_once_with("A")
         failure.assert_not_awaited()
 
+    async def test_pending_stream_frame_cannot_refresh_rest_book(self) -> None:
+        self.client.book.return_value = self.book(START)
+        original = (await self.gateway.book("US", "A")).require("A")
+        self.current += timedelta(seconds=5)
+        message = json.dumps({"type": "message", "topic": "orderbook:us:A",
+                              "data": self.book(self.current)})
+        ws = Mock(send=AsyncMock(), recv=AsyncMock(side_effect=[message, asyncio.CancelledError()]))
+        conn = AsyncMock()
+        conn.__aenter__.return_value = ws
+        target = Mock(desired=["A"])
+        target.protected.return_value = set()
+        stats: dict[str, Any] = {"connections": 0, "acks": [], "faults": []}
+        raw = StringIO()
+        with (
+            patch("tools.market_stream.connect_market_stream", return_value=conn),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await receive_market_stream(
+                target, self.gateway, market="US", token="fixture",
+                deadline=asyncio.get_running_loop().time() + 10, started=0, duration=10,
+                adaptive=True, raw=raw, stats=stats, record=Mock(), resync=asyncio.Event(),
+                audit=Mock(), clock=self.current.isoformat,
+            )
+        cached = self.gateway.cached(DataRequest("US", "book", ("A",), max_age=30))
+        self.assertEqual(cached["A"], original)
+        self.assertEqual(stats["ignored_market_frames"], {"before_first_ack": 1})
+        self.assertEqual(stats.get("market_messages", 0), 0)
+        target.publish.assert_not_called()
+        self.assertNotIn("published_sequence", raw.getvalue())
+
     async def test_rest_cannot_replace_newer_stream_source_when_response_arrives_later(self) -> None:
         ws = self.gateway.ingest_book(
             "US", "A", self.book(START), received_time=START.isoformat(),
@@ -416,8 +447,10 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status["price_sweeps"]["successful"], 1)
                 self.assertEqual(status["price_sweeps"]["last_sweep_outcome"], "cutoff")
                 self.assertEqual(status["price_sweeps"]["replacement_pending"], retry)
-                self.assertEqual(status["state"], "incomplete" if retry else "complete")
-                self.assertEqual(comparison["complete"], not retry)
+                self.assertEqual(status["checks"]["price_sweep_coverage"], not retry)
+                self.assertFalse(status["checks"]["stream_observed"])
+                self.assertEqual(status["state"], "incomplete")
+                self.assertFalse(comparison["complete"])
 
     async def test_kr_price_publication_keeps_batch_receipts(self) -> None:
         settings = SimpleNamespace(data={"limits": {}})
@@ -517,15 +550,25 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
         unsubscribed = json.dumps({"type": "message", "topic": "orderbook:us:secret-fixture"})
         bad_book = json.dumps({"type": "message", "topic": "orderbook:us:A", "data": []})
         acknowledgement = json.dumps({
-            "type": "subscriptions", "subscribed": ["trade:us:A", "orderbook:us:A"],
+            "type": "subscriptions", "id": "req-1", "rejected": [], "subscribed": ["trade:us:A", "orderbook:us:A"],
         })
-        invalid_ack = '{"type":"subscriptions","subscribed":[42]}'
-        mismatched_ack = '{"type":"subscriptions","subscribed":["trade:us:A"]}'
+        invalid_ack = '{"type":"subscriptions","id":"req-1","rejected":[],"subscribed":[42]}'
+        mismatched_ack = '{"type":"subscriptions","id":"req-1","rejected":[],"subscribed":["trade:us:A"]}'
         accepted = json.dumps({
             "type": "message", "topic": "orderbook:us:A", "data": self.book(START),
         })
+        denied = json.dumps({
+            "type": "subscriptions", "id": "req-1", "subscribed": ["trade:us:A"],
+            "rejected": [{"target": "orderbook:us:A", "code": "stock-not-found",
+                          "message": "secret-fixture"}],
+        })
         fixtures: list[tuple[tuple[str | bytes, ...], tuple[tuple[str | bytes, str], ...], bool]] = [
             ((malformed,), ((malformed, "invalid_json"),), False),
+            ((accepted, accepted, acknowledgement, accepted, malformed),
+             ((accepted, "before_first_ack"), (malformed, "invalid_json")), True),
+            ((denied, accepted, malformed),
+             ((accepted, "rejected_symbol"), (malformed, "invalid_json")), False),
+            ((denied,), ((denied, "protected_subscription_rejected"),), False),
             (('["secret-fixture"]',), (('["secret-fixture"]', "non_object"),), False),
             ((acknowledgement, '{"type": "secret-fixture"}', accepted, malformed),
              (('{"type": "secret-fixture"}', "unknown_type"), (malformed, "invalid_json")), True),
@@ -550,8 +593,8 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                  False))
         malformed_error = '{"type":"error","error":{"code":"server-shutdown"}}'
         fixtures.append(((malformed_error,), ((malformed_error, "provider_error"),), False))
-        rejection = '{"type":"subscriptions","rejected":["secret-fixture"]}'
-        fixtures.append(((rejection,), ((rejection, "provider_error"),), False))
+        rejection = '{"type":"subscriptions","id":"req-1","subscribed":[],"rejected":["secret-fixture"]}'
+        fixtures.append(((rejection,), ((rejection, "invalid_subscription"),), False))
         for frames, rejected, valid_book_expected in fixtures:
             with (
                 self.subTest(code=rejected[0][1]),
@@ -563,26 +606,35 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 patch("tools.run_async_live_validation.read_spec", return_value=b"{}"),
                 patch("tools.run_async_live_validation.now", return_value=START.isoformat()),
                 patch.object(Runtime, "consume", new=select),
+                patch.object(Runtime, "protected", return_value={"A"} if frames == (denied,) else set()),
             ):
                 connect.reset_mock()
                 ws.send.reset_mock()
                 ws.recv = AsyncMock(side_effect=frames)
                 output = Path(directory) / "run"
                 with self.assertRaisesRegex(SystemExit, "Live validation failed"):
-                    await campaign(output, 30, 100)
+                    await campaign(output, 30, 100, profile="broker-constrained")
                 connect.assert_called_once()
                 self.assertEqual(ws.recv.await_count, len(frames))
                 self.assertEqual(ws.send.await_count, 2)
                 subscription, ping = (call.args[0] for call in ws.send.await_args_list)
                 self.assertEqual(json.loads(subscription), [
+                    {"id": "req-1"},
                     {"type": "trade:us", "codes": ["A"]},
                     {"type": "orderbook:us", "codes": ["A"]},
                 ])
                 self.assertEqual(ping, "PING")
                 status = json.loads((output / "status.json").read_text())
                 self.assertEqual(status["connections"], 1)
-                self.assertEqual(len(status["acks"]), int(acknowledgement in frames))
-                if rejected[0][1] in ("auth-revoked", "provider_error"):
+                self.assertEqual(len(status["acks"]), int(acknowledgement in frames or denied in frames))
+                if denied in frames:
+                    comparison = json.loads((output / "comparison.json").read_text())
+                    for evidence in (status, comparison):
+                        self.assertEqual(evidence["subscription_rejection_codes"], {"stock-not-found": 1})
+                        self.assertEqual(evidence["rejected_topics"], 1)
+                        self.assertEqual(evidence["stream_symbols"], 0)
+                    self.assertFalse(comparison["complete"])
+                if rejected[0][1] in ("auth-revoked", "provider_error", "protected_subscription_rejected"):
                     self.assertEqual(status["api_code"], rejected[0][1])
                     self.assertFalse(retryable_exit({"returncode": 1}, status))
                     if rejected[0][1] == "auth-revoked":
@@ -634,7 +686,10 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 raw = Mock(wraps=StringIO())
                 record = Mock()
                 audit = Mock()
-                ws = Mock(send=AsyncMock(), recv=AsyncMock(return_value=wire))
+                ack = json.dumps({"type": "subscriptions", "id": "req-1", "rejected": [],
+                                  "subscribed": ["trade:us:A", "orderbook:us:A"]})
+                target.protected.return_value = set()
+                ws = Mock(send=AsyncMock(), recv=AsyncMock(side_effect=[ack, wire]))
                 connection = AsyncMock()
                 connection.__aenter__.return_value = ws
                 local_operation = {
@@ -652,7 +707,7 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                             target, gateway, market="US", token="fixture-token",
                             deadline=asyncio.get_running_loop().time() + 10,
                             started=asyncio.get_running_loop().time(), duration=10,
-                            adaptive=True, raw=raw, stats={"connections": 0}, record=record,
+                            adaptive=True, raw=raw, stats={"connections": 0, "acks": []}, record=record,
                             resync=asyncio.Event(), audit=audit, clock=START.isoformat,
                         ),
                         timeout=1,
@@ -660,5 +715,5 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(raised.exception, error)
                 connect.assert_called_once()
                 connection.__aexit__.assert_awaited_once()
-                record.assert_called_once_with("connected", connection=1)
+                self.assertEqual(record.call_count, 2)
                 audit.report_exception.assert_not_called()
