@@ -6,12 +6,6 @@ with the actual launcher, checkout, runtime, and state. Run
 paired-review smoke check. Use `python3.12 -m unittest discover -s tests` for full regression
 with the WebSocket dependency installed.
 
-Run `python3.12 -m unittest discover -s toss_tests` for Toss Trading Lab. Its
-`apps/toss-trading-lab/pyproject.toml` defines a separate distribution. From that directory or an
-unpacked Toss source distribution, run `python3.12 -m unittest discover -s tests`. The files
-linked into `tosslab/` from `papertrade/research/` are shared source. Verify both applications
-after changing those files.
-
 ## Project direction
 
 Papertrade Lab is the validation precursor to Autotrade Lab, whose final goal is real-money
