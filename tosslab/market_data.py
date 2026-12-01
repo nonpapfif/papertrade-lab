@@ -77,6 +77,14 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def _bounded_body(response: Any, too_large: Exception) -> bytes:
+    limit = 8 * 1024 * 1024
+    body = response.read(limit + 1)
+    if len(body) > limit:
+        raise too_large
+    return body
+
+
 def _https_get(path: str, params: Params, token: str, timeout: float) -> HttpResponse:
     if path not in _ENDPOINTS:
         raise MarketDataError("Toss endpoint is outside the market data allowlist")
@@ -88,10 +96,7 @@ def _https_get(path: str, params: Params, token: str, timeout: float) -> HttpRes
     try:
         with opener.open(request, timeout=timeout) as response:
             headers = dict(response.headers.items())
-            limit = 8 * 1024 * 1024
-            body = response.read(limit + 1)
-            if len(body) > limit:
-                raise MarketDataError("Toss market data response is too large")
+            body = _bounded_body(response, MarketDataError("Toss market data response is too large"))
             return HttpResponse(response.status, headers, json.loads(body))
     except HTTPError as exc:
         with exc:

@@ -649,6 +649,21 @@ class RuntimeAudit:
             loop = None
         previous_async = loop.get_exception_handler() if loop is not None else None
 
+        def diagnostic(
+            code: str,
+            context: Mapping[str, object] | None = None,
+            *,
+            error: BaseException | None = None,
+            severity: IncidentSeverity = "error",
+        ) -> None:
+            if error is not None:
+                self.report_exception(component, code, error, context, severity=severity)
+                return
+            try:
+                self.record(component, code, context, severity=severity)
+            except RuntimeAuditError:
+                pass
+
         def warn(
             message: Warning | str,
             category: type[Warning] | None = None,
@@ -703,9 +718,9 @@ class RuntimeAudit:
             except Warning as error:
                 audited_scope = scope if os.getpid() == pid and warnings.warn is warn else None
                 if audited_scope is not None:
-                    self.report_exception(
-                        component, "python_warning", error,
-                        _diagnostic_context(type(error).__name__, filename, lineno),
+                    diagnostic(
+                        "python_warning", _diagnostic_context(type(error).__name__, filename, lineno),
+                        error=error,
                     )
                 raise
 
@@ -724,9 +739,9 @@ class RuntimeAudit:
                     scope if os.getpid() == pid and warnings.warn_explicit is warn_explicit else None
                 )
                 if audited_scope is not None:
-                    self.report_exception(
-                        component, "python_warning", error,
-                        _diagnostic_context(type(error).__name__, filename, lineno),
+                    diagnostic(
+                        "python_warning", _diagnostic_context(type(error).__name__, filename, lineno),
+                        error=error,
                     )
                 raise
 
@@ -739,15 +754,10 @@ class RuntimeAudit:
             line: str | None = None,
         ) -> None:
             if os.getpid() == pid and warnings.showwarning is warning:
-                try:
-                    self.record(
-                        component,
-                        "python_warning",
-                        _diagnostic_context(category.__name__, filename, lineno),
-                        severity="warning",
-                    )
-                except RuntimeAuditError:
-                    pass
+                diagnostic(
+                    "python_warning", _diagnostic_context(category.__name__, filename, lineno),
+                    severity="warning",
+                )
             with _forward_diagnostic():
                 previous_warning(message, category, filename, lineno, file, line)
 
@@ -765,14 +775,10 @@ class RuntimeAudit:
         def task_failed(active: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
             if os.getpid() == pid and active.get_exception_handler() is task_failed:
                 error = context.get("exception")
-                if isinstance(error, BaseException):
-                    if not isinstance(error, asyncio.CancelledError):
-                        self.report_exception(component, "async_unhandled", error)
-                else:
-                    try:
-                        self.record(component, "async_unhandled")
-                    except RuntimeAuditError:
-                        pass
+                if not isinstance(error, asyncio.CancelledError):
+                    diagnostic(
+                        "async_unhandled", error=error if isinstance(error, BaseException) else None,
+                    )
             with _forward_diagnostic():
                 if previous_async is None:
                     active.default_exception_handler(context)
@@ -792,24 +798,7 @@ class RuntimeAudit:
                 )
                 error = record.exc_info[1] if record.exc_info is not None else None
                 context = _diagnostic_context(record.name, record.pathname, record.lineno)
-                if error is not None:
-                    self.report_exception(
-                        component,
-                        "logging_diagnostic",
-                        error,
-                        context,
-                        severity=severity,
-                    )
-                else:
-                    try:
-                        self.record(
-                            component,
-                            "logging_diagnostic",
-                            context,
-                            severity=severity,
-                        )
-                    except RuntimeAuditError:
-                        pass
+                diagnostic("logging_diagnostic", context, error=error, severity=severity)
             return record
 
         logging.setLogRecordFactory(log_record)

@@ -22,7 +22,14 @@ from papertrade.clock import utc_iso as now
 from papertrade.core import SafetyError, Settings
 from papertrade.jsonio import private_json
 from tools.async_layered_paper import AsyncLayeredPaper
-from tools.layered_paper import FAMILIES, Feature, assign, eligible_stock, feature_from_bars
+from tools.layered_paper import (
+    FAMILIES,
+    Feature,
+    assign,
+    eligible_stock,
+    feature_from_bars,
+    midpoint_changes,
+)
 from tools.probe_toss_websocket import ROOT, CachedTokenClient
 
 SOURCES = (
@@ -122,16 +129,7 @@ async def replay_case(
         book = latest[symbol]
         if not 0 <= tick - parse(book["timestamp"]) <= 60:
             return None
-        price = (
-            min(float(r["price"]) for r in book["asks"])
-            + max(float(r["price"]) for r in book["bids"])
-        ) / 2
-        return replace(
-            f,
-            price=price,
-            r5=price / (f.price / (1 + f.r5)) - 1,
-            r15=price / (f.price / (1 + f.r15)) - 1,
-        )
+        return replace(f, **midpoint_changes(f, book))
 
     try:
         for tick, symbol, index, row in events:

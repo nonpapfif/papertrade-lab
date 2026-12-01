@@ -42,6 +42,7 @@ from tools.layered_paper import (
     assign,
     eligible_stock,
     feature_from_bars,
+    midpoint_changes,
 )
 from tools.live_execution import DEFAULT_FEES, KR_FEES
 from tools.live_feed import MAX_AGE_SECONDS, LiveFeed
@@ -434,16 +435,7 @@ class Runtime:
             return None
         if self.constrained:
             return feature
-        price = (
-            min(float(r["price"]) for r in book["asks"])
-            + max(float(r["price"]) for r in book["bids"])
-        ) / 2
-        return replace(
-            feature,
-            price=price,
-            r5=price / (feature.price / (1 + feature.r5)) - 1,
-            r15=price / (feature.price / (1 + feature.r15)) - 1,
-        )
+        return replace(feature, **midpoint_changes(feature, book))
 
     def _record_delivery(self, name: str, observation: bytes) -> None:
         self.delivered[name] += 1
@@ -922,9 +914,7 @@ class Runtime:
             feature_cut=feature_cut if self.concurrent_accounts else None,
         )
         if recorded is not None:
-            self.reviewed_fills = recorded["reviewed_fills"]
-            self.reviewed_families = set(recorded["reviewed_families"])
-            self.allocation_blocked = recorded["allocation_blocked"]
+            self._restore_review_progress(recorded)
         book_delivered = self.book_delivered["incumbent"] > book_count
         output: dict[str, Any] = {
             "progress": (
@@ -1149,16 +1139,7 @@ class Runtime:
             self.books[symbol] = book
             f = self.features.get(symbol)
             if f is not None and not self.constrained:
-                price = (
-                    min(float(r["price"]) for r in book["asks"])
-                    + max(float(r["price"]) for r in book["bids"])
-                ) / 2
-                f = replace(
-                    f,
-                    price=price,
-                    r5=price / (f.price / (1 + f.r5)) - 1,
-                    r15=price / (f.price / (1 + f.r15)) - 1,
-                )
+                f = replace(f, **midpoint_changes(f, book))
             use_prepared = paired or self.constrained
             prepared = {s: self._feature_at(s, at) for s in self.candidates} if use_prepared else {}
             if use_prepared:
@@ -1411,9 +1392,7 @@ class Runtime:
                     )
                 ):
                     raise JournalError("Journal replay diverged from committed account results")
-                self.reviewed_fills = saved["reviewed_fills"]
-                self.reviewed_families = set(saved["reviewed_families"])
-                self.allocation_blocked = saved["allocation_blocked"]
+                self._restore_review_progress(saved)
                 self._acknowledge_cut(entry["sequence"], durable=True)
         except BaseException:
             self.abort_accounts()
@@ -1421,6 +1400,11 @@ class Runtime:
         finally:
             self.record = original_record
         self.journal = journal
+
+    def _restore_review_progress(self, saved: dict[str, Any]) -> None:
+        self.reviewed_fills = saved["reviewed_fills"]
+        self.reviewed_families = set(saved["reviewed_families"])
+        self.allocation_blocked = saved["allocation_blocked"]
 
     async def _advance_marker(self, entry: dict[str, Any]) -> None:
         at = self.processing_clock.stamp(entry, entry["at"], self.record)
@@ -1455,6 +1439,22 @@ class Runtime:
             )
         self.record(kind, sequence=self.sequence, previous_at=last, at=at)
 
+    def _configuration_matches(
+        self, account: AsyncLayeredPaper, name: str, *, include_entry: bool = True,
+    ) -> bool:
+        frozen = self.configurations[name]
+        entries_match = not include_entry or (
+            account.policy == frozen["policy"]
+            and account.selection == frozen["selection"]
+            and account.allocation == frozen["allocation"]
+        )
+        return (
+            entries_match
+            and account.delay == frozen["delay_seconds"]
+            and account.book.initial_equity == frozen["capital"]
+            and account.context.schedule == frozen["fee_schedule"]
+        )
+
     def status(self, at: str | None = None) -> dict[str, Any]:
         result = {
             "counts": dict(self.counts),
@@ -1477,12 +1477,7 @@ class Runtime:
                 and len(set(self.delivered.values())) == 1
                 and len({h.hexdigest() for h in self.delivery_hashes.values()}) == 1,
                 "configuration_unchanged": all(
-                    account.policy == self.configurations[name]["policy"]
-                    and account.selection == self.configurations[name]["selection"]
-                    and account.allocation == self.configurations[name]["allocation"]
-                    and account.delay == self.configurations[name]["delay_seconds"]
-                    and account.book.initial_equity == self.configurations[name]["capital"]
-                    and account.context.schedule == self.configurations[name]["fee_schedule"]
+                    self._configuration_matches(account, name)
                     for name, account in self.accounts.items()
                 ),
                 "accounts": {
@@ -1506,9 +1501,7 @@ class Runtime:
                 "policy_history": self.policy_history,
                 "position_policy_versions": candidate.owner_policy_versions.copy(),
                 "execution_contract_preserved": all(
-                    account.delay == self.configurations[name]["delay_seconds"]
-                    and account.book.initial_equity == self.configurations[name]["capital"]
-                    and account.context.schedule == self.configurations[name]["fee_schedule"]
+                    self._configuration_matches(account, name, include_entry=False)
                     for name, account in self.accounts.items()
                 )
                 and all(
@@ -1542,16 +1535,7 @@ def write_comparison(
     runtime_status = runtime.status(stats.get("at") or stats.get("ended_at"))
     comparison = runtime_status.get("comparison", {})
     if len(runtime.accounts) == 1:
-        account = runtime.account
-        frozen = runtime.configurations["incumbent"]
-        configuration_unchanged = (
-            account.policy == frozen["policy"]
-            and account.selection == frozen["selection"]
-            and account.allocation == frozen["allocation"]
-            and account.delay == frozen["delay_seconds"]
-            and account.book.initial_equity == frozen["capital"]
-            and account.context.schedule == frozen["fee_schedule"]
-        )
+        configuration_unchanged = runtime._configuration_matches(runtime.account, "incumbent")
     else:
         configuration_unchanged = comparison.get("configuration_unchanged", False)
     freeze_matches = (
@@ -1849,31 +1833,22 @@ async def campaign(
         raise ValueError("A repair requires an existing shared-slot journal")
     if resume and journal_path is None:
         raise ValueError("Recovery requires an existing journal")
-    if journal_path is None:
-        await _campaign(
-            output,
-            duration,
-            capital,
-            candidate_policy=candidate_policy,
-            profile=profile,
-            adaptive=adaptive,
-            end_epoch=end_epoch,
-            market=market,
-        )
-        return
-    if not adaptive or profile != "broker-constrained" or end_epoch is None:
-        raise ValueError("Recovery journals require the constrained adaptive profile")
-    if not math.isfinite(end_epoch) or time.time() >= end_epoch:
-        raise ValueError("Campaign cutoff reached before journal open")
-    os.umask(0o077)
-    journal_path.parent.mkdir(parents=True, exist_ok=True)
-    identity = journal_identity(
-        capital, end_epoch, market, slot_control=slot_control, campaign_seeds=campaign_seeds
-    )
+
     with ExitStack() as contexts:
-        journal = contexts.enter_context(
-            AdaptiveJournal.open(journal_path, identity, resume=resume, repair_anchor=repair_anchor)
-        )
+        journal = None
+        if journal_path is not None:
+            if not adaptive or profile != "broker-constrained" or end_epoch is None:
+                raise ValueError("Recovery journals require the constrained adaptive profile")
+            if not math.isfinite(end_epoch) or time.time() >= end_epoch:
+                raise ValueError("Campaign cutoff reached before journal open")
+            os.umask(0o077)
+            journal_path.parent.mkdir(parents=True, exist_ok=True)
+            identity = journal_identity(
+                capital, end_epoch, market, slot_control=slot_control, campaign_seeds=campaign_seeds,
+            )
+            journal = contexts.enter_context(
+                AdaptiveJournal.open(journal_path, identity, resume=resume, repair_anchor=repair_anchor)
+            )
         control = contexts.enter_context(SlotControl.open(slot_control)) if slot_control else None
         await _campaign(
             output,
@@ -1885,7 +1860,7 @@ async def campaign(
             end_epoch=end_epoch,
             journal=journal,
             control=control,
-            resume=resume,
+            resume=resume if journal is not None else False,
             market=market,
             campaign_seeds=campaign_seeds,
             research_protection=research_protection,
@@ -1995,25 +1970,25 @@ async def _campaign(
             await slots.load_predecessors(make_runtime)
             if resume:
                 await slots.restore()
-                stats["recovered_from"] = slots.journal.evidence()
-                recovered_at = now()
-                if end_epoch is None or seconds(recovered_at) >= end_epoch:
-                    raise CampaignCutoff("Campaign cutoff reached during replay")
-                await slots.marker("recovery_gap", recovered_at)
         elif journal is not None:
             assert isinstance(runtime, Runtime)
             if resume:
                 await runtime.restore(journal)
                 if journal.evidence()["records"] == 0:
                     journal.append({"kind": "initial", "fx_at": runtime.fx[1]})
-                stats["recovered_from"] = journal.evidence()
-                recovered_at = now()
-                if end_epoch is None or seconds(recovered_at) >= end_epoch:
-                    raise CampaignCutoff("Campaign cutoff reached during replay")
-                await runtime.mark_advance("recovery_gap", recovered_at)
             else:
                 runtime.journal = journal
                 journal.append({"kind": "initial", "fx_at": runtime.fx[1]})
+        if resume and journal is not None:
+            stats["recovered_from"] = journal.evidence()
+            recovered_at = now()
+            if end_epoch is None or seconds(recovered_at) >= end_epoch:
+                raise CampaignCutoff("Campaign cutoff reached during replay")
+            if slots is not None:
+                await slots.marker("recovery_gap", recovered_at)
+            else:
+                assert isinstance(runtime, Runtime)
+                await runtime.mark_advance("recovery_gap", recovered_at)
         settings = Settings.load(ROOT)
         if journal is not None and (
             end_epoch is None

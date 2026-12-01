@@ -19,7 +19,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
 from papertrade.api import NoRedirect
@@ -66,6 +66,21 @@ CREATE TABLE IF NOT EXISTS extractions (
 
 
 def source_plan() -> list[dict[str, str]]:
+    bls_releases = (
+        ("jobs", "empsit", "02"),
+        ("cpi", "cpi", "14"),
+        ("ppi", "ppi", "15"),
+        ("imports", "ximpim", "16"),
+        ("eci", "eci", "30"),
+    )
+    bea_releases = (
+        ("gdp", "gdp-advance-estimate-3rd-quarter-2026"),
+        ("pce", "personal-income-and-outlays-september-2026"),
+    )
+    bok_release = (
+        "https://www.bok.or.kr/eng/bbs/E0000634/view.do?"
+        "depth=400423&menuNo=400423&nttId={notice}&programType=newsDataEng&relate=Y"
+    )
     base = [
         (
             "fed-calendar",
@@ -92,48 +107,22 @@ def source_plan() -> list[dict[str, str]]:
             "https://www.federalreserve.gov/monetarypolicy/fomcminutes20260916.htm",
         ),
         ("bls-calendar", "economic_calendar", "", "https://www.bls.gov/schedule/2026/10_sched.htm"),
-        (
-            "bls-jobs",
-            "economic_release",
-            "2026-10-02",
-            "https://www.bls.gov/news.release/archives/empsit_10022026.htm",
-        ),
-        (
-            "bls-cpi",
-            "economic_release",
-            "2026-10-14",
-            "https://www.bls.gov/news.release/archives/cpi_10142026.htm",
-        ),
-        (
-            "bls-ppi",
-            "economic_release",
-            "2026-10-15",
-            "https://www.bls.gov/news.release/archives/ppi_10152026.htm",
-        ),
-        (
-            "bls-imports",
-            "economic_release",
-            "2026-10-16",
-            "https://www.bls.gov/news.release/archives/ximpim_10162026.htm",
-        ),
-        (
-            "bls-eci",
-            "economic_release",
-            "2026-10-30",
-            "https://www.bls.gov/news.release/archives/eci_10302026.htm",
+        *(
+            (
+                f"bls-{key}",
+                "economic_release",
+                f"2026-10-{day}",
+                f"https://www.bls.gov/news.release/archives/{slug}_10{day}2026.htm",
+            )
+            for key, slug, day in bls_releases
         ),
         ("bea-archive", "economic_release_index", "", "https://www.bea.gov/news/archive"),
-        (
-            "bea-gdp",
-            "economic_release",
-            "2026-10-29",
-            "https://www.bea.gov/news/2026/gdp-advance-estimate-3rd-quarter-2026",
-        ),
-        (
-            "bea-pce",
-            "economic_release",
-            "2026-10-29",
-            "https://www.bea.gov/news/2026/personal-income-and-outlays-september-2026",
+        *(
+            (
+                f"bea-{key}", "economic_release", "2026-10-29",
+                f"https://www.bea.gov/news/2026/{slug}",
+            )
+            for key, slug in bea_releases
         ),
         (
             "bok-policy",
@@ -141,24 +130,8 @@ def source_plan() -> list[dict[str, str]]:
             "2026-10-22",
             "https://www.bok.or.kr/portal/main/contents.do?menuNo=200755",
         ),
-        (
-            "bok-decision",
-            "policy_statement",
-            "2026-10-22",
-            (
-                "https://www.bok.or.kr/eng/bbs/E0000634/view.do?"
-                "depth=400423&menuNo=400423&nttId=11065825&programType=newsDataEng&relate=Y"
-            ),
-        ),
-        (
-            "bok-gdp",
-            "economic_release",
-            "2026-10-27",
-            (
-                "https://www.bok.or.kr/eng/bbs/E0000634/view.do?"
-                "depth=400423&menuNo=400423&nttId=11065943&programType=newsDataEng&relate=Y"
-            ),
-        ),
+        ("bok-decision", "policy_statement", "2026-10-22", bok_release.format(notice="11065825")),
+        ("bok-gdp", "economic_release", "2026-10-27", bok_release.format(notice="11065943")),
     ]
     result = [
         {"id": key, "kind": kind, "calendar_date": day, "url": url} for key, kind, day, url in base
@@ -274,23 +247,201 @@ def release_time(key: str, day: str, text: str) -> str | None:
     )
 
 
+class _ReleaseField(NamedTuple):
+    metric: str
+    pattern: str
+    unit: str = "percent"
+    period: str = "2026-09"
+    role: str = "actual"
+    group: int = 1
+
+
+_NUMBER = r"([+-]?[\d,]+(?:\.\d+)?)"
+_PAYROLL_REVISION = (
+    r"(?:change in total nonfarm payroll employment for |change for ){month}"
+    rf" was revised .*?from {_NUMBER} to {_NUMBER}"
+)
+_PAYROLL_REVISION_ROLES = ("previous_before_revision", "previous_revised_in_release")
+_RELEASE_FIELDS = {
+    "fed-decision": (
+        _ReleaseField(
+            "votes_for", rf"{_NUMBER}\s*[-\u2013\u2014]\s*\d+ vote", "count", "2026-10-28"
+        ),
+        _ReleaseField(
+            "votes_against", rf"\d+\s*[-\u2013\u2014]\s*{_NUMBER} vote", "count", "2026-10-28"
+        ),
+    ),
+    "bok-decision": (
+        _ReleaseField(
+            "base_rate", rf"leave the Base Rate unchanged at {_NUMBER}%", period="2026-10-22"
+        ),
+    ),
+    "bok-gdp": (
+        _ReleaseField(
+            "real_gdp_qoq",
+            rf"Real gross domestic product .*?increased by {_NUMBER} percent "
+            r"in the third quarter of 2026",
+            period="2026-Q3",
+        ),
+        _ReleaseField(
+            "real_gdp_yoy",
+            rf"Real gross domestic product .*?year-on-year terms it increased by {_NUMBER} percent",
+            period="2026-Q3",
+        ),
+    ),
+    "bea-gdp": (
+        _ReleaseField(
+            "real_gdp_qoq_annualized",
+            r"Real gross domestic product \(GDP\) increased at an "
+            rf"annual rate of {_NUMBER} percent",
+            period="2026-Q3",
+        ),
+        _ReleaseField(
+            "real_gdp_qoq_annualized",
+            rf"In the second quarter, real GDP increased {_NUMBER} percent",
+            period="2026-Q2",
+            role="previous_as_reported",
+        ),
+        *(
+            _ReleaseField(
+                metric, rf"{re.escape(label)} increased {_NUMBER} percent", period="2026-Q3"
+            )
+            for metric, label in (
+                ("purchases_price_qoq_annualized", "price index for gross domestic purchases"),
+                ("pce_price_qoq_annualized", "personal consumption expenditures (PCE) price index"),
+                ("core_pce_price_qoq_annualized", "PCE price index, excluding food and energy"),
+            )
+        ),
+    ),
+    "bea-pce": (
+        _ReleaseField(
+            "pce_price_mom",
+            r"From the preceding month, the PCE price index for September "
+            rf"increased {_NUMBER} percent",
+        ),
+        _ReleaseField(
+            "core_pce_price_mom",
+            rf"Excluding food and energy, the PCE price index increased {_NUMBER} percent\.",
+        ),
+        _ReleaseField(
+            "pce_price_yoy",
+            r"From the same month one year ago, the PCE price index for "
+            rf"September increased {_NUMBER} percent",
+        ),
+        _ReleaseField(
+            "core_pce_price_yoy",
+            r"Excluding food and energy, the PCE price index increased "
+            rf"{_NUMBER} percent from one year ago",
+        ),
+        _ReleaseField(
+            "personal_income_mom",
+            rf"Personal income increased \$[\d,.]+ billion \({_NUMBER} percent at a monthly rate\)",
+        ),
+        _ReleaseField("personal_saving_rate", rf"personal saving rate.*?was {_NUMBER} percent"),
+    ),
+    "bls-jobs": (
+        _ReleaseField(
+            "nonfarm_payroll_change", rf"nonfarm payroll employment \({_NUMBER}\)", "persons"
+        ),
+        _ReleaseField("unemployment_rate", rf"unemployment rate \({_NUMBER} percent\)"),
+        _ReleaseField(
+            "hourly_earnings_level", rf"average hourly earnings for all employees.*?to \${_NUMBER}",
+            "USD_per_hour",
+        ),
+        _ReleaseField(
+            "hourly_earnings_yoy",
+            r"Over the past 12 months, average hourly earnings have "
+            rf"increased by {_NUMBER} percent",
+        ),
+        *(
+            _ReleaseField(
+                "nonfarm_payroll_change_" + period,
+                _PAYROLL_REVISION.format(month=month),
+                "persons",
+                period,
+                role,
+                group,
+            )
+            for period, month in (("2026-07", "July"), ("2026-08", "August"))
+            for group, role in enumerate(_PAYROLL_REVISION_ROLES, 1)
+        ),
+    ),
+    "bls-cpi": (
+        _ReleaseField(
+            "cpi_mom_sa",
+            r"Consumer Price Index for All Urban Consumers \(CPI-U\) increased "
+            rf"{_NUMBER} percent on a seasonally adjusted basis",
+        ),
+        _ReleaseField(
+            "cpi_mom_sa", rf"September after rising {_NUMBER} percent in August",
+            period="2026-08", role="previous_as_reported",
+        ),
+        _ReleaseField(
+            "cpi_yoy_nsa",
+            rf"Over the last 12 months, the all items index increased {_NUMBER} percent "
+            r"before seasonal adjustment",
+        ),
+        _ReleaseField(
+            "core_cpi_mom_sa",
+            rf"index for all items less food and energy rose {_NUMBER} percent in September",
+        ),
+        _ReleaseField(
+            "core_cpi_yoy_nsa",
+            rf"all items less food and energy index rose {_NUMBER} percent over the year",
+        ),
+    ),
+    "bls-eci": tuple(
+        _ReleaseField(
+            metric,
+            rf"Compensation costs for civilian workers increased {_NUMBER} percent, {adjustment}",
+            period="2026-Q3",
+        )
+        for metric, adjustment in (
+            ("eci_compensation_qoq_sa", "seasonally adjusted"),
+            ("eci_compensation_yoy_nsa", "not seasonally adjusted"),
+        )
+    ),
+    "bls-ppi": (
+        _ReleaseField(
+            "ppi_final_demand_mom_sa",
+            rf"Producer Price Index for final demand increased {_NUMBER} percent "
+            r"in September, seasonally adjusted",
+        ),
+        _ReleaseField(
+            "ppi_final_demand_yoy_nsa",
+            rf"index for final demand climbed {_NUMBER} percent "
+            r"for the 12 months ended in September",
+        ),
+        _ReleaseField(
+            "ppi_ex_food_energy_trade_mom_sa",
+            r"Prices for final demand less foods, energy, "
+            rf"and trade services moved up {_NUMBER} percent in September",
+        ),
+        _ReleaseField(
+            "ppi_ex_food_energy_trade_yoy_nsa",
+            r"For the 12 months ended in September, the "
+            r"index for final demand less foods, energy, and trade services rose "
+            rf"{_NUMBER} percent",
+        ),
+    ),
+    "bls-imports": (
+        _ReleaseField(
+            "import_prices_mom_nsa", rf"U.S. import prices increased {_NUMBER} percent in September"
+        ),
+        _ReleaseField(
+            "export_prices_mom_nsa",
+            rf"Prices for U.S. exports increased {_NUMBER} percent in September",
+        ),
+    ),
+}
+
+
+type _NumericResult = tuple[str, str, float | None, str, str | None, str]
+
+
 def macro_results(key: str, text: str) -> list[tuple[str, str, float | None, str, str, str]]:
-    """Extract fixed October-release fields, never sentiment or narrative features."""
+    """Extract exact release fields, never sentiment or narrative features."""
     result: list[tuple[str, str, float | None, str, str, str]] = []
-
-    def field(
-        metric: str,
-        pattern: str,
-        unit: str = "percent",
-        period: str = "2026-09",
-        role: str = "actual",
-        group: int = 1,
-    ) -> None:
-        match = re.search(pattern, text, re.IGNORECASE)
-        value = number(match.group(group)) if match else None
-        result.append((metric, role, value, unit, period, pattern))
-
-    n = r"([+-]?[\d,]+(?:\.\d+)?)"
     if key == "fed-decision":
         match = re.search(
             r"target range for the federal funds rate at ([\d./-]+) to "
@@ -301,175 +452,10 @@ def macro_results(key: str, text: str) -> list[tuple[str, str, float | None, str
         for index, metric in enumerate(("fed_funds_lower", "fed_funds_upper"), 1):
             value = rate_number(match.group(index)) if match else None
             result.append((metric, "actual", value, "percent", "2026-10-28", "target range"))
-        field("votes_for", n + r"\s*[-\u2013\u2014]\s*\d+ vote", "count", "2026-10-28")
-        field("votes_against", r"\d+\s*[-\u2013\u2014]\s*" + n + r" vote", "count", "2026-10-28")
-    elif key == "bok-decision":
-        field("base_rate", r"leave the Base Rate unchanged at " + n + "%", period="2026-10-22")
-    elif key == "bok-gdp":
-        field(
-            "real_gdp_qoq",
-            r"Real gross domestic product .*?increased by "
-            + n
-            + r" percent in the third quarter of 2026",
-            period="2026-Q3",
-        )
-        field(
-            "real_gdp_yoy",
-            r"Real gross domestic product .*?year-on-year terms it increased by " + n + r" percent",
-            period="2026-Q3",
-        )
-    elif key == "bea-gdp":
-        field(
-            "real_gdp_qoq_annualized",
-            r"Real gross domestic product \(GDP\) increased at an "
-            r"annual rate of " + n + r" percent",
-            period="2026-Q3",
-        )
-        field(
-            "real_gdp_qoq_annualized",
-            r"In the second quarter, real GDP increased " + n + r" percent",
-            period="2026-Q2",
-            role="previous_as_reported",
-        )
-        for metric, label in (
-            ("purchases_price_qoq_annualized", "price index for gross domestic purchases"),
-            ("pce_price_qoq_annualized", "personal consumption expenditures (PCE) price index"),
-            ("core_pce_price_qoq_annualized", "PCE price index, excluding food and energy"),
-        ):
-            field(metric, re.escape(label) + r" increased " + n + r" percent", period="2026-Q3")
-    elif key == "bea-pce":
-        field(
-            "pce_price_mom",
-            r"From the preceding month, the PCE price index for September "
-            r"increased " + n + r" percent",
-        )
-        field(
-            "core_pce_price_mom",
-            r"Excluding food and energy, the PCE price index increased " + n + r" percent\.",
-        )
-        field(
-            "pce_price_yoy",
-            r"From the same month one year ago, the PCE price index for "
-            r"September increased " + n + r" percent",
-        )
-        field(
-            "core_pce_price_yoy",
-            r"Excluding food and energy, the PCE price index increased "
-            + n
-            + r" percent from one year ago",
-        )
-        field(
-            "personal_income_mom",
-            r"Personal income increased \$[\d,.]+ billion \(" + n + r" percent at a monthly rate\)",
-        )
-        field("personal_saving_rate", r"personal saving rate.*?was " + n + r" percent")
-    elif key == "bls-jobs":
-        field("nonfarm_payroll_change", r"nonfarm payroll employment \(" + n + r"\)", "persons")
-        field("unemployment_rate", r"unemployment rate \(" + n + r" percent\)")
-        field(
-            "hourly_earnings_level",
-            r"average hourly earnings for all employees.*?to \$" + n,
-            "USD_per_hour",
-        )
-        field(
-            "hourly_earnings_yoy",
-            r"Over the past 12 months, average hourly earnings have "
-            r"increased by " + n + r" percent",
-        )
-        for period, month in (("2026-07", "July"), ("2026-08", "August")):
-            pattern = r"(?:change in total nonfarm payroll employment for |change for )" + month
-            pattern += r" was revised .*?from " + n + r" to " + n
-            field(
-                "nonfarm_payroll_change_" + period,
-                pattern,
-                "persons",
-                period,
-                "previous_before_revision",
-                1,
-            )
-            field(
-                "nonfarm_payroll_change_" + period,
-                pattern,
-                "persons",
-                period,
-                "previous_revised_in_release",
-                2,
-            )
-    elif key == "bls-cpi":
-        field(
-            "cpi_mom_sa",
-            r"Consumer Price Index for All Urban Consumers \(CPI-U\) increased "
-            + n
-            + r" percent on a seasonally adjusted basis",
-        )
-        field(
-            "cpi_mom_sa",
-            r"September after rising " + n + r" percent in August",
-            period="2026-08",
-            role="previous_as_reported",
-        )
-        field(
-            "cpi_yoy_nsa",
-            r"Over the last 12 months, the all items index increased "
-            + n
-            + r" percent before seasonal adjustment",
-        )
-        field(
-            "core_cpi_mom_sa",
-            r"index for all items less food and energy rose " + n + r" percent in September",
-        )
-        field(
-            "core_cpi_yoy_nsa",
-            r"all items less food and energy index rose " + n + r" percent over the year",
-        )
-    elif key == "bls-eci":
-        field(
-            "eci_compensation_qoq_sa",
-            r"Compensation costs for civilian workers increased "
-            + n
-            + r" percent, seasonally adjusted",
-            period="2026-Q3",
-        )
-        field(
-            "eci_compensation_yoy_nsa",
-            r"Compensation costs for civilian workers increased "
-            + n
-            + r" percent, not seasonally adjusted",
-            period="2026-Q3",
-        )
-    elif key == "bls-ppi":
-        field(
-            "ppi_final_demand_mom_sa",
-            r"Producer Price Index for final demand increased "
-            + n
-            + r" percent in September, seasonally adjusted",
-        )
-        field(
-            "ppi_final_demand_yoy_nsa",
-            r"index for final demand climbed "
-            + n
-            + r" percent for the 12 months ended in September",
-        )
-        field(
-            "ppi_ex_food_energy_trade_mom_sa",
-            r"Prices for final demand less foods, energy, "
-            r"and trade services moved up " + n + r" percent in September",
-        )
-        field(
-            "ppi_ex_food_energy_trade_yoy_nsa",
-            r"For the 12 months ended in September, the "
-            r"index for final demand less foods, energy, and trade services rose "
-            + n
-            + r" percent",
-        )
-    elif key == "bls-imports":
-        field(
-            "import_prices_mom_nsa", r"U.S. import prices increased " + n + r" percent in September"
-        )
-        field(
-            "export_prices_mom_nsa",
-            r"Prices for U.S. exports increased " + n + r" percent in September",
-        )
+    for metric, pattern, unit, period, role, group in _RELEASE_FIELDS.get(key, ()):
+        match = re.search(pattern, text, re.IGNORECASE)
+        value = number(match.group(group)) if match else None
+        result.append((metric, role, value, unit, period, pattern))
     return result
 
 
@@ -495,6 +481,56 @@ def import_excerpts(db: sqlite3.Connection, path: Path) -> None:
                 record["retrieval_method"],
             ),
         )
+
+
+def _save_schedule(
+    db: sqlite3.Connection,
+    event_id: str,
+    source_id: str,
+    day: str,
+    country: str,
+    kind: str,
+    *,
+    symbol: str | None = None,
+    period: str | None = None,
+    released_at: str | None = None,
+) -> None:
+    db.execute(
+        "INSERT OR REPLACE INTO event_schedule VALUES (?,?,?,?,?,?,?,?,?,?,NULL,0)",
+        (
+            event_id, source_id, day, country, symbol, kind, period,
+            released_at, released_at, "second" if released_at else "date",
+        ),
+    )
+
+
+def _save_result(
+    db: sqlite3.Connection,
+    event_id: str,
+    source_id: str,
+    digest: str,
+    evidence_kind: str,
+    result: _NumericResult,
+) -> None:
+    metric, role, value, unit, period, locator = result
+    db.execute(
+        "INSERT OR REPLACE INTO numeric_results VALUES (?,?,?,?,?,?,?,?,?,?,NULL,0)",
+        (event_id, metric, role, value, unit, period, source_id, digest, evidence_kind, locator),
+    )
+
+
+def _save_extraction(
+    db: sqlite3.Connection,
+    source_id: str,
+    state: str,
+    numeric_values: int,
+    missing: dict[str, int] | list[str],
+    problem: str | None = None,
+) -> None:
+    db.execute(
+        "INSERT OR REPLACE INTO extractions VALUES (?,?,?,?,?)",
+        (source_id, state, numeric_values, encode(missing), problem),
+    )
 
 
 def extract_results(db: sqlite3.Connection, output: Path) -> None:
@@ -525,20 +561,9 @@ def extract_results(db: sqlite3.Connection, output: Path) -> None:
             for candidate in candidates(gzip.decompress(row["payload_gzip"])):
                 event_id = key + ":" + candidate["symbol"]
                 period = candidate.get("fiscalQuarterEnding")
-                db.execute(
-                    "INSERT OR REPLACE INTO event_schedule VALUES (?,?,?,?,?,?,?,?,?,?,NULL,0)",
-                    (
-                        event_id,
-                        key,
-                        day,
-                        "US",
-                        candidate["symbol"],
-                        "earnings_release",
-                        period,
-                        None,
-                        None,
-                        "date",
-                    ),
+                _save_schedule(
+                    db, event_id, key, day, "US", "earnings_release",
+                    symbol=candidate["symbol"], period=period,
                 )
                 for metric, field_name, role, unit in (
                     ("eps", "eps", "actual", "provider_currency_per_share"),
@@ -549,67 +574,31 @@ def extract_results(db: sqlite3.Connection, output: Path) -> None:
                     value = number(candidate.get(field_name))
                     missing += int(metric == "eps" and role == "actual" and value is None)
                     numeric_values += int(value is not None)
-                    db.execute(
-                        "INSERT OR REPLACE INTO numeric_results VALUES "
-                        "(?,?,?,?,?,?,?,?,?,?,NULL,0)",
-                        (
-                            event_id,
-                            metric,
-                            role,
-                            value,
-                            unit,
-                            period,
-                            key,
-                            digest,
-                            evidence_kind,
-                            "data.rows[]." + field_name,
-                        ),
+                    _save_result(
+                        db, event_id, key, digest, evidence_kind,
+                        (metric, role, value, unit, period, "data.rows[]." + field_name),
                     )
-            db.execute(
-                "INSERT OR REPLACE INTO extractions VALUES (?,?,?,?,NULL)",
-                (
-                    key,
-                    "partial" if missing else "extracted",
-                    numeric_values,
-                    encode({"unreported_eps": missing}),
-                ),
+            _save_extraction(
+                db, key, "partial" if missing else "extracted", numeric_values,
+                {"unreported_eps": missing},
             )
             continue
         facts = macro_results(key, text)
         released_at = release_time(key, day, text) if text else None
-        db.execute(
-            "INSERT OR REPLACE INTO event_schedule VALUES (?,?,?,?,?,?,?,?,?,?,NULL,0)",
-            (
-                key,
-                key,
-                day,
-                "KR" if key.startswith("bok-") else "US",
-                None,
-                source["kind"],
-                None,
-                released_at,
-                released_at,
-                "second" if released_at else "date",
-            ),
+        _save_schedule(
+            db, key, key, day, "KR" if key.startswith("bok-") else "US", source["kind"],
+            released_at=released_at,
         )
         missing_metrics = []
-        for metric, role, value, unit, period, locator in facts:
+        for fact in facts:
+            metric, role, value, _, _, _ = fact
             if value is None:
                 missing_metrics.append(metric + ":" + role)
-            db.execute(
-                "INSERT OR REPLACE INTO numeric_results VALUES (?,?,?,?,?,?,?,?,?,?,NULL,0)",
-                (key, metric, role, value, unit, period, key, digest, evidence_kind, locator),
-            )
+            _save_result(db, key, key, digest, evidence_kind, fact)
         state = "partial" if missing_metrics else "extracted" if facts else "not_structured"
-        db.execute(
-            "INSERT OR REPLACE INTO extractions VALUES (?,?,?,?,?)",
-            (
-                key,
-                state,
-                sum(fact[2] is not None for fact in facts),
-                encode(missing_metrics),
-                None if text else "Source unavailable",
-            ),
+        _save_extraction(
+            db, key, state, sum(fact[2] is not None for fact in facts), missing_metrics,
+            None if text else "Source unavailable",
         )
     for table in ("event_schedule", "numeric_results"):
         with (output / (table + ".csv")).open("w", newline="") as stream:

@@ -14,7 +14,7 @@ from typing import Any
 
 from tools.async_layered_paper import AsyncLayeredPaper, seconds
 from tools.kr_broker_profile import eligible as eligible_kr_stock
-from tools.layered_paper import Feature, assign, eligible_stock, feature_from_bars
+from tools.layered_paper import Feature, assign, eligible_stock, feature_from_bars, midpoint_changes
 from tools.paper_market import KR, US
 
 ACCOUNT_POLICIES = {
@@ -120,16 +120,7 @@ class SessionAccounts:
             return None
         if not 0 <= tick - seconds(feature.bar_end) <= 90:
             return None
-        price = (
-            min(float(row["price"]) for row in book["asks"])
-            + max(float(row["price"]) for row in book["bids"])
-        ) / 2
-        return replace(
-            feature,
-            price=price,
-            r5=price / (feature.price / (1 + feature.r5)) - 1,
-            r15=price / (feature.price / (1 + feature.r15)) - 1,
-        )
+        return replace(feature, **midpoint_changes(feature, book))
 
     def _admitted(self, tick: float) -> set[str]:
         if self.selection_at is not None:

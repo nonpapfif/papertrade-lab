@@ -26,10 +26,12 @@ from tools.probe_toss_websocket import (
     SPEC,
     URL,
     CachedTokenClient,
+    connect_market_stream,
     declaration,
     error_details,
     read_spec,
     record_source_delta,
+    subscription_topics,
 )
 
 LIQUID = [
@@ -97,7 +99,6 @@ def mature_bars(result: dict[str, Any], received: str) -> dict[str, dict[str, An
 
 
 async def run(output: Path, duration: int) -> None:
-    from websockets.asyncio.client import connect
     from websockets.exceptions import WebSocketException
 
     os.umask(0o077)
@@ -226,20 +227,12 @@ async def run(output: Path, duration: int) -> None:
         with gzip.open(output / "core-frames.jsonl.gz", "wt") as frames:
             for connection in range(2):
                 boundary = deadline - duration / 3 if connection == 0 else deadline
-                async with connect(
-                    URL,
-                    additional_headers={"Authorization": "Bearer " + token},
-                    proxy=None,
-                    ping_interval=20,
-                    ping_timeout=20,
-                    open_timeout=15,
-                    close_timeout=5,
-                ) as ws:
+                async with connect_market_stream(URL, token) as ws:
                     record("connected", connection=connection)
                     sent_stage = -1
                     next_ping, next_status = 0.0, 0.0
                     pending: float | None = None
-                    seen_topics = {f"{c}:us:{s}" for c in ("trade", "orderbook") for s in symbols}
+                    seen_topics = subscription_topics("us", symbols)
                     while time.monotonic() < boundary:
                         tick = time.monotonic()
                         if rest_task.done():
@@ -298,9 +291,7 @@ async def run(output: Path, duration: int) -> None:
                         received = now()
                         if kind == "subscriptions":
                             accepted = set(message.get("subscribed", []))
-                            desired = {
-                                f"{c}:us:{s}" for c in ("trade", "orderbook") for s in selected
-                            }
+                            desired = subscription_topics("us", selected)
                             state["acks"].append(
                                 {
                                     "connection": connection,
@@ -360,9 +351,7 @@ async def run(output: Path, duration: int) -> None:
             and all(r["elapsed_seconds"] < 60 and r["prices"] > 0 for r in state["rest_cycles"]),
             "ohlcv_observed": all(previous_bars.get(symbol) for symbol in core),
             "core_market_data_observed": all(
-                counts.get(f"{channel}:us:{symbol}", 0)
-                for symbol in core
-                for channel in ("trade", "orderbook")
+                counts.get(topic, 0) for topic in subscription_topics("us", core)
             ),
         }
         state.update(

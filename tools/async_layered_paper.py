@@ -29,13 +29,20 @@ DEFAULT_MAX_ENTRY_SPREAD_BPS = 50.0
 DEFAULT_MAX_EXIT_SPREAD_BPS = 200.0
 
 
-def book_spread_bps(book: dict[str, Any]) -> float | None:
-    """Return top-of-book bid-ask spread in basis points over midpoint."""
+def _whole_share_best_prices(book: dict[str, Any]) -> tuple[float, float] | None:
     asks = [float(row["price"]) for row in book.get("asks", ()) if float(row["volume"]) >= 1]
     bids = [float(row["price"]) for row in book.get("bids", ()) if float(row["volume"]) >= 1]
     if not asks or not bids:
         return None
-    best_ask, best_bid = min(asks), max(bids)
+    return min(asks), max(bids)
+
+
+def book_spread_bps(book: dict[str, Any]) -> float | None:
+    """Return top-of-book bid-ask spread in basis points over midpoint."""
+    best = _whole_share_best_prices(book)
+    if best is None:
+        return None
+    best_ask, best_bid = best
     midpoint = (best_ask + best_bid) / 2
     if midpoint <= 0 or best_bid > best_ask:
         return None
@@ -386,24 +393,30 @@ class AsyncLayeredPaper(LayeredPaper):
         if self.reserved_cash > self.book.cash + 1e-9:
             raise RuntimeError("Reservations exceed account cash")
 
-    def _entry_spread_limit(self, strategy: str) -> float | None:
-        if self.max_entry_spread_bps is not None:
-            return self.max_entry_spread_bps
-        return DEFAULT_MAX_ENTRY_SPREAD_BPS if strategy == REBOUND_SPREAD_GUARDED else None
-
-    def _exit_spread_limit(self, strategy: str) -> float | None:
-        if self.max_exit_spread_bps is not None:
-            return self.max_exit_spread_bps
-        return DEFAULT_MAX_EXIT_SPREAD_BPS if strategy == REBOUND_SPREAD_GUARDED else None
+    def _spread_block(
+        self, side: str, strategy: str, book: dict[str, Any],
+    ) -> dict[str, Any]:
+        spread = book_spread_bps(book)
+        if side == "BUY":
+            key, reason = "max_entry_spread_bps", ENTRY_SPREAD_BLOCKED
+            limit, default = self.max_entry_spread_bps, DEFAULT_MAX_ENTRY_SPREAD_BPS
+        else:
+            key, reason = "max_exit_spread_bps", EXIT_SPREAD_DEFERRED
+            limit, default = self.max_exit_spread_bps, DEFAULT_MAX_EXIT_SPREAD_BPS
+        if limit is None and strategy == REBOUND_SPREAD_GUARDED:
+            limit = default
+        if limit is not None and (spread is None or spread > limit):
+            return {"blocked_reason": reason, "spread_bps": spread, key: limit}
+        return {}
 
     def _effective_target(self, strategy: str, target: float, book: dict[str, Any]) -> float:
         if strategy != REBOUND_SPREAD_GUARDED:
             return target
-        asks = [float(row["price"]) for row in book.get("asks", ()) if float(row["volume"]) >= 1]
-        bids = [float(row["price"]) for row in book.get("bids", ()) if float(row["volume"]) >= 1]
-        if not asks or not bids:
+        best = _whole_share_best_prices(book)
+        if best is None:
             return target
-        half_spread = max(0.0, (min(asks) - max(bids)) / 2)
+        ask, bid = best
+        half_spread = max(0.0, (ask - bid) / 2)
         return target - half_spread
 
     def _intent(
@@ -448,31 +461,17 @@ class AsyncLayeredPaper(LayeredPaper):
         self.decisions.append(decision_row)
         if not quantity:
             return
-        spread_bps = book_spread_bps(event["book"])
-        if side == "BUY":
-            spread_limit = self._entry_spread_limit(strategy)
-            if spread_limit is not None and (spread_bps is None or spread_bps > spread_limit):
-                self.decisions[-1].update(
-                    blocked_reason=ENTRY_SPREAD_BLOCKED,
-                    spread_bps=spread_bps,
-                    max_entry_spread_bps=spread_limit,
-                    entry_price=limit,
-                )
-                return
-            if strategy in (REBOUND_NET_TARGET, REBOUND_SPREAD_GUARDED):
-                target = self._effective_target(strategy, f.mean, event["book"])
-                blocked = self._net_target_block(quantity, target, reserve)
-                if blocked:
-                    self.decisions[-1].update(blocked, entry_price=limit)
-                    return
-        else:
-            spread_limit = self._exit_spread_limit(strategy)
-            if spread_limit is not None and (spread_bps is None or spread_bps > spread_limit):
-                self.decisions[-1].update(
-                    blocked_reason=EXIT_SPREAD_DEFERRED,
-                    spread_bps=spread_bps,
-                    max_exit_spread_bps=spread_limit,
-                )
+        blocked = self._spread_block(side, strategy, event["book"])
+        if blocked:
+            decision_row.update(blocked)
+            if side == "BUY":
+                decision_row["entry_price"] = limit
+            return
+        if side == "BUY" and strategy in (REBOUND_NET_TARGET, REBOUND_SPREAD_GUARDED):
+            target = self._effective_target(strategy, f.mean, event["book"])
+            blocked = self._net_target_block(quantity, target, reserve)
+            if blocked:
+                decision_row.update(blocked, entry_price=limit)
                 return
         order_request = None
         if "provider_symbol" in event:
@@ -487,7 +486,7 @@ class AsyncLayeredPaper(LayeredPaper):
                     held_quantity=quantity if side == "SELL" else 0,
                 )
             except ValueError as error:
-                self.decisions[-1]["blocked_reason"] = str(error)
+                decision_row["blocked_reason"] = str(error)
                 return
         intent = Intent(
             event["id"],
@@ -521,6 +520,12 @@ class AsyncLayeredPaper(LayeredPaper):
             "entry_cost": entry_cost,
         }
 
+    def _finish_confirmation(self, intent: Intent, **blocked: Any) -> None:
+        if blocked:
+            self.book._attempt(intent.symbol, intent.side, intent.quantity, 0)
+        self.outcomes.append({"intent_id": intent.id, **self.book.order_attempts[-1], **blocked})
+        del self.pending[intent.symbol]
+
     def _confirm(self, intent: Intent, quote: dict, event: dict) -> None:
         symbol, at = intent.symbol, event["received_at"]
         frame = {
@@ -543,21 +548,9 @@ class AsyncLayeredPaper(LayeredPaper):
             levels = self.book._quote(symbol, "BUY", self.prices[symbol])
             capacity = sum(v for _, v in levels[0]) if levels else 0
             count = min(requested, capacity)
-            spread_limit = self._entry_spread_limit(intent.strategy)
-            spread_bps = book_spread_bps(quote)
-            if count and spread_limit is not None and (spread_bps is None or spread_bps > spread_limit):
-                self.book._attempt(symbol, "BUY", requested, 0)
-                self.outcomes.append(
-                    {
-                        "intent_id": intent.id,
-                        **self.book.order_attempts[-1],
-                        "blocked_reason": ENTRY_SPREAD_BLOCKED,
-                        "spread_bps": spread_bps,
-                        "max_entry_spread_bps": spread_limit,
-                        "evaluated_quantity": count,
-                    }
-                )
-                del self.pending[symbol]
+            blocked = self._spread_block("BUY", intent.strategy, quote)
+            if count and blocked:
+                self._finish_confirmation(intent, **blocked, evaluated_quantity=count)
                 return
             if count and intent.strategy in (REBOUND_NET_TARGET, REBOUND_SPREAD_GUARDED):
                 execution = self.book._execution(symbol, "BUY", count, self.prices[symbol])
@@ -567,17 +560,9 @@ class AsyncLayeredPaper(LayeredPaper):
                     target = self._effective_target(intent.strategy, intent.feature.mean, quote)
                     blocked = self._net_target_block(count, target, cost)
                     if blocked:
-                        self.book._attempt(symbol, "BUY", requested, 0)
-                        self.outcomes.append(
-                            {
-                                "intent_id": intent.id,
-                                **self.book.order_attempts[-1],
-                                **blocked,
-                                "entry_price": price,
-                                "evaluated_quantity": count,
-                            }
+                        self._finish_confirmation(
+                            intent, **blocked, entry_price=price, evaluated_quantity=count,
                         )
-                        del self.pending[symbol]
                         return
                 else:
                     count = 0
@@ -591,21 +576,11 @@ class AsyncLayeredPaper(LayeredPaper):
             else:
                 self.book._attempt(symbol, "BUY", requested, 0)
         else:
-            spread_limit = self._exit_spread_limit(intent.strategy)
-            spread_bps = book_spread_bps(quote)
-            if spread_limit is not None and (spread_bps is None or spread_bps > spread_limit):
-                self.book._attempt(symbol, "SELL", requested, 0)
-                self.outcomes.append(
-                    {
-                        "intent_id": intent.id,
-                        **self.book.order_attempts[-1],
-                        "blocked_reason": EXIT_SPREAD_DEFERRED,
-                        "spread_bps": spread_bps,
-                        "max_exit_spread_bps": spread_limit,
-                        **({"exit_reason": intent.exit_reason} if intent.exit_reason else {}),
-                    }
-                )
-                del self.pending[symbol]
+            blocked = self._spread_block("SELL", intent.strategy, quote)
+            if blocked:
+                if intent.exit_reason:
+                    blocked["exit_reason"] = intent.exit_reason
+                self._finish_confirmation(intent, **blocked)
                 return
             levels = self.book._quote(symbol, "SELL", self.prices[symbol])
             capacity = sum(v for _, v in levels[0]) if levels else 0
@@ -624,11 +599,7 @@ class AsyncLayeredPaper(LayeredPaper):
                 reason = "insufficient_cash_after_sell_costs"
                 execution = None
             if execution is None:
-                self.book._attempt(symbol, "SELL", requested, 0)
-                self.outcomes.append(
-                    {"intent_id": intent.id, **self.book.order_attempts[-1], "blocked_reason": reason}
-                )
-                del self.pending[symbol]
+                self._finish_confirmation(intent, blocked_reason=reason)
                 return
             self.book.fill(
                 symbol,
@@ -647,8 +618,7 @@ class AsyncLayeredPaper(LayeredPaper):
                 del self.owner_policy_versions[symbol]
         self.realized_by_strategy.setdefault(intent.strategy, 0.0)
         self.realized_by_strategy[intent.strategy] += self.book.realized - before
-        self.outcomes.append({"intent_id": intent.id, **self.book.order_attempts[-1]})
-        del self.pending[symbol]
+        self._finish_confirmation(intent)
         if self.book.cash < -1e-9 or self.reserved_cash > self.book.cash + 1e-9:
             raise RuntimeError("Unfunded paper execution")
 

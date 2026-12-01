@@ -6,6 +6,7 @@ import hashlib
 import json
 import uuid
 from decimal import Decimal
+from sqlite3 import Row
 from typing import Any
 
 from .ai import Reviewer
@@ -15,6 +16,12 @@ from .clock import now_utc
 from .core import ONE, ZERO, SafetyError, Settings, decimal
 from .jsonio import paper_json as encode
 from .store import Store
+
+
+def _watch_matches(watch: dict[str, Any], price: Decimal) -> bool:
+    return (watch.get("above") is not None and price > decimal(watch["above"])) or (
+        watch.get("below") is not None and price < decimal(watch["below"])
+    )
 
 
 class Simulation:
@@ -52,6 +59,11 @@ class Simulation:
                 ), "last_known_reference"
             raise
 
+    def _quote_row(self, symbol: str) -> Row | None:
+        return self.store.db.execute(
+            "SELECT data FROM simulation_quotes WHERE symbol=?", (symbol,)
+        ).fetchone()
+
     def save_quote(
         self,
         market: str,
@@ -66,9 +78,7 @@ class Simulation:
         price = decimal(row["lastPrice"])
         if price <= 0:
             raise SafetyError("A positive reference price is required for arithmetic")
-        previous = self.store.db.execute(
-            "SELECT data FROM simulation_quotes WHERE symbol=?", (symbol,)
-        ).fetchone()
+        previous = self._quote_row(symbol)
         old = json.loads(previous[0]) if previous else {}
         change = price / decimal(old["price"]) - ONE if old else ZERO
         samples = int(old.get("samples", 0))
@@ -231,14 +241,9 @@ class Simulation:
     def set_watches(self, watches: list[dict[str, Any]]) -> None:
         initialized = []
         for watch in watches:
-            row = self.store.db.execute(
-                "SELECT data FROM simulation_quotes WHERE symbol=?", (watch["symbol"],)
-            ).fetchone()
+            row = self._quote_row(watch["symbol"])
             price = decimal(json.loads(row[0])["price"]) if row else None
-            matches = price is not None and (
-                (watch.get("above") is not None and price > decimal(watch["above"]))
-                or (watch.get("below") is not None and price < decimal(watch["below"]))
-            )
+            matches = price is not None and _watch_matches(watch, price)
             initialized.append(
                 {**watch, "id": uuid.uuid4().hex, "was_true": bool(matches), "used": False}
             )
@@ -270,15 +275,11 @@ class Simulation:
         for watch in watches:
             if watch.get("used"):
                 continue
-            row = self.store.db.execute(
-                "SELECT data FROM simulation_quotes WHERE symbol=?", (watch["symbol"],)
-            ).fetchone()
+            row = self._quote_row(watch["symbol"])
             if not row:
                 continue
             price = decimal(json.loads(row[0])["price"])
-            matches = (watch.get("above") is not None and price > decimal(watch["above"])) or (
-                watch.get("below") is not None and price < decimal(watch["below"])
-            )
+            matches = _watch_matches(watch, price)
             if matches and not watch["was_true"]:
                 triggered.add(watch["symbol"])
                 triggered_ids.append(watch["id"])
@@ -396,9 +397,7 @@ class Simulation:
                 self.save_quote(market, row, fx, basis)
             except Exception as error:  # noqa: BLE001 - audit this independent simulation operation
                 self.audit.exception("simulation_reference", error, symbol=symbol, market=market)
-        row = self.store.db.execute(
-            "SELECT data FROM simulation_quotes WHERE symbol=?", (symbol,)
-        ).fetchone()
+        row = self._quote_row(symbol)
         if row is None:
             raise SafetyError("No observed or explicitly supplied reference price exists")
         return json.loads(row[0])
@@ -534,22 +533,15 @@ class Simulation:
                         plan,
                         expected_revision=snapshots.get(symbol, {}).get("revision"),
                     )
-                    current = self.store.db.execute(
-                        "SELECT data FROM positions WHERE symbol=?", (symbol,)
-                    ).fetchone()
+                    current = self.store._position_row(symbol)
                     snapshots[symbol] = json.loads(current[0]) if current else {}
                 elif decision["action"] == "PLAN":
                     with self.store.transaction(write=True):
-                        row = self.store.db.execute(
-                            "SELECT data FROM positions WHERE symbol=?", (symbol,)
-                        ).fetchone()
+                        row = self.store._position_row(symbol)
                         if row:
                             position = json.loads(row[0])
                             position["plan"] = plan
-                            self.store.db.execute(
-                                "UPDATE positions SET data=? WHERE symbol=?",
-                                (encode(position), symbol),
-                            )
+                            self.store._update_position(symbol, encode(position))
                             self.store.event(
                                 "simulation_plan",
                                 {"symbol": symbol, "plan": plan, "reason": decision["reason"]},
@@ -595,9 +587,7 @@ class Simulation:
                     )
                 else:
                     with self.store.transaction(write=True):
-                        current = self.store.db.execute(
-                            "SELECT data FROM positions WHERE symbol=?", (symbol,)
-                        ).fetchone()
+                        current = self.store._position_row(symbol)
                         if current:
                             latest = json.loads(current[0])
                             latest["mark_usd"] = str(
@@ -606,10 +596,7 @@ class Simulation:
                             latest["marked_at"] = now_utc().isoformat()
                             latest["mark_quality"] = "simulation_reference"
                             latest["price_evidence"] = quote
-                            self.store.db.execute(
-                                "UPDATE positions SET data=? WHERE symbol=?",
-                                (encode(latest), symbol),
-                            )
+                            self.store._update_position(symbol, encode(latest))
                 self.audit.recovered("simulation_position", symbol=symbol)
             except Exception as error:  # noqa: BLE001 - audit this independent simulation operation
                 self.audit.exception("simulation_position", error, symbol=symbol)

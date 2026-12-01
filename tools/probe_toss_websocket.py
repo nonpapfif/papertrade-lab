@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 URL = "wss://openapi-ws.tossinvest.com/ws/v1"
 SPEC = "https://openapi.tossinvest.com/openapi-docs/latest/asyncapi.json"
 KR_SYMBOL = re.compile(r"[A-Za-z0-9]{6}")
+MARKET_CHANNELS = ("trade", "orderbook")
 
 
 def read_spec() -> bytes:
@@ -114,9 +115,27 @@ def declaration(market: str, symbols: list[str]) -> list[dict[str, Any]]:
     if market not in ("kr", "us") or not symbols or len(set(symbols)) != len(symbols):
         raise ValueError("Choose unique market-data symbols")
     pattern = KR_SYMBOL if market == "kr" else SYMBOL
-    if len(symbols) * 2 > 100 or any(not pattern.fullmatch(s) for s in symbols):
+    if len(symbols) * len(MARKET_CHANNELS) > 100 or any(not pattern.fullmatch(s) for s in symbols):
         raise ValueError("Invalid symbols or provider subscription capacity exceeded")
-    return [{"type": f"{channel}:{market}", "codes": symbols} for channel in ("trade", "orderbook")]
+    return [{"type": f"{channel}:{market}", "codes": symbols} for channel in MARKET_CHANNELS]
+
+
+def subscription_topics(market: str, symbols: list[str]) -> set[str]:
+    return {f"{channel}:{market}:{symbol}" for channel in MARKET_CHANNELS for symbol in symbols}
+
+
+def connect_market_stream(url: str, token: str) -> contextlib.AbstractAsyncContextManager[Any]:
+    from websockets.asyncio.client import connect
+
+    return connect(
+        url,
+        additional_headers={"Authorization": "Bearer " + token},
+        proxy=None,
+        ping_interval=20,
+        ping_timeout=20,
+        open_timeout=15,
+        close_timeout=5,
+    )
 
 
 def inspect_frame(frame: dict[str, Any], expected: set[str]) -> tuple[str, dict[str, Any]]:
@@ -151,7 +170,6 @@ def inspect_frame(frame: dict[str, Any], expected: set[str]) -> tuple[str, dict[
 
 
 async def run(output: Path, market: str, symbols: list[str], duration: int) -> None:
-    from websockets.asyncio.client import connect
     from websockets.exceptions import WebSocketException
 
     os.umask(0o077)
@@ -196,9 +214,7 @@ async def run(output: Path, market: str, symbols: list[str], duration: int) -> N
         client = CachedTokenClient(Settings.load(ROOT))
         token = client.access_token()
         request = declaration(market, symbols)
-        expected = {
-            f"{channel}:{market}:{s}" for channel in ("trade", "orderbook") for s in symbols
-        }
+        expected = subscription_topics(market, symbols)
         raw = await asyncio.to_thread(read_spec)
         spec = json.loads(raw)
         (output / "asyncapi.json").write_bytes(raw)
@@ -236,15 +252,7 @@ async def run(output: Path, market: str, symbols: list[str], duration: int) -> N
                 }
                 state["segments"].append(detail)
                 segment_counts: Counter[str] = Counter()
-                async with connect(
-                    URL,
-                    additional_headers={"Authorization": "Bearer " + token},
-                    proxy=None,
-                    ping_interval=20,
-                    ping_timeout=20,
-                    open_timeout=15,
-                    close_timeout=5,
-                ) as ws:
+                async with connect_market_stream(URL, token) as ws:
                     await ws.send(json.dumps(request))
                     event("connected_and_declared", segment=segment)
                     pending_pong: float | None = None

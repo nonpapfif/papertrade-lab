@@ -15,6 +15,7 @@ from pathlib import Path
 
 from papertrade.core import process_identity
 from papertrade.jsonio import atomic_json, read_json
+from tools.paper_campaign.schedule_paths import run_status_path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,12 +49,11 @@ def snapshot_previous(prior: Path, target: Path) -> None:
             dst.mkdir(parents=True, mode=0o700)
             files = ["plan.json", "calendar.json", "decision.json"]
             if market == "KR":
-                scheduler = src / "schedule/status.json"
-                restarts = read_json(scheduler).get("restarts") if scheduler.is_file() else []
-                run = (
-                    f"schedule/attempts/{len(restarts) + 1}/run" if restarts else "schedule/run"
-                )
-                files += ["schedule/status.json", f"{run}/status.json"]
+                schedule = src / "schedule"
+                status_path = schedule / "status.json"
+                status = read_json(status_path) if status_path.is_file() else {}
+                runtime_path = run_status_path(schedule, status).relative_to(src)
+                files += ["schedule/status.json", str(runtime_path)]
                 journal = "schedule/journal.sqlite3"
             else:
                 files.append("session/comparison.json")
