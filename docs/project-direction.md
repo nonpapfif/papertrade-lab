@@ -17,7 +17,8 @@ verified capabilities.
 ## Product goal
 
 Autotrade Lab is the intended real-money automated trading system.
-Papertrade Lab is its development and validation precursor.
+Papertrade Lab tests whether strategies can earn a profit after realistic costs. Its paper
+experiments reject false profits. A smaller loss than the incumbent remains a loss.
 Support both Korean and US stocks through Toss Securities, completing the US path first.
 Treat currency, sessions, costs, and execution conditions as market-specific requirements.
 
