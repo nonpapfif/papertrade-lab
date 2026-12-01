@@ -458,9 +458,15 @@ class Runtime:
                 assert isinstance(payload, str)
                 await account.cancel_pending(payload)
 
+    def account_time(self, at: str) -> str:
+        if self.end_epoch is not None and seconds(at) > self.end_epoch:
+            return datetime.fromtimestamp(self.end_epoch, UTC).isoformat()
+        return at
+
     async def prepare_shared_stop(self, sequence: int, at: str, *, cancel_pending: bool) -> None:
         self.last_account_results = {}
         if cancel_pending:
+            at = self.account_time(at)
             await self._apply_accounts(
                 sequence, {name: AccountAction("cancel", at) for name in self.accounts},
             )
@@ -1241,8 +1247,7 @@ class Runtime:
     async def _advance(
         self, sequence: int, at: str, observation: bytes, *, marker: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
-        if self.end_epoch is not None and seconds(at) > self.end_epoch:
-            at = datetime.fromtimestamp(self.end_epoch, UTC).isoformat()
+        at = self.account_time(at)
         offsets = {name: len(account.outcomes) for name, account in self.accounts.items()}
         actions = {name: AccountAction("advance", at, marker=marker) for name in self.accounts}
         if self.concurrent_accounts:

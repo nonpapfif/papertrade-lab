@@ -201,7 +201,7 @@ class LossRuntime(Runtime):
         elif entry["kind"] == "clock" and self.observation is not None:
             for variants in self.experiments.values():
                 for account in variants.values():
-                    await account.advance(entry["at"])
+                    await account.advance(self.account_time(entry["at"]))
         elif entry["kind"] == "book" and self.observation is not None:
             event = json.loads(self.observation)
             for name, account in self.accounts.items():
@@ -472,7 +472,7 @@ async def replay(capture: Path, output: Path) -> None:
             for name, variants in runtime.experiments.items():
                 shadows[name] = {}
                 for variant, alternative in variants.items():
-                    await alternative.cancel_pending(slot.stopped_at)
+                    await alternative.cancel_pending(runtime.account_time(slot.stopped_at))
                     shadows[name][variant] = {
                         **ledger_snapshot(alternative),
                         "vetoed_symbol_side_bars": len(alternative.vetoed_bars),
