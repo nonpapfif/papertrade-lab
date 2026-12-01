@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack
-from datetime import UTC, datetime
+from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, TypedDict
@@ -75,12 +75,6 @@ REPAIR_STATIC_CHECKS = (
     [sys.executable, "-m", "mypy", "--explicit-package-bases", "papertrade", "tools", "tests"],
 )
 COMPARISON_POLICY = "trend"
-KR_REQUIREMENTS = {
-    "configuration": "Freeze both allocations and equal 100,000 KRW balances across four accounts.",
-    "shared_input": "Deliver shared Korean snapshots to independent accounts with causal fills.",
-    "comparison_evidence": "Record both KRW results, AI signal decisions and observation coverage.",
-    "live_integration": "Complete a finite Korean comparison with an actual AI decision in each allocation pair.",
-}
 
 CONTRACT = """You work on the existing Finance paper-trading validation project.
 Read docs/autotrade-implementation-plan.md. Only its active M1-M4 milestone is in scope.
@@ -161,7 +155,6 @@ PROTECTED = (
     "pyproject.toml",
     "tools/probe_toss_websocket.py",
     "tools/run_async_live_validation.py",
-    "tools/run_kr_paper_comparison.py",
     "tools/kr_comparison_ai.py",
     "tests/test_autotest_jobs.py",
     "tests/test_autotest_supervisor.py",
@@ -169,7 +162,6 @@ PROTECTED = (
     "tests/test_refactor_supervisor.py",
 )
 REGRESSION_MODULES = (
-    "tests.test_kr_paper_comparison",
     "tests.test_async_adversarial",
     "tests.test_async_layered_paper",
     "tests.test_async_live_validation",
@@ -177,7 +169,6 @@ REGRESSION_MODULES = (
     "tests.test_layered_replay",
     "tests.test_live_execution",
     "tests.test_live_feed",
-    "tests.test_stream_validation",
     "tests.test_websocket_probe",
     "tests.test_websocket_replay",
 )
@@ -423,12 +414,13 @@ class Supervisor:
         audit: RuntimeAudit | None = None,
         local_validation: Path | None = None,
     ) -> None:
-        if scope not in ("finite", "recurring-paper", REFACTOR_SCOPE, REPAIR_SCOPE) or (kr_until and scope != "finite"):
+        if kr_until is not None:
+            raise ValueError("The KR comparison has been retired")
+        if scope not in ("finite", "recurring-paper", REFACTOR_SCOPE, REPAIR_SCOPE):
             raise ValueError("Invalid supervisor scope")
         self.scope = scope
         self.audit = audit
         self.local_validation = local_validation
-        self.kr_until = kr_until
         self.requirements = (
             REFACTOR_REQUIREMENTS
             if scope == REFACTOR_SCOPE
@@ -436,8 +428,6 @@ class Supervisor:
             if scope == REPAIR_SCOPE
             else RECURRING_REQUIREMENTS
             if scope == "recurring-paper"
-            else KR_REQUIREMENTS
-            if kr_until
             else REQUIREMENTS
         )
         self.repo, self.output, self.binary = repo.resolve(), output.resolve(), binary.resolve()
@@ -445,12 +435,13 @@ class Supervisor:
         self.path = output / "status.json"
         if self.path.exists():
             self.state = read_json(self.path)
+            if self.state.get("kr_until") is not None:
+                raise ValueError("The saved KR comparison has been retired")
             if self.state["repo"] != str(self.repo):
                 raise RuntimeError("Supervisor repository does not match saved state")
             if (
                 self.state.get("scope", "finite") != scope
                 or self.state.get("requirements") != self.requirements
-                or self.state.get("kr_until") != kr_until
                 or (scope == REPAIR_SCOPE and self.state.get("inherited") != str(inherited))
             ):
                 raise RuntimeError(
@@ -463,7 +454,6 @@ class Supervisor:
                 "requirements": self.requirements,
                 "repo": str(self.repo),
                 "inherited": str(inherited),
-                **({"kr_until": kr_until} if kr_until else {}),
                 "cycle": 0,
                 "created_at": now(),
                 "satisfied": [],
@@ -508,15 +498,7 @@ class Supervisor:
                 if self.scope == "recurring-paper"
                 else "docs/autotrade-implementation-plan.md"
             ),
-            "comparison": (
-                {
-                    "currency": "KRW",
-                    "until": self.kr_until,
-                    "strategies": ["5pct_fixed", "5pct_ai", "10pct_fixed", "10pct_ai"],
-                }
-                if self.kr_until
-                else {"incumbent_policy": "router", "candidate_policy": COMPARISON_POLICY}
-            ),
+            "comparison": {"incumbent_policy": "router", "candidate_policy": COMPARISON_POLICY},
             "satisfied": self.state["satisfied"],
             "inherited_run": self.state["inherited"],
             "cycle": self.state["cycle"],
@@ -616,12 +598,6 @@ Save numerical results, provenance, assumptions and reproducible parameters to -
 Do not rewrite source while the experiment runs. Do not change unrelated legacy behavior.
 """,
         }[role]
-        scope = (
-            "\nThis run is the KRW fixed versus AI comparison. Use KR requirements in evidence "
-            "instead of the earlier US milestone. The cutoff is absolute.\n"
-            if self.kr_until
-            else ""
-        )
         if self.scope == REPAIR_SCOPE:
             contract = REPAIR_CONTRACT
             if role == "review":
@@ -640,7 +616,7 @@ Do not rewrite source while the experiment runs. Do not change unrelated legacy 
                 )
         else:
             contract = RECURRING_CONTRACT if self.scope == "recurring-paper" else CONTRACT
-        prompt = contract + scope + instructions + "\nEvidence: " + str(job / "evidence.json")
+        prompt = contract + instructions + "\nEvidence: " + str(job / "evidence.json")
         (job / "prompt.txt").write_text(prompt)
         self.transition(
             "model_wait", role=role, job=str(job), review_digest=tree_digest(self.worktree)
@@ -879,10 +855,6 @@ Do not rewrite source while the experiment runs. Do not change unrelated legacy 
                 checks = comparison.get("checks", {})
                 if checks.get("cash_not_overreserved") is False:
                     raise RuntimeError("Cannot complete with failed cash reservation evidence")
-            if self.kr_until and (
-                not report.get("complete") or not report.get("ai_reviews_completed")
-            ):
-                raise RuntimeError("Korean comparison requires a completed live AI review")
             if self.state.get("worktree") and changed_paths(self.worktree):
                 raise RuntimeError("Cannot complete with unpublished changes")
             if set(self.state["satisfied"]) != set(self.requirements):
@@ -1119,9 +1091,6 @@ Do not rewrite source while the experiment runs. Do not change unrelated legacy 
     def live_start(self) -> None:
         if self.scope == REFACTOR_SCOPE:
             raise RuntimeError("Concurrent refactor forbids live validation")
-        if self.kr_until and datetime.now(UTC) >= datetime.fromisoformat(self.kr_until):
-            self.transition("blocked", reason="The authorized Korean observation window has ended")
-            return
         path = self.output / f"cycle-{self.state['cycle']:04d}" / "live"
         run = path / "run"
         trusted = self.output / "trusted-live"
@@ -1157,17 +1126,6 @@ Do not rewrite source while the experiment runs. Do not change unrelated legacy 
             "--candidate-policy",
             COMPARISON_POLICY,
         ]
-        if self.kr_until:
-            argv = [
-                sys.executable,
-                "-m",
-                "tools.run_kr_paper_comparison",
-                "--output",
-                str(run),
-                "--until",
-                self.kr_until,
-                "--allocation-comparison",
-            ]
         self.transition(
             "live_wait", job=str(path), live_run=str(run), live_argv=argv, live_cwd=str(trusted)
         )
@@ -1391,8 +1349,11 @@ def main() -> None:
         default="finite",
     )
     args = parser.parse_args()
-    if args.kr_until is not None and args.kr_until.tzinfo is None:
-        parser.error("--kr-until requires a timezone offset")
+    if args.kr_until is not None:
+        parser.error("The KR comparison has been retired")
+    saved = args.output / "status.json"
+    if saved.is_file() and read_json(saved).get("kr_until") is not None:
+        parser.error("The saved KR comparison has been retired")
     args.output.mkdir(parents=True, exist_ok=True)
     with ExitStack() as locks:
         if args.scope == REPAIR_SCOPE:
@@ -1413,7 +1374,6 @@ def main() -> None:
                 args.output,
                 args.codex,
                 args.inherited,
-                kr_until=args.kr_until.isoformat() if args.kr_until else None,
                 scope=args.scope,
                 audit=audit,
                 local_validation=args.local_validation.resolve() if args.local_validation else None,
