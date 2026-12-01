@@ -350,23 +350,30 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         changed = read_json(result)
         changed["shared_slots"][0]["lineage"] = None
         atomic_json(result, changed)
-        digest = file_digest(result)
-        decision_path = self.prior / "prior-decision.json"
-        review_path = self.prior / "review.json"
-        decision, review = read_json(decision_path), read_json(review_path)
-        decision["result_sha256"] = digest
-        atomic_json(decision_path, decision)
-        artifacts = plan["previous_artifacts"]
-        artifacts["result"]["sha256"] = digest
-        artifacts["decision"]["sha256"] = file_digest(decision_path)
-        review["previous_artifacts"] = artifacts
-        atomic_json(review_path, review)
-        plan["previous_result"]["sha256"] = digest
-        plan["previous_decision"]["sha256"] = file_digest(decision_path)
-        plan["review"]["sha256"] = file_digest(review_path)
-        atomic_json(path, plan)
-        with self.assertRaisesRegex(ValueError, "copied result"):
-            load_next_plan(path, "KR", NEXT_DAY)
+        losing = read_json(result)
+        del losing["shared_slots"][0]["lineage"]
+        losing["shared_slots"][0]["comparison"]["accounts"]["candidate"]["paper"]["account"][
+            "equity"
+        ] = 900000
+        for replacement in (changed, losing):
+            atomic_json(result, replacement)
+            digest = file_digest(result)
+            decision_path = self.prior / "prior-decision.json"
+            review_path = self.prior / "review.json"
+            decision, review = read_json(decision_path), read_json(review_path)
+            decision["result_sha256"] = digest
+            atomic_json(decision_path, decision)
+            artifacts = plan["previous_artifacts"]
+            artifacts["result"]["sha256"] = digest
+            artifacts["decision"]["sha256"] = file_digest(decision_path)
+            review["previous_artifacts"] = artifacts
+            atomic_json(review_path, review)
+            plan["previous_result"]["sha256"] = digest
+            plan["previous_decision"]["sha256"] = file_digest(decision_path)
+            plan["review"]["sha256"] = file_digest(review_path)
+            atomic_json(path, plan)
+            with self.assertRaisesRegex(ValueError, "copied result"):
+                load_next_plan(path, "KR", NEXT_DAY)
 
     def test_main_cannot_freeze_an_executable_handoff_from_a_late_slot(self) -> None:
         from shutil import copytree
@@ -442,9 +449,28 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         self.assertFalse((self.output / "next_plan.json").exists())
         self.assertNotEqual(read_json(self.output / "lifecycle.json")["phase"], "next_plan_ready")
 
+    def test_change_during_result_copy_prevents_publication(self) -> None:
+        when = self.make_kr()
+        source = self.prior / "schedule/attempts/2/run/status.json"
+
+        def change_source(fd: int) -> None:
+            if not any(self.output.glob(".prior-result-*")):
+                return
+            source.write_bytes(source.read_bytes() + b" ")
+
+        with (patch("tools.strategy_review_handoff.os.fsync", side_effect=change_source),
+              self.assertRaisesRegex(ValueError, "changed during copy")):
+            write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output)
+        self.assertFalse((self.output / "next_plan.json").exists())
+        self.assertFalse((self.output / "prior-result.json").exists())
+
     def test_interrupted_result_copy_and_missing_result(self) -> None:
         when = self.make_kr()
-        with (patch("tools.strategy_review_handoff.os.fsync", side_effect=OSError("interrupted")),
+        def interrupt_copy(fd: int) -> None:
+            if any(self.output.glob(".prior-result-*")):
+                raise OSError("interrupted")
+
+        with (patch("tools.strategy_review_handoff.os.fsync", side_effect=interrupt_copy),
               self.assertRaises(OSError)):
             write_handoff(self.prior, NEXT_DAY, when, output_dir=self.output)
         self.assertFalse((self.output / "next_plan.json").exists())
