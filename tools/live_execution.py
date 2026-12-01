@@ -89,9 +89,58 @@ class ExecutionContext:
     market: PaperMarket = US
 
 
-EXECUTION_LIQUIDITY_VERSION = 1
+EXECUTION_LIQUIDITY_VERSION = 2
 Depth = dict[float, tuple[int, int]]
 SideState = tuple[datetime, Depth, bytes]
+
+
+def _instant(value: str) -> datetime:
+    instant = datetime.fromisoformat(value)
+    if instant.utcoffset() is None:
+        raise ValueError("Execution time requires a UTC offset")
+    return instant
+
+
+def classify_book(
+    market: PaperMarket, snapshot: dict[str, Any],
+) -> tuple[str, dict[float, int], dict[float, int]]:
+    """Classify original displayed rows before using or discarding any price."""
+    sides: list[dict[float, int]] = []
+    if snapshot.get("currency") != market.currency:
+        return "quote_currency", {}, {}
+    try:
+        for side in ("asks", "bids"):
+            rows = snapshot[side]
+            if not isinstance(rows, list):
+                raise TypeError
+            levels: dict[float, int] = {}
+            for row in rows:
+                raw = row["price"], row["volume"]
+                if any(isinstance(v, bool) or not isinstance(v, (str, float, int)) for v in raw):
+                    raise TypeError
+                price, volume = map(float, raw)
+                if market == KR and price == volume == 0:
+                    continue
+                if (not math.isfinite(price) or price <= 0 or not math.isfinite(volume)
+                        or volume < 0 or not market.valid_quote_level(price, volume)):
+                    raise ValueError
+                if whole := math.floor(volume):
+                    levels[price] = levels.get(price, 0) + whole
+            sides.append(levels)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return "quote_invalid", {}, {}
+    asks, bids = sides
+    if not asks and not bids:
+        kind = "quote_empty_depth"
+    elif not asks:
+        kind = "quote_bids_only"
+    elif not bids:
+        kind = "quote_asks_only"
+    elif max(bids) > min(asks):
+        kind = "quote_crossed"
+    else:
+        kind = "two_sided"
+    return kind, asks, bids
 
 
 @dataclass
@@ -396,9 +445,9 @@ class ExecutionBook(_Ledger):
     def _depth(
         self, symbol: int, side: str, snapshot: dict[str, Any], at: str, received: str | None
     ) -> tuple[SideState, dict[float, int]]:
-        source = datetime.fromisoformat(snapshot["timestamp"])
-        age = (datetime.fromisoformat(at) - source).total_seconds()
-        if age < 0 or received is not None and source > datetime.fromisoformat(received):
+        source = _instant(snapshot["timestamp"])
+        age = (_instant(at) - source).total_seconds()
+        if age < 0 or received is not None and not source <= _instant(received) <= _instant(at):
             raise ValueError("quote_future")
         if age > self.context.schedule["max_quote_age_seconds"]:
             raise ValueError("quote_stale")
@@ -408,21 +457,10 @@ class ExecutionBook(_Ledger):
         if previous and source < previous[0]:
             raise ValueError("quote_stale")
         old = previous[1] if previous else {}
-        displayed: dict[float, int] = {}
-        rows = snapshot["asks" if side == "BUY" else "bids"]
-        if not isinstance(rows, (list, tuple)):
-            raise TypeError("quote_invalid")
-        for row in rows:
-            price, volume = float(row["price"]), float(row["volume"])
-            if self.context.market.code == "KR" and volume == 0:
-                continue
-            if not (math.isfinite(price) and price > 0 and math.isfinite(volume) and volume >= 0):
-                raise ValueError("quote_invalid")
-            if volume and not self.context.market.valid_quote_level(price, volume):
-                raise ValueError("quote_invalid")
-            whole = math.floor(volume)
-            if whole:
-                displayed[price] = displayed.get(price, 0) + whole
+        kind, asks, bids = classify_book(self.context.market, snapshot)
+        if kind in {"quote_crossed", "quote_invalid", "quote_currency", "quote_empty_depth"}:
+            raise ValueError(kind)
+        displayed = asks if side == "BUY" else bids
         fingerprint = hashlib.sha256(repr(sorted(displayed.items())).encode("ascii")).digest()
         if previous and source == previous[0]:
             if fingerprint != previous[2]:
@@ -501,6 +539,12 @@ class ExecutionBook(_Ledger):
         else:
             try:
                 source = snapshot["timestamp"]
+                kind, _, _ = classify_book(self.context.market, snapshot)
+                if kind != "two_sided" and not (
+                    kind == "quote_bids_only" and self.context.market == KR
+                    and side == "SELL" and symbol in self.positions
+                ):
+                    raise ValueError(kind)
                 state, displayed = self._depth(
                     symbol, side, snapshot, at,
                     frame.get("confirmation_received_at", {}).get(symbol)
@@ -717,6 +761,8 @@ class ExecutionBook(_Ledger):
         reason: str,
         strength: float | None = None,
     ) -> None:
+        if _instant(at) != _instant(self.context.frame["at"]):
+            raise ValueError("Fill time differs from the execution frame")
         if quantity == 0 or not float(quantity).is_integer():
             raise ValueError("Virtual live execution requires nonzero whole shares")
         if not math.isfinite(price) or price <= 0:
@@ -896,6 +942,15 @@ class ExecutionBook(_Ledger):
         }
 
     def summary(self, prices: dict[int, float], times: dict[int, str], at: str) -> dict[str, Any]:
+        instant = _instant(at)
+        if self.order_attempts and instant < _instant(self.order_attempts[-1]["at"]):
+            raise ValueError("Cannot value an account before its last order attempt")
+        view = copy.copy(self)
+        view.context = copy.copy(self.context)
+        view.context.frame = {**self.context.frame, "at": at}
+        return view._valuation(prices, times, at)
+
+    def _valuation(self, prices: dict[int, float], times: dict[int, str], at: str) -> dict[str, Any]:
         result = super().summary(prices, times, at)
         schedule = self.context.schedule
         us_tax = self.context.market.code == "US"

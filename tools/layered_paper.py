@@ -328,6 +328,8 @@ class LayeredPaper:
         if at is None:
             raise ValueError("No account event has been processed")
         cutoff = datetime.fromisoformat(at)
+        if self.last_at is not None and cutoff < datetime.fromisoformat(self.last_at):
+            raise ValueError("Cannot value an account before its last event")
         mark_times: dict[int, str] = {}
         mark_ages: dict[int, float] = {}
         for symbol in self.book.positions:

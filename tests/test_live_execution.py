@@ -63,6 +63,21 @@ def book(capital: float = 100) -> ExecutionBook:
 
 
 class LiveExecutionTests(unittest.TestCase):
+    def test_fill_requires_the_frame_instant_before_any_mutation(self) -> None:
+        import pickle
+
+        target = book()
+        target.context.frame["orderbooks"][0] = orderbook()
+        for at in (stamp(1), "2026-11-02T14:30:00", "bad", None):
+            with self.subTest(at=at):
+                before = pickle.dumps(target)
+                with self.assertRaises((TypeError, ValueError)):
+                    target.fill(0, 1, 10, at, 1, "entry")
+                self.assertEqual(pickle.dumps(target), before)
+        equivalent = "2026-11-02T23:30:00+09:00"
+        target.fill(0, 1, 10, equivalent, 1, "entry")
+        self.assertEqual(target.positions[0].quantity, 1)
+
     def test_provider_fx_validity_controls_krw_reporting_only(self) -> None:
         target = book()
         target.context.frame = frame(5)
