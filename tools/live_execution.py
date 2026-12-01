@@ -368,10 +368,10 @@ class ExecutionBook(_Ledger):
         if initial is None:
             return 0
         try:
-            price = self.context.market.limit_price(
-                min(float(row["price"]) for row in initial["asks"] if float(row["volume"]) >= 1),
-                "BUY",
-            )
+            kind, asks, _ = classify_book(self.context.market, initial)
+            if kind != "two_sided":
+                return 0
+            price = self.context.market.limit_price(min(asks), "BUY")
             if not math.isfinite(price) or price <= 0:
                 return 0
         except (KeyError, TypeError, ValueError):
@@ -413,11 +413,12 @@ class ExecutionBook(_Ledger):
             age = (decision - datetime.fromisoformat(initial["timestamp"])).total_seconds()
             if initial.get("currency") != self.context.market.currency or not 0 <= age <= 60:
                 raise ValueError("Invalid initial quote")
-            values = [
-                float(row["price"])
-                for row in initial["asks" if side == "BUY" else "bids"]
-                if float(row["volume"]) >= 1
-            ]
+            kind, asks, bids = classify_book(self.context.market, initial)
+            if kind != "two_sided" and not (
+                self.context.market == KR and side == "SELL" and kind == "quote_bids_only"
+            ):
+                raise ValueError("Unusable initial quote")
+            values = list(asks if side == "BUY" else bids)
             if not values or any(not math.isfinite(p) or p <= 0 for p in values):
                 raise ValueError("Invalid initial depth")
             limit = frame.get("order_limits", {}).get(symbol)
@@ -488,6 +489,22 @@ class ExecutionBook(_Ledger):
         if self.context.probing:
             return
         sides = self.liquidity.get(symbol, {}).copy()
+        kind = classify_book(self.context.market, snapshot)[0]
+        if kind in ("quote_crossed", "quote_invalid", "quote_empty_depth", "quote_currency"):
+            try:
+                source, cutoff = _instant(snapshot["timestamp"]), _instant(at)
+                arrival = _instant(received) if received is not None else cutoff
+                age = (cutoff - source).total_seconds()
+                if not source <= arrival <= cutoff or age > self.context.schedule["max_quote_age_seconds"]:
+                    return
+            except (KeyError, TypeError, ValueError):
+                return
+            for side in ("BUY", "SELL"):
+                prior = sides.get(side)
+                if prior is None or source > prior[0]:
+                    sides[side] = source, prior[1] if prior else {}, bytes(32)
+            self.liquidity[symbol] = sides
+            return
         for side in ("BUY", "SELL"):
             observed = self._observed_side(symbol, side, snapshot, at, received)
             if observed is not None:

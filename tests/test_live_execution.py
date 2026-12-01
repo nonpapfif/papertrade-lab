@@ -148,7 +148,7 @@ class LiveExecutionTests(unittest.TestCase):
                     snapshot[side] = list(reversed(prior[side]))
                 else:
                     snapshot[side] = [
-                        {"price": price, "volume": rng.randrange(1, 10)}
+                        {"price": price + (50 if side == "asks" else 0), "volume": rng.randrange(1, 10)}
                         for price in range(10, 50) if rng.randrange(3)
                     ]
             # Match receipt and source time here to isolate source ordering from quote age.
@@ -234,7 +234,7 @@ class LiveExecutionTests(unittest.TestCase):
             target.observe(0, orderbook(minute, volume=size), stamp(minute))
             self.assertEqual(target.liquidity[0]["BUY"][1][10], (size, available))
 
-    def test_missing_or_malformed_side_preserves_only_its_own_watermark(self) -> None:
+    def test_malformed_side_advances_watermark_without_replenishing_either_side(self) -> None:
         target = book()
         target.context.frame["orderbooks"] = {0: orderbook(volume=4)}
         target.fill(0, 4, 10, stamp(0), 0, "entry")
@@ -246,14 +246,14 @@ class LiveExecutionTests(unittest.TestCase):
             else:
                 snapshot["asks"] = invalid
             target.observe(0, snapshot, stamp(2))
-            self.assertEqual(target.liquidity[0]["BUY"][0].isoformat(), stamp(0))
+            self.assertEqual(target.liquidity[0]["BUY"][0].isoformat(), stamp(2))
             self.assertEqual(target.liquidity[0]["SELL"][0].isoformat(), stamp(2))
         empty = {**orderbook(1), "asks": []}
         target.observe(0, empty, stamp(1))
-        self.assertEqual(target.liquidity[0]["BUY"][1], {})
+        self.assertEqual(target.liquidity[0]["BUY"][1], {10: (4, 0)})
         self.assertEqual(target.liquidity[0]["SELL"][1], {})
         target.observe(0, orderbook(3, volume=7), stamp(3))
-        self.assertEqual(target.liquidity[0]["BUY"][1], {})
+        self.assertEqual(target.liquidity[0]["BUY"][1], {10: (7, 3)})
 
     def test_invalid_source_times_and_conflicts_cannot_fund_a_real_fill(self) -> None:
         target = book()
@@ -298,28 +298,31 @@ class LiveExecutionTests(unittest.TestCase):
             target.fill(0, 5, 10, stamp(0), 0, "entry")
         self.assertEqual(target.__getstate__(), before.__getstate__())
 
-    def test_executed_side_retains_market_specific_row_acceptance(self) -> None:
+    def test_both_sides_must_support_the_requested_action(self) -> None:
         for market, fees in ((KR, KR_FEES), (US, DEFAULT_FEES)):
             for side in ("BUY", "SELL"):
                 context = ExecutionContext("quotes", fees.copy(), market=market)
                 target = ExecutionBook(CONFIG.copy(), market.code, "actual", context=context)
                 own, other = ("asks", "bids") if side == "BUY" else ("bids", "asks")
                 valid = [{"price": 1000, "volume": 3}]
+                only_own = "quote_asks_only" if side == "BUY" else "quote_bids_only"
+                only_other = "quote_bids_only" if side == "BUY" else "quote_asks_only"
                 for case, rows, opposite, expected in (
-                    ("one-sided", valid, [], None),
-                    ("zero opposite", valid, [{"price": 1000, "volume": 0}], None),
-                    ("bad opposite", valid, [{"price": 1000.5, "volume": 1}], None),
-                    ("missing opposite", valid, None, None),
+                    ("one-sided", valid, [], only_own),
+                    ("zero opposite", valid, [{"price": 1000, "volume": 0}], only_own),
+                    ("bad opposite", valid, [{"price": 1000.5, "volume": 1}],
+                     "quote_invalid" if market is KR else "quote_crossed" if side == "BUY" else None),
+                    ("missing opposite", valid, None, "quote_invalid"),
                     ("crossed", valid, [{"price": 1001 if side == "BUY" else 999, "volume": 3}],
-                     None),
+                     "quote_crossed"),
                     ("invalid tick", [{"price": 1000.5, "volume": 2}], valid,
-                     "quote_invalid" if market is KR else None),
+                     "quote_invalid" if market is KR else "quote_crossed" if side == "SELL" else None),
                     ("fraction", [{"price": 1000, "volume": 1.5}], valid,
                      "quote_invalid" if market is KR else None),
                     ("zero placeholder", [{"price": 0, "volume": 0}, *valid], valid,
                      None if market is KR else "quote_invalid"),
                     ("zero volume", [{"price": 1000, "volume": 0}, *valid], valid, None),
-                    ("empty", [], valid, "quote_empty_depth"),
+                    ("empty", [], valid, only_other),
                     ("missing price", [{"volume": 3}], valid, "quote_invalid"),
                     ("missing side", None, valid, "quote_invalid"),
                 ):
@@ -400,7 +403,7 @@ class LiveExecutionTests(unittest.TestCase):
             target._confirmation_levels(0, "BUY", [(0.12345, 5)], source), []
         )
 
-        self.confirmed(target, ask=1.0, bid=1.009, initial_ask=1.001, initial_bid=1.009)
+        self.confirmed(target, ask=1.01, bid=1.009, initial_ask=1.01, initial_bid=1.009)
         target.context.frame["order_limits"] = {0: 1.0}
         source = target.context.frame["orderbooks"][0]["timestamp"]
         self.assertEqual(
@@ -442,7 +445,7 @@ class LiveExecutionTests(unittest.TestCase):
         target = book()
         self.confirmed(target)
         target.fill(0, 9, 10, target.context.frame["at"], 1, "entry")
-        self.confirmed(target, 5, ask=11, bid=11, initial_bid=11, volume=4)
+        self.confirmed(target, 5, ask=11, bid=11, initial_ask=11, initial_bid=11, volume=4)
         target.fill(0, -9, 11, target.context.frame["at"], 2, "holding_period")
         self.assertEqual(target.positions[0].quantity, 5)
         self.assertEqual(target.closed, 0)
@@ -482,7 +485,7 @@ class LiveExecutionTests(unittest.TestCase):
         target = book()
         self.confirmed(target)
         target.fill(0, 9, 10, target.context.frame["at"], 1, "entry")
-        self.confirmed(target, 5, ask=12, bid=12, initial_bid=12, volume=4)
+        self.confirmed(target, 5, ask=12, bid=12, initial_ask=12, initial_bid=12, volume=4)
         target.fill(0, -9, 12, target.context.frame["at"], 2, "holding_period")
         self.confirmed(target, 10, bid=9, initial_bid=9, volume=5)
         target.fill(0, -5, 9, target.context.frame["at"], 3, "holding_period")

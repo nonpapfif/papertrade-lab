@@ -380,7 +380,10 @@ class _Patch:
             raise AccountProtocolError("Accepted account quote differs from dispatch")
         source = datetime.fromisoformat(book["timestamp"]).timestamp()
         at = datetime.fromisoformat(payload["received_at"]).timestamp()
-        received = datetime.fromisoformat(payload.get("source_received_at", payload["received_at"])).timestamp()
+        receipt = payload.get("source_received_at", payload["received_at"])
+        if not isinstance(receipt, str):
+            raise AccountProtocolError("Invalid quote receipt time")
+        received = datetime.fromisoformat(receipt).timestamp()
         kind, asks, bids = classify_book(market, book)
         if (not source <= received <= at or at - source > 60 or source <= previous_source
                 or self.symbol_values.get("_source_times") != source):

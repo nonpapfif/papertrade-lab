@@ -182,3 +182,17 @@ WebSocket handshake follows the same journal and window checks as other recovera
 failures. The scheduler honors a valid Retry-After and waits at least two seconds.
 HTTP 401 and 403 remain terminal. Broker queue priority and multi-session generalization
 remain unverified.
+
+
+### Account times at a fixed close
+
+Account clock advances and slot cancellations use the earlier of processing time and the
+fixed end. The journal keeps the actual event time and sequence. An ordinary final marker
+cancels remaining intents with `slot_stopped` and releases their reservations. A recurring
+session close preserves pending intents. Books processed at or after the fixed end are
+excluded. Runs without a fixed end retain their ordinary timing.
+
+For version 2 worker evidence, a two-sided accepted mark contains `midpoint`. A held KR
+position marked from a bids-only book contains `best_bid` instead. A valid observation can
+have no mark. Capacity counts non-null marks. Historical evidence remains readable and
+historical fills require the source that executed the session.

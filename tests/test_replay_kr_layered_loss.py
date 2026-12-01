@@ -161,7 +161,7 @@ class ReplayAttributionTests(unittest.TestCase):
 
 class SealedReplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_loss_replay_refuses_old_execution_identity(self) -> None:
-        for version in (None, -1):
+        for version in (None, 1, -1, 2):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
                 (root / "run").mkdir()
@@ -170,17 +170,25 @@ class SealedReplayTests(unittest.IsolatedAsyncioTestCase):
                     del identity["execution_liquidity_version"]
                 else:
                     identity["execution_liquidity_version"] = version
+                if version == 2:
+                    source = identity["source_sha256"]
+                    source[next(iter(source))] = "0" * 64
                 path = root / "journal.sqlite3"
                 with AdaptiveJournal.open(path, identity, resume=False) as journal:
                     journal.complete()
                     status = {"state": "complete", "shared_slots": [{}],
                               "journal": journal.evidence()}
-                (root / "run/status.json").write_text(json.dumps(status))
+                recorded = root / "run/status.json"
+                recorded.write_text(json.dumps(status))
+                original = recorded.read_bytes()
                 before = path.read_bytes()
-                with self.assertRaisesRegex(JournalError, "executed historical commit"):
+                reason = "matching frozen source" if version == 2 else "executed historical commit"
+                with self.assertRaisesRegex(JournalError, reason):
                     await replay(root, root / "report.json")
                 self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(recorded.read_bytes(), original)
                 self.assertFalse((root / "report.json").exists())
+                self.assertFalse((root / "report.unverified.json").exists())
 
     async def test_sealed_replay_refuses_status_divergence_without_touching_journal(self) -> None:
         with tempfile.TemporaryDirectory() as work:

@@ -9,7 +9,13 @@ from itertools import pairwise
 from typing import Any
 from typing import TypedDict as _TypedDict
 
-from tools.live_execution import DEFAULT_FEES, KR_FEES, ExecutionBook, ExecutionContext, classify_book
+from tools.live_execution import (
+    DEFAULT_FEES,
+    KR_FEES,
+    ExecutionBook,
+    ExecutionContext,
+    classify_book,
+)
 from tools.paper_market import US, PaperMarket
 from tools.strategy_catalog import REBOUND_NET_TARGET, REBOUND_SPREAD_GUARDED
 
@@ -261,9 +267,36 @@ class LayeredPaper:
         }
         self.context.frame = frame
         self.book.observe_frame(frame)
-        self.prices.update(frame["quotes"])
-        self.times.update({s: frame.get("source_times", {}).get(s, at) for s in frame["quotes"]})
         held_before = set(self.book.positions)
+        decision_books = frame.get("decision_orderbooks", frame.get("orderbooks", {}))
+        for symbol in list(fresh):
+            initial = decision_books.get(symbol, {})
+            kind = classify_book(self.context.market, initial)[0]
+            if kind != "two_sided" and not (
+                self.context.market.code == "KR" and kind == "quote_bids_only"
+                and symbol in held_before
+            ):
+                del fresh[symbol]
+                continue
+            if not 0 <= (cutoff - datetime.fromisoformat(initial["timestamp"])).total_seconds() <= 60:
+                del fresh[symbol]
+        for symbol in frame["quotes"]:
+            snapshot = frame.get("orderbooks", {}).get(symbol, {})
+            kind, asks, bids = classify_book(self.context.market, snapshot)
+            if kind == "two_sided":
+                mark = (min(asks) + max(bids)) / 2
+            elif kind == "quote_bids_only" and self.context.market.code == "KR" and symbol in held_before:
+                mark = max(bids)
+            else:
+                fresh.pop(symbol, None)
+                continue
+            received = frame.get("confirmation_received_at", {}).get(symbol, at)
+            source = datetime.fromisoformat(snapshot["timestamp"])
+            arrival, execution = datetime.fromisoformat(received), datetime.fromisoformat(at)
+            if not source <= arrival <= execution or (execution - source).total_seconds() > 60:
+                fresh.pop(symbol, None)
+                continue
+            self.prices[symbol], self.times[symbol] = mark, snapshot["timestamp"]
         for symbol in sorted(held_before):
             if symbol not in fresh:
                 self.decisions.append({"at": at, "symbol": symbol, "action": "unknown"})
