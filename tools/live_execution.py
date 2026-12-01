@@ -1,4 +1,4 @@
-"""Virtual last-price and live-depth execution models; never submit broker orders."""
+"""Whole-share execution against observed depth; never submit broker orders."""
 
 from __future__ import annotations
 
@@ -134,7 +134,7 @@ class _Ledger:
     trades: list[dict[str, Any]] = field(default_factory=list)
     curve: list[dict[str, Any]] = field(default_factory=list)
     initial_equity: float = 1000.0
-    whole_shares: bool = False
+    whole_shares: bool = True
     rejected_unaffordable: int = 0
     zero_quantity: int = 0
 
@@ -143,7 +143,7 @@ class _Ledger:
             raise ValueError("Initial equity must be positive and finite")
         if self.initial_equity != 1000.0:
             self.cash = self.equity = self.peak = self.initial_equity
-        if self.whole_shares and self.config["leverage"] != 1:
+        if self.config["leverage"] != 1:
             raise ValueError("Whole-share accounts require cash-only leverage one")
 
     def mark(self, prices: dict[int, float]) -> None:
@@ -167,16 +167,15 @@ class _Ledger:
         reason: str,
         strength: float | None = None,
     ) -> None:
-        if self.whole_shares:
-            if not math.isfinite(quantity) or quantity == 0 or not float(quantity).is_integer():
-                raise ValueError("Whole-share fills require a nonzero integer quantity")
-            if not math.isfinite(price) or price <= 0:
-                raise ValueError("Whole-share prices must be positive and finite")
-            if reason == "entry":
-                if quantity < 0 or quantity * price > self.cash or symbol in self.positions:
-                    raise ValueError("Whole-share entries cannot short or borrow cash")
-            elif symbol not in self.positions or quantity != -self.positions[symbol].quantity:
-                raise ValueError("Whole-share sales must close an existing long position")
+        if not math.isfinite(quantity) or quantity == 0 or not float(quantity).is_integer():
+            raise ValueError("Whole-share fills require a nonzero integer quantity")
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError("Whole-share prices must be positive and finite")
+        if reason == "entry":
+            if quantity < 0 or quantity * price > self.cash or symbol in self.positions:
+                raise ValueError("Whole-share entries cannot short or borrow cash")
+        elif symbol not in self.positions or quantity != -self.positions[symbol].quantity:
+            raise ValueError("Whole-share sales must close an existing long position")
         self.cash -= quantity * price
         self.turnover += abs(quantity * price)
         pnl = None
@@ -242,10 +241,9 @@ class _Ledger:
             "stale_open_positions": sum(times[s] != at for s in self.positions),
             "oldest_open_quote_at": min((times[s] for s in self.positions), default=None),
         }
-        if self.whole_shares:
-            result["whole_shares"] = True
-            result["rejected_unaffordable"] = self.rejected_unaffordable
-            result["zero_quantity"] = self.zero_quantity
+        result["whole_shares"] = True
+        result["rejected_unaffordable"] = self.rejected_unaffordable
+        result["zero_quantity"] = self.zero_quantity
         return result
 
 class ExecutionBook(_Ledger):
@@ -265,7 +263,9 @@ class ExecutionBook(_Ledger):
             config, market, phase, detailed, initial_equity=initial_equity, whole_shares=True
         )
         self.context = context
-        self.training_proxy = phase == "daily_shadow"
+        self.training_proxy = False  # Preserve the worker patch field.
+        if context.mode != "quotes":
+            raise ValueError("Execution requires orderbook quotes")
         if context.market not in (KR, US) or market != context.market.code:
             raise ValueError("Execution market does not match the account")
         self.currency_suffix = context.market.currency.lower()
@@ -313,7 +313,7 @@ class ExecutionBook(_Ledger):
         return low
 
     def _entry_intent_quantity(self, symbol: int, budget: float) -> int:
-        if self.training_proxy or self.context.probing:
+        if self.context.probing:
             return 0
         initial = self.context.frame.get("decision_orderbooks", {}).get(symbol)
         if initial is None:
@@ -351,7 +351,7 @@ class ExecutionBook(_Ledger):
     ) -> list[tuple[float, int]]:
         frame = self.context.frame
         delay = self.context.schedule.get("confirmation_delay_seconds", 0)
-        if not delay or self.context.probing or self.training_proxy:
+        if not delay or self.context.probing:
             return levels
         try:
             decision = datetime.fromisoformat(frame["decision_at"])
@@ -447,7 +447,7 @@ class ExecutionBook(_Ledger):
     def observe(
         self, symbol: int, snapshot: dict[str, Any], at: str, received: str | None = None
     ) -> None:
-        if self.context.probing or self.training_proxy or self.context.mode != "quotes":
+        if self.context.probing:
             return
         sides = self.liquidity.get(symbol, {}).copy()
         for side in ("BUY", "SELL"):
@@ -491,9 +491,6 @@ class ExecutionBook(_Ledger):
             (abs(int(self.positions[symbol].quantity)) if symbol in self.positions else 0)
             + math.ceil(max(self.cash, 0) / last)
         )
-        if self.context.mode == "last" or self.training_proxy:
-            source = frame.get("source_times", {}).get(symbol, at)
-            return [(last, max(1, capacity))], source, None
         books = frame.get("orderbooks", {})
         failures = frame.get("orderbook_failures", {})
         snapshot = books.get(symbol, books.get(str(symbol)))
@@ -569,11 +566,7 @@ class ExecutionBook(_Ledger):
             if record_failure:
                 self._failure("quote_notional_invalid")
             return None
-        fees = (
-            self.fees(notional, quantity, side)
-            if self.context.mode == "quotes"
-            else {key: 0.0 for key in self.fee_totals}
-        )
+        fees = self.fees(notional, quantity, side)
         observations = {}
         if updated is not None:
             observations[side] = updated
@@ -598,7 +591,6 @@ class ExecutionBook(_Ledger):
         if (
             self.context.frame.get("decision_orderbooks")
             and not self.context.probing
-            and not self.training_proxy
         ):
             high = min(high, self._entry_intent_quantity(symbol, budget))
         while low < high:
@@ -704,7 +696,7 @@ class ExecutionBook(_Ledger):
         return fx
 
     def _record_tax(self, realized_krw: float | None) -> None:
-        if self.training_proxy or self.context.market.code == "KR":
+        if self.context.market.code == "KR":
             return
         if realized_krw is None:
             self.context.tax_missing_fx.add(self.phase)
@@ -831,8 +823,8 @@ class ExecutionBook(_Ledger):
 
     def closing_range(self, point: float | None) -> dict[str, Any] | None:
         if (
-            self.context.market != KR or self.context.mode != "quotes"
-            or self.training_proxy or self.context.probing
+            self.context.market != KR
+            or self.context.probing
         ):
             return None
         frame = self.context.frame
@@ -925,12 +917,8 @@ class ExecutionBook(_Ledger):
         liquidation = self.cash
         projected_annual = annual if tax_known and fx is not None else None
         for symbol, position in self.positions.items():
-            execution = (
-                self._execution(
-                    symbol, "SELL", int(position.quantity), prices[symbol], record_failure=False
-                )
-                if self.context.mode == "quotes"
-                else None
+            execution = self._execution(
+                symbol, "SELL", int(position.quantity), prices[symbol], record_failure=False
             )
             if execution is None:
                 missing.append(symbol)
@@ -943,7 +931,7 @@ class ExecutionBook(_Ledger):
                 projected_annual = None
             elif projected_annual is not None and fx is not None:
                 projected_annual += net_proceeds * fx - entry_basis
-        bid_equity = liquidation if not missing and self.context.mode == "quotes" else None
+        bid_equity = liquidation if not missing else None
         if bid_equity is None:
             projected_annual = None
         projected_reserve = (
