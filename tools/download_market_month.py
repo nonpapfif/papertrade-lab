@@ -23,6 +23,7 @@ from typing import Any
 from papertrade.api import ApiError, MarketClient
 from papertrade.clock import now_utc
 from papertrade.core import SafetyError, Settings, stamp
+from tools.download_client import PROVIDER_ERROR, Admission, DownloadAuthError, DownloadClient
 from tools.download_market_day import (
     EXCHANGES,
     PATHS,
@@ -48,6 +49,7 @@ class RateGate:
     def __init__(self, rate: float, saved: dict[str, Any] | None = None) -> None:
         if not math.isfinite(rate) or not 0 < rate <= 10:
             raise ValueError("Choose a finite request rate between zero and ten")
+        self.admission = Admission()
         self.rate = rate
         self.condition = threading.Condition()
         saved = saved or {}
@@ -70,6 +72,7 @@ class RateGate:
     def reserve(self, group: str) -> None:
         with self.condition:
             while True:
+                self.admission.check()
                 if self.blocked or self.cancelled:
                     raise Blocked(self.blocked or "Download interrupted")
                 now = time.time()
@@ -86,14 +89,8 @@ class RateGate:
             limit = float(headers.get("X-RateLimit-Limit") or 0)
             if math.isfinite(limit) and limit > 0:
                 self.intervals[group] = max(self.intervals.get(group, 0), 2 / limit)
-            refreshing = (
-                record.get("status") == 401
-                and record.get("method") == "GET"
-                and record.get("attempt") == 1
-                and record.get("code") in ("token-revoked", "expired-token", "invalid-token")
-            )
-            if record.get("status") in (401, 403) and not refreshing:
-                self.blocked = f"Access rejected with HTTP {record['status']}"
+            if record.get("status") in (401, 403):
+                self.blocked = PROVIDER_ERROR
             if record.get("status") == 429:
                 self.intervals[group] = self.interval(group) * 2
                 self.cooldowns[group] = max(
@@ -127,9 +124,9 @@ class RateGate:
             self.condition.notify_all()
 
 
-class GatedClient(MarketClient):
+class GatedClient(DownloadClient):
     def __init__(self, settings: Settings, gate: RateGate, audit: Any) -> None:
-        super().__init__(settings, audit=audit)
+        super().__init__(settings, gate.admission, audit)
         self.gate = gate
 
     def _reserve(self, group: str) -> None:
@@ -171,7 +168,7 @@ class ParallelDay(Downloader):
 
     def new_client(self) -> GatedClient:
         def audit(record: dict[str, Any]) -> None:
-            if record["path"] not in PATHS and record["path"] != "/oauth2/token":
+            if record["path"] not in PATHS:
                 raise SafetyError("Unexpected endpoint in the monthly downloader")
             self.gate.observe(record)
             self.records.put({"observed_at": utc_now(), **record})
@@ -203,6 +200,11 @@ class ParallelDay(Downloader):
                 self.drain()
 
     def retry(self, error: ApiError, group: str) -> None:
+        if self.gate.admission.reason and (
+            error.status is None or error.status == 429 or error.status >= 500
+        ):
+            self.gate.defer(group, 60 if error.status == 429 else 15, error.retry_at or 0)
+        self.gate.admission.check()
         if error.status in (401, 403) or self.gate.blocked:
             raise Blocked(self.gate.blocked or "Access rejected") from None
         if error.status and error.status < 500 and error.status != 429:
@@ -322,6 +324,7 @@ class ParallelDay(Downloader):
                 )
             )
             while ready or pending:
+                self.gate.admission.check()
                 if self.gate.blocked:
                     raise Blocked(self.gate.blocked)
                 while ready and len(pending) < self.workers:
@@ -372,11 +375,28 @@ class ParallelDay(Downloader):
             )
         except BaseException as error:
             self.gate.cancel()
-            self.set_meta("state", "paused" if isinstance(error, KeyboardInterrupt) else "blocked")
+            executor.shutdown(wait=True, cancel_futures=True)
+            if self.gate.admission.reason:
+                for future in pending:
+                    if future.cancelled():
+                        continue
+                    failure = future.exception()
+                    if isinstance(failure, ApiError) and (
+                        failure.status is None or failure.status == 429 or failure.status >= 500
+                    ):
+                        self.gate.defer(
+                            "MARKET_DATA_CHART", 60 if failure.status == 429 else 15,
+                            failure.retry_at or 0,
+                        )
+            stop = self.gate.admission.reason
+            final_error = DownloadAuthError(stop) if stop else error
+            self.set_meta("state", "paused" if isinstance(final_error, KeyboardInterrupt) else "blocked")
             self.db.commit()
             self.event(
-                "stopped_for_inspection", error_type=type(error).__name__, message=str(error)
+                "stopped_for_inspection", error_type=type(final_error).__name__, message=str(final_error)
             )
+            if stop:
+                raise final_error from None
             raise
         finally:
             executor.shutdown(wait=True, cancel_futures=True)
@@ -397,6 +417,7 @@ def run_month(
     if workers < 1:
         raise ValueError("At least one network worker is required")
     dates = reverse_dates(month, through)
+    DownloadClient(settings).access_token()
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (output / "download.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -510,16 +531,20 @@ def main() -> None:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupted)
-    run_month(
-        Settings.load(args.root),
-        args.month,
-        args.through,
-        args.output,
-        args.seed,
-        args.rate,
-        args.workers,
-        args.resume_blocked,
-    )
+    try:
+        run_month(
+            Settings.load(args.root),
+            args.month,
+            args.through,
+            args.output,
+            args.seed,
+            args.rate,
+            args.workers,
+            args.resume_blocked,
+        )
+    except DownloadAuthError as error:
+        print(encoded({"kind": "authentication_stopped", "message": str(error)}), flush=True)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
