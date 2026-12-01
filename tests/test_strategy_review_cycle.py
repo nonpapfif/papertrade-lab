@@ -1,4 +1,6 @@
+import io
 import unittest
+from contextlib import redirect_stderr
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,11 +22,13 @@ class TestStrategyReviewCycle(unittest.TestCase):
             "comparison_quality": "observed",
             "accounts": {
                 a: {
+                    "multi_fill_positions": 0, "retest_fill_eligible": True,
                     "net_pnl_usd": "-100", "seed_usd": "1000",
                     "positions": {}, "liquidation_equity_usd": "900",
                     "counts": {"entry_confirmation:filled": 3, "exit_confirmation:filled": 3},
                 },
                 b: {
+                    "multi_fill_positions": 0, "retest_fill_eligible": True,
                     "net_pnl_usd": "0", "seed_usd": "1000", "liquidation_equity_usd": "1000",
                     "positions": {}, "counts": {},
                 },
@@ -56,7 +60,7 @@ class TestStrategyReviewCycle(unittest.TestCase):
             },
         }
         result = evaluate("US", report, True, us_accounts=profiles)
-        self.assertAlmostEqual(result["candidate_minus_incumbent_pct"], 0.3)
+        self.assertIsNone(result["candidate_minus_incumbent_pct"])
         self.assertEqual(evaluate("US", report, True)["decision"], "repair_evidence")
 
     def test_handoff_uses_provider_next_business_day_and_requires_future_open(self) -> None:
@@ -124,6 +128,101 @@ class TestStrategyReviewCycle(unittest.TestCase):
                     "--output", str(output), "--next-plan", str(incoming),
                 ]), 0)
                 scheduler.assert_called_once()
+
+    def test_evaluation_failure_preserves_only_existing_result_evidence(self) -> None:
+        day = "2099-11-23"
+        regular = {
+            "startTime": day + "T09:00:00+09:00",
+            "singlePriceAuctionStartTime": day + "T15:20:00+09:00",
+            "endTime": day + "T15:30:00+09:00",
+        }
+        for failure in ("before_report", "parse", "hash"):
+            with self.subTest(failure=failure), TemporaryDirectory() as directory:
+                root = Path(directory)
+                evidence = root / "loss.json"
+                atomic_json(evidence, {})
+                out = root / "out"
+                terminal = out / "result.json"
+
+                def produce(
+                    target: Path, plan: dict[str, Any], failure: str = failure,
+                    terminal: Path = terminal,
+                ) -> tuple[int, Path]:
+                    if failure == "before_report":
+                        raise ValueError("failed before producing a report")
+                    terminal.write_text("malformed")
+                    return 9, terminal
+
+                def digest(path: Path, failure: str = failure, terminal: Path = terminal) -> str:
+                    if failure == "hash" and path.resolve() == terminal.resolve():
+                        raise OSError("fixture hash failure")
+                    return file_digest(path)
+
+                with (
+                    patch("tools.strategy_review_cycle.os.umask"),
+                    patch("tools.strategy_review_cycle.review_loss", return_value={"day": "2020-01-01"}),
+                    patch("tools.strategy_review_cycle.Settings"),
+                    patch("tools.strategy_review_cycle.MarketClient") as client,
+                    patch("tools.strategy_review_cycle.command", return_value="commit"),
+                    patch("tools.strategy_review_cycle.tree_digest", return_value="tree"),
+                    patch("tools.strategy_review_cycle.run_kr", side_effect=produce),
+                    patch("tools.strategy_review_cycle.file_digest", side_effect=digest),
+                ):
+                    client.return_value.calendar.return_value = {
+                        "today": {"date": day, "integrated": {"regularMarket": regular}}
+                    }
+                    code = main(["--market", "KR", "--day", day, "--output", str(out),
+                                 "--evidence", str(evidence)])
+                self.assertEqual(code, 1)
+                result = read_json(out / "decision.json")
+                self.assertEqual(result["decision"], "repair_evidence")
+                if failure == "before_report":
+                    self.assertNotIn("result_path", result)
+                    self.assertNotIn("result_sha256", result)
+                else:
+                    self.assertEqual(result["runner_exit"], 9)
+                    self.assertEqual(Path(result["result_path"]).resolve(), terminal.resolve())
+                    if failure == "parse":
+                        self.assertEqual(result["result_sha256"], file_digest(terminal))
+                    else:
+                        self.assertNotIn("result_sha256", result)
+                        self.assertIn("Could not hash terminal result", result["reason"])
+
+    def test_missing_verified_result_stops_before_credentials_or_output(self) -> None:
+        for market in ("KR", "US"):
+            with self.subTest(market=market), TemporaryDirectory() as directory:
+                root = Path(directory)
+                evidence = root / "loss.json"
+                atomic_json(evidence, {})
+                plan = root / "plan.json"
+                atomic_json(plan, {
+                    "market": market, "day": "2099-11-22", "capital": 1000,
+                    "evidence_sha256": file_digest(evidence),
+                })
+                previous = root / "decision.json"
+                atomic_json(previous, {
+                    "market": market, "day": "2099-11-22", "decision": "repair_evidence",
+                    "plan_sha256": file_digest(plan), "result_path": "/runs/container/result.json",
+                })
+                original = previous.read_bytes()
+                with (
+                    patch("tools.strategy_review_cycle.os.umask"),
+                    patch("tools.strategy_review_cycle.review_loss", return_value={"day": "2020-01-01"}),
+                    patch("tools.strategy_review_cycle.Settings.load") as credentials,
+                    patch("tools.strategy_review_cycle.MarketClient") as client,
+                    redirect_stderr(io.StringIO()) as stderr,
+                    self.assertRaises(SystemExit),
+                ):
+                    main([
+                        "--market", market, "--day", "2099-11-23", "--capital", "1000",
+                        "--source", str(root), "--output", str(root / "new"),
+                        "--previous-decision", str(previous), "--evidence", str(evidence),
+                    ])
+                self.assertIn("Cannot use the previous decision", stderr.getvalue())
+                credentials.assert_not_called()
+                client.assert_not_called()
+                self.assertFalse((root / "new").exists())
+                self.assertEqual(previous.read_bytes(), original)
 
     def test_kr_requires_matched_observations_and_fresh_marks(self) -> None:
         def account(pnl: float) -> dict[str, Any]:
