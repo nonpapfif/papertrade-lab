@@ -179,3 +179,7 @@ Booleans are invalid. Signed zero counts as zero. A nonzero decimal can underflo
 an off-tick price can round onto a valid tick. The classifier cannot distinguish such inputs
 from other representations of the same decoded value. An underflowing quantity contributes
 zero shares, but another row in the accepted book can still fund an execution.
+
+A directly constructed non-detailed execution book keeps no fill-time history. After account
+activity, valuation requires a valid current frame time and a cut at or after that time.
+This relies on the caller supplying the frame time accurately. Layered accounts use detailed books.
