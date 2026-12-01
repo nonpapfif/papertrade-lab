@@ -16,7 +16,7 @@ research = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["papertrade*", "paper_engine*", "tools*"]
+include = ["papertrade*", "tools*"]
 
 [tool.ruff]
 line-length = 100
