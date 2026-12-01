@@ -14,6 +14,11 @@ absolute directory under a private, user-owned parent is required. Each attempt 
 approval. There is no authentication recovery or restart. This probe does not resume October's
 retired collection or authorize a larger collection.
 
+Before starting Python for an approved run, set `PYTHONPYCACHEPREFIX` to a newly created,
+empty, owner-only directory (mode 0700) outside both the checkout and the output directory.
+Set `PYTHONDONTWRITEBYTECODE=1` in the same environment. The prefix redirects bytecode lookups
+away from the repository's normal `__pycache__` directories. The second setting prevents writes.
+
 ## Fixed requests
 
 KR uses 005930/KRW/KOSPI and US uses AAPL/USD/NASDAQ. The saved October 30 listing snapshot
@@ -72,8 +77,10 @@ format checking. Parsed-result hashes cover canonical JSON, never original respo
 An approved execution validates the checkout and the tracked source/configuration bytes listed
 in the identity record before reading the cache. The list includes the probe, DownloadClient
 and the transitive project imports including the lazy audit import. This checks working files
-against local Git. It cannot attest the interpreter, bytecode caches, Git installation, standard
-library, timezone database, host, provider, or a concurrent modification after verification.
+against local Git. Imports can run before this check, and ignored bytecode is outside it.
+Matching source bytes cannot prove which code Python executed. The operator must trust the
+interpreter, site startup files, environment and other import paths. The check also cannot attest
+Git, libraries, timezone data, host, provider or a concurrent modification after verification.
 
 The first file is identity.json. Each numbered JSON record chains to its predecessor. The
 probe writes and fsyncs an admitted_outcome_unknown record, then calls DownloadClient's final
