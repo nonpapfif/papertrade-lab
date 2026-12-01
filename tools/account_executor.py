@@ -19,7 +19,7 @@ from typing import Any, Literal, cast
 
 from tools.async_layered_paper import AsyncLayeredPaper, Intent
 from tools.layered_paper import Feature
-from tools.live_execution import Position, SideState, classify_book
+from tools.live_execution import Position, SideState, classify_book, same_book_content
 from tools.paper_market import KR, PaperMarket
 from tools.runtime_audit import RuntimeAudit, RuntimeAuditError
 
@@ -387,7 +387,7 @@ class _Patch:
         if not isinstance(receipt, str):
             raise AccountProtocolError("Invalid quote receipt time")
         received = datetime.fromisoformat(receipt).timestamp()
-        if not source <= received <= at or at - source > 60 or source <= previous_source:
+        if not source <= received <= at or at - source > 60 or source < previous_source:
             if stored != previous:
                 raise AccountProtocolError("Rejected quote changed stored observation")
             return False, None
@@ -397,6 +397,10 @@ class _Patch:
         ):
             if stored is not None:
                 raise AccountProtocolError("Refused account quote remained usable")
+            return False, None
+        if source == previous_source and same_book_content(market, previous, book):
+            if stored != previous:
+                raise AccountProtocolError("Duplicate changed stored observation")
             return False, None
         if (not self.processed or stored != book
                 or self.symbol_values.get("_source_times") != source):

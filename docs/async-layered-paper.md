@@ -19,7 +19,9 @@ An event contains an ID, symbol, receipt timestamp, observed book, available fea
 entry-cadence flag, current candidate count, and observed FX with its receipt timestamp.
 Inputs are copied on enqueue. Source times ahead of receipt, stale books, backward source updates,
 and identical repeated book snapshots cannot execute. Changed books with the same source timestamp
-remain observable. This is snapshot handling, not a claim of lossless trade-tick deduplication.
+arrive in delivery order and may update marks or decisions. Conflicting tracked liquidity still
+cannot support a fill or bid estimate. An unusable latest book clears the usable observation.
+A duplicate can carry a new feature, but cannot act as a new confirmation.
 
 ## Cash and execution
 

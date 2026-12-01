@@ -13,7 +13,7 @@ from multiprocessing.connection import Connection
 from typing import Any
 from unittest.mock import patch
 
-from tests.test_async_layered_paper import event, stamp
+from tests.test_async_layered_paper import event, kr_event, stamp
 from tools import account_executor as workers
 from tools.account_executor import (
     AccountAction,
@@ -93,6 +93,43 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mirror.book.positions)
         self.assertTrue(mirror.pending)
         self.assertEqual(child.book.closed_net, mirror.book.closed_net)
+
+    async def test_same_source_marks_depth_and_acceptance_survive_worker_restart(self) -> None:
+        account = AsyncLayeredPaper(25_000, market=KR, policy="trend")
+        reference = account.fork()
+        self.addAsyncCleanup(reference.close)
+        runner = self.executor(a=account)
+        source = kr_event(2)["received_at"]
+        for seq, (kind, accepted, mark) in enumerate((
+            ("entry", True, 4997.5), ("fill", True, 4997.5),
+            ("padding", False, None), ("changed", True, 4900.0),
+            ("crossed", False, None), ("return", True, 4900.0),
+        )):
+            row = kr_event(seq + 1)
+            if seq:
+                row["book"]["timestamp"] = source
+            if kind == "padding":
+                row["book"]["asks"].insert(0, {"price": "-0", "volume": 0})
+            if kind in ("changed", "return"):
+                row["book"]["asks"][0]["price"] = "4905"
+                row["book"]["bids"][0]["price"] = "4895"
+            if kind == "crossed":
+                row["book"]["bids"][0]["price"] = "5010"
+            await reference.submit(row)
+            result = await runner.apply(seq + 1, {"a": AccountAction("book", row)})
+            runner.commit()
+            self.assertEqual(result["a"].accepted_book, accepted)
+            self.assertEqual((result["a"].accepted_mark or {}).get("midpoint"), mark)
+            self.assertEqual(account.summary(), reference.summary())
+            self.assertEqual(account.book.liquidity, reference.book.liquidity)
+            if kind == "fill":
+                recorded = copy.deepcopy(account.book.liquidity)
+            if kind in ("changed", "return"):
+                self.assertEqual(account.book.liquidity, recorded)
+                self.assertIsNone(account.summary()["account"]["bid_liquidation_equity_estimate_krw"])
+            if kind == "crossed":
+                runner.close()
+                runner = self.executor(a=account)
 
     async def test_liquidity_delta_expiry_abort_and_worker_restart(self) -> None:
         mirror = AsyncLayeredPaper(100, policy="trend")
