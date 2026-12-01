@@ -119,7 +119,22 @@ provider's 100-topic connection capacity. Held and pending symbols take priority
 All stream connections reject HTTP redirects. The receiver counts unknown frame types and records
 the first occurrence without its payload. A server shutdown uses the disconnect backoff and
 redeclares subscriptions. Revocation ends the run with a non-retryable authentication error.
-Other provider errors and rejected declarations stop the run.
+A declaration carries a connection-independent request counter. Only its matching acknowledgement
+can authorize data. A matching whole-declaration error restores the prior subscription. The
+receiver waits for the next selection change before another attempt. Unidentified errors stop
+the run. A protected symbol missing a channel after rejection ends the run with
+`protected_subscription_rejected`. REST can recover stale held quotes, but it cannot establish
+continuous exit monitoring or make a missed stream interval eligible for comparison.
+Queued books and REST books can create an intent or holding while the receiver waits. Between
+declarations it checks protection at loop entry and again before processing a received frame.
+
+Session coverage requires a usable acknowledgement, authorized market traffic and no outstanding
+coverage problem at cutoff. A first reconnect, disjoint replacement or empty desired selection
+can end normally after earlier coverage. A recoverable opening failure, disconnect before a
+usable acknowledgement, uncovered failed declaration, empty usable acknowledgement or expired
+acknowledgement leaves coverage unresolved. A later usable acknowledgement clears it. The
+acknowledgement expires strictly after 20 seconds, including when cancellation occurs at cutoff.
+An HTTP handshake rejection keeps its existing fatal or cooldown disposition.
 
 The November 12 KR frame was 85 bytes. Its SHA-256 was
 `9fee915e221b08ede9710e7e9d6c4a50610ea73950d7f2b2ebe7eae70f4e714e`, matching the compact
@@ -149,13 +164,12 @@ integration budget is queue-delay p95 below one second; this is not an exchange 
   must continue for that check to pass.
 - Halfway through the observation window, the client closes its own WebSocket, waits two seconds,
   reconnects, and redeclares the current desired subscriptions. An immediate REST sweep is requested.
-- Network disconnects retry after the same backoff within the finite campaign. Authentication or
-  subscription rejection stops the run with a sanitized failure. Provider faults are not induced.
+- Network disconnects retry after the same backoff within the finite campaign. Authentication revocation stops the run with a sanitized failure. Provider faults are not induced.
 - Every acknowledgement records the protected set. A missing protected subscription fails the check.
 
 `status.json` contains runtime state, checks, account results, reservations, timing, and counters.
 `events.jsonl` records selection, connection, intent, and outcome events. `market.jsonl.gz` preserves
-received market frames and REST prices, candles, metadata, FX, and books. `manifest.json` fixes source
+accepted market frames, bounded diagnostics and REST prices, candles, metadata, FX, and books. `manifest.json` fixes source
 hashes, selection assumptions, and the provider calendar. Missing activity or unexercised replacement
 is inconclusive rather than a pass. Existing ledgers are untouched.
 

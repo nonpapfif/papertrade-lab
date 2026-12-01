@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 from papertrade.api import ApiError, MarketClient
@@ -226,6 +227,36 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.client.book.assert_called_once_with("A")
         failure.assert_not_awaited()
 
+    async def test_pending_stream_frame_cannot_refresh_rest_book(self) -> None:
+        self.client.book.return_value = self.book(START)
+        original = (await self.gateway.book("US", "A")).require("A")
+        self.current += timedelta(seconds=5)
+        message = json.dumps({"type": "message", "topic": "orderbook:us:A",
+                              "data": self.book(self.current)})
+        ws = Mock(send=AsyncMock(), recv=AsyncMock(side_effect=[message, asyncio.CancelledError()]))
+        conn = AsyncMock()
+        conn.__aenter__.return_value = ws
+        target = Mock(desired=["A"])
+        target.protected.return_value = set()
+        stats: dict[str, Any] = {"connections": 0, "acks": [], "faults": []}
+        raw = StringIO()
+        with (
+            patch("tools.market_stream.connect_market_stream", return_value=conn),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await receive_market_stream(
+                target, self.gateway, market="US", token="fixture",
+                deadline=asyncio.get_running_loop().time() + 10, started=0, duration=10,
+                adaptive=True, raw=raw, stats=stats, record=Mock(), resync=asyncio.Event(),
+                audit=Mock(), clock=self.current.isoformat,
+            )
+        cached = self.gateway.cached(DataRequest("US", "book", ("A",), max_age=30))
+        self.assertEqual(cached["A"], original)
+        self.assertEqual(stats["ignored_market_frames"], {"before_first_ack": 1})
+        self.assertEqual(stats.get("market_messages", 0), 0)
+        target.publish.assert_not_called()
+        self.assertNotIn("published_sequence", raw.getvalue())
+
     async def test_rest_cannot_replace_newer_stream_source_when_response_arrives_later(self) -> None:
         ws = self.gateway.ingest_book(
             "US", "A", self.book(START), received_time=START.isoformat(),
@@ -375,24 +406,116 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.client.listed.return_value = [{"symbol": symbol} for symbol in symbols]
         self.client.calendar.return_value = {}
 
-        async def request_second_scan(*args: object, resync: asyncio.Event,
-                                      **kwargs: object) -> None:
-            resync.set()
-            await asyncio.Future()
+        async def scripted_stream(target: Runtime, gateway: MarketDataGateway, **kwargs: Any) -> None:
+            tick = 200 - float(case.split("_")[-1]) if case.startswith("initial_age_") else 100.0
+            steps = iter(script)
+            wanted = symbols[:1]
+            target.desired = wanted
+            declaration: list[dict[str, Any]] = []
+
+            async def send(wire: str) -> None:
+                if wire != "PING":
+                    declaration[:] = json.loads(wire)
+
+            async def recv() -> str:
+                nonlocal tick
+                step = next(steps, "end")
+                if step.startswith("cut"):
+                    tick = 200
+                    await asyncio.Future()
+                if step == "end":
+                    tick = 200
+                    return '{"type":"pong"}'
+                if step.startswith("at"):
+                    tick = float(step[2:])
+                    return '{"type":"pong"}'
+                tick += 1
+                keys = [f"{d['type']}:{v}" for d in declaration[1:] for v in d["codes"]]
+                if step in ("ack", "reject"):
+                    return json.dumps({
+                        "type": "subscriptions", **declaration[0],
+                        "subscribed": keys if step == "ack" else [],
+                        "rejected": [] if step == "ack" else [
+                            {"target": key, "code": "stock-not-found", "message": "fixture"}
+                            for key in keys
+                        ],
+                    })
+                if step == "trade":
+                    return json.dumps({"type": "message", "topic": keys[0], "data": {}})
+                if step in ("fail", "down"):
+                    return json.dumps({"type": "error", **declaration[0], "error": {
+                        "code": "no-codes" if step == "fail" else "server-shutdown",
+                        "message": "fixture",
+                    }})
+                target.desired = {"replace": symbols[1:2], "change": symbols[2:3], "none": []}[step]
+                return '{"type":"pong"}'
+
+            async def sleep(delay: float) -> None:
+                nonlocal tick
+                tick += delay
+                if not target.desired:
+                    tick = 200
+
+            connections = 0
+
+            def connect(*args: Any) -> Any:
+                nonlocal connections, tick
+                connections += 1
+                if "open_failure" in case and connections == 2:
+                    if "recovered" not in case:
+                        tick = 200
+                    raise OSError("fixture")
+                connection = AsyncMock()
+                connection.__aenter__.return_value = Mock(send=send, recv=recv, close=AsyncMock())
+                return connection
+
+            with (
+                patch("tools.market_stream.connect_market_stream", connect),
+                patch("tools.market_stream.time", SimpleNamespace(monotonic=lambda: tick)),
+                patch("tools.market_stream.asyncio", SimpleNamespace(sleep=sleep, wait_for=asyncio.wait_for)),
+            ):
+                await receive_market_stream(target, gateway, **(kwargs | {"started": 100, "deadline": 200}))
 
         def rows(batch: list[str]) -> list[dict]:
             return [{"symbol": s, "currency": "KRW", "timestamp": START.isoformat(),
                      "lastPrice": "1"} for s in batch]
 
-        for retry in (False, True):
+        good = ["ack", "trade"]
+        cases = [
+            ("healthy", good, None), ("sweep_retry", good, None),
+            ("routine_reconnect", good + ["at190", "down"], None),
+            ("routine_replacement", good + ["at190", "replace"], None),
+            ("no_symbols", good + ["none"], None), ("never_ack", [], "ack_timeout"),
+            ("all_rejected", ["reject"], "no_usable_symbols"),
+            ("rejected_recovered", ["reject", "change", "ack", "trade"], None),
+            ("open_failure", good + ["down"], "connection_failed"),
+            ("open_failure_recovered", good + ["down", "ack"], None),
+            ("disconnect", good + ["at185", "down", "down"], "connection_failed"),
+            ("disconnect_recovered", good + ["down", "down", "ack"], None),
+            ("declined", good + ["replace", "fail"], "declaration_failed"),
+            ("declined_none", good + ["replace", "fail", "none"], "declaration_failed"),
+            ("initial_declined_retry", ["fail", "change", "ack", "trade"], None),
+            ("declined_recovered", good + ["replace", "fail", "change", "ack"], None),
+            ("timeout", good + ["replace", "at190"], "ack_timeout"),
+            ("timeout_recovered", good + ["replace", "at190", "ack"], None),
+        ]
+        for age in (19.9, 20, 20.1):
+            cases.append((f"initial_age_{age}", ["cut"], "ack_timeout" if age > 20 else None))
+        for transition, offset in (("replace", 1), ("down", 3)):
+            for age in (19.9, 20, 20.1):
+                cases.append((f"{transition}_{age}", good + [
+                    f"at{200 - age - offset}", transition, "cut",
+                ], "ack_timeout" if age > 20 else None))
+        for case, script, problem in cases:
+            retry = case == "sweep_retry"
             with (
-                self.subTest(retry=retry),
+                self.subTest(case=case),
                 tempfile.TemporaryDirectory() as directory,
                 patch("tools.run_async_live_validation.Settings.load", return_value=settings),
                 patch("tools.run_async_live_validation.read_spec", return_value=b"{}"),
                 patch("tools.run_async_live_validation.DeadlineMarketClient",
                       return_value=self.client),
-                patch("tools.run_async_live_validation.receive_market_stream", request_second_scan),
+                patch("tools.run_async_live_validation.receive_market_stream", scripted_stream),
             ):
                 sequence: list = [rows(symbols[:200]), rows(symbols[200:]), rows(symbols[:200])]
                 if retry:
@@ -416,8 +539,14 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status["price_sweeps"]["successful"], 1)
                 self.assertEqual(status["price_sweeps"]["last_sweep_outcome"], "cutoff")
                 self.assertEqual(status["price_sweeps"]["replacement_pending"], retry)
-                self.assertEqual(status["state"], "incomplete" if retry else "complete")
-                self.assertEqual(comparison["complete"], not retry)
+                self.assertEqual(status["checks"]["price_sweep_coverage"], not retry)
+                covered = problem is None and not case.startswith("initial_age_")
+                self.assertEqual(status["stream_coverage_problem"], problem)
+                self.assertEqual(status["checks"]["stream_observed"], covered)
+                self.assertEqual(status["stream_symbols"], 0)
+                self.assertEqual(status["state"], "complete" if covered and not retry else "incomplete")
+                self.assertEqual(comparison["complete"], covered and not retry)
+                self.assertEqual(comparison["stream_coverage_problem"], problem)
 
     async def test_kr_price_publication_keeps_batch_receipts(self) -> None:
         settings = SimpleNamespace(data={"limits": {}})
@@ -517,15 +646,25 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
         unsubscribed = json.dumps({"type": "message", "topic": "orderbook:us:secret-fixture"})
         bad_book = json.dumps({"type": "message", "topic": "orderbook:us:A", "data": []})
         acknowledgement = json.dumps({
-            "type": "subscriptions", "subscribed": ["trade:us:A", "orderbook:us:A"],
+            "type": "subscriptions", "id": "req-1", "rejected": [], "subscribed": ["trade:us:A", "orderbook:us:A"],
         })
-        invalid_ack = '{"type":"subscriptions","subscribed":[42]}'
-        mismatched_ack = '{"type":"subscriptions","subscribed":["trade:us:A"]}'
+        invalid_ack = '{"type":"subscriptions","id":"req-1","rejected":[],"subscribed":[42]}'
+        mismatched_ack = '{"type":"subscriptions","id":"req-1","rejected":[],"subscribed":["trade:us:A"]}'
         accepted = json.dumps({
             "type": "message", "topic": "orderbook:us:A", "data": self.book(START),
         })
+        denied = json.dumps({
+            "type": "subscriptions", "id": "req-1", "subscribed": ["trade:us:A"],
+            "rejected": [{"target": "orderbook:us:A", "code": "stock-not-found",
+                          "message": "secret-fixture"}],
+        })
         fixtures: list[tuple[tuple[str | bytes, ...], tuple[tuple[str | bytes, str], ...], bool]] = [
             ((malformed,), ((malformed, "invalid_json"),), False),
+            ((accepted, accepted, acknowledgement, accepted, malformed),
+             ((accepted, "before_first_ack"), (malformed, "invalid_json")), True),
+            ((denied, accepted, malformed),
+             ((accepted, "rejected_symbol"), (malformed, "invalid_json")), False),
+            ((denied,), ((denied, "protected_subscription_rejected"),), False),
             (('["secret-fixture"]',), (('["secret-fixture"]', "non_object"),), False),
             ((acknowledgement, '{"type": "secret-fixture"}', accepted, malformed),
              (('{"type": "secret-fixture"}', "unknown_type"), (malformed, "invalid_json")), True),
@@ -550,8 +689,8 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                  False))
         malformed_error = '{"type":"error","error":{"code":"server-shutdown"}}'
         fixtures.append(((malformed_error,), ((malformed_error, "provider_error"),), False))
-        rejection = '{"type":"subscriptions","rejected":["secret-fixture"]}'
-        fixtures.append(((rejection,), ((rejection, "provider_error"),), False))
+        rejection = '{"type":"subscriptions","id":"req-1","subscribed":[],"rejected":["secret-fixture"]}'
+        fixtures.append(((rejection,), ((rejection, "invalid_subscription"),), False))
         for frames, rejected, valid_book_expected in fixtures:
             with (
                 self.subTest(code=rejected[0][1]),
@@ -563,26 +702,35 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 patch("tools.run_async_live_validation.read_spec", return_value=b"{}"),
                 patch("tools.run_async_live_validation.now", return_value=START.isoformat()),
                 patch.object(Runtime, "consume", new=select),
+                patch.object(Runtime, "protected", return_value={"A"} if frames == (denied,) else set()),
             ):
                 connect.reset_mock()
                 ws.send.reset_mock()
                 ws.recv = AsyncMock(side_effect=frames)
                 output = Path(directory) / "run"
                 with self.assertRaisesRegex(SystemExit, "Live validation failed"):
-                    await campaign(output, 30, 100)
+                    await campaign(output, 30, 100, profile="broker-constrained")
                 connect.assert_called_once()
                 self.assertEqual(ws.recv.await_count, len(frames))
                 self.assertEqual(ws.send.await_count, 2)
                 subscription, ping = (call.args[0] for call in ws.send.await_args_list)
                 self.assertEqual(json.loads(subscription), [
+                    {"id": "req-1"},
                     {"type": "trade:us", "codes": ["A"]},
                     {"type": "orderbook:us", "codes": ["A"]},
                 ])
                 self.assertEqual(ping, "PING")
                 status = json.loads((output / "status.json").read_text())
                 self.assertEqual(status["connections"], 1)
-                self.assertEqual(len(status["acks"]), int(acknowledgement in frames))
-                if rejected[0][1] in ("auth-revoked", "provider_error"):
+                self.assertEqual(len(status["acks"]), int(acknowledgement in frames or denied in frames))
+                if denied in frames:
+                    comparison = json.loads((output / "comparison.json").read_text())
+                    for evidence in (status, comparison):
+                        self.assertEqual(evidence["subscription_rejection_codes"], {"stock-not-found": 1})
+                        self.assertEqual(evidence["rejected_topics"], 1)
+                        self.assertEqual(evidence["stream_symbols"], 0)
+                    self.assertFalse(comparison["complete"])
+                if rejected[0][1] in ("auth-revoked", "provider_error", "protected_subscription_rejected"):
                     self.assertEqual(status["api_code"], rejected[0][1])
                     self.assertFalse(retryable_exit({"returncode": 1}, status))
                     if rejected[0][1] == "auth-revoked":
@@ -634,7 +782,10 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 raw = Mock(wraps=StringIO())
                 record = Mock()
                 audit = Mock()
-                ws = Mock(send=AsyncMock(), recv=AsyncMock(return_value=wire))
+                ack = json.dumps({"type": "subscriptions", "id": "req-1", "rejected": [],
+                                  "subscribed": ["trade:us:A", "orderbook:us:A"]})
+                target.protected.return_value = set()
+                ws = Mock(send=AsyncMock(), recv=AsyncMock(side_effect=[ack, wire]))
                 connection = AsyncMock()
                 connection.__aenter__.return_value = ws
                 local_operation = {
@@ -652,7 +803,7 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                             target, gateway, market="US", token="fixture-token",
                             deadline=asyncio.get_running_loop().time() + 10,
                             started=asyncio.get_running_loop().time(), duration=10,
-                            adaptive=True, raw=raw, stats={"connections": 0}, record=record,
+                            adaptive=True, raw=raw, stats={"connections": 0, "acks": []}, record=record,
                             resync=asyncio.Event(), audit=audit, clock=START.isoformat,
                         ),
                         timeout=1,
@@ -660,5 +811,5 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(raised.exception, error)
                 connect.assert_called_once()
                 connection.__aexit__.assert_awaited_once()
-                record.assert_called_once_with("connected", connection=1)
+                self.assertEqual(record.call_count, 2)
                 audit.report_exception.assert_not_called()
