@@ -407,6 +407,10 @@ class Runtime:
         }
 
     def publish(self, kind: str, payload: Any, *, received: str | None = None) -> None:
+        if kind == "book":
+            if received is None:
+                raise ValueError("Book publication requires its observation receipt")
+            seconds(received)
         self.sequence += 1
         self.queue.put_nowait(
             (self.sequence, kind, copy.deepcopy(payload), received or now(), time.monotonic())
@@ -1116,6 +1120,7 @@ class Runtime:
                 "id": f"live:{self.counts['book_events']}",
                 "symbol": self.identifier(symbol),
                 "received_at": at,
+                "source_received_at": received,
                 "book": book,
                 "feature": f,
                 "eligible": symbol in self.candidates
@@ -1773,8 +1778,10 @@ async def fetch_rest_book(
                 "published_sequence": observation.published_sequence,
             }
         else:
-            book = await asyncio.to_thread(client.book, symbol)
-            received = now()
+            def read_book() -> tuple[dict[str, Any], str]:
+                return client.book(symbol), now()
+
+            book, received = await asyncio.to_thread(read_book)
     except ApiError as error:
         await symbol_failure(symbol, error)
         current = time.monotonic()
@@ -1803,10 +1810,7 @@ async def fetch_rest_book(
         )
         + "\n"
     )
-    if isinstance(client, MarketDataGateway):
-        publish("book", (symbol, book), received=received)
-    else:
-        publish("book", (symbol, book))
+    publish("book", (symbol, book), received=received)
 
 
 def journal_identity(

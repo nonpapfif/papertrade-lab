@@ -75,7 +75,7 @@ class AdaptiveTests(unittest.IsolatedAsyncioTestCase):
                     },
                 )
             with patch("tools.run_async_live_validation.now", return_value=current):
-                runtime.publish(kind, payload)
+                runtime.publish(kind, payload, received=current)
                 await asyncio.wait_for(runtime.queue.join(), 1)
 
         worker = asyncio.create_task(runtime.consume())

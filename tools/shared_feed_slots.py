@@ -17,7 +17,7 @@ from papertrade.clock import utc_iso as now
 from papertrade.core import Settings
 from papertrade.jsonio import journal_json as encode
 from tools.adaptive_journal import AdaptiveJournal, JournalError
-from tools.async_layered_paper import ProcessingClock
+from tools.async_layered_paper import ProcessingClock, seconds
 from tools.runtime_audit import DISPATCH_BACKLOG_TIMEOUT, DISPATCH_TIMEOUT, RuntimeAudit
 from tools.slot_control import IDENTIFIER, SlotCommand, SlotControl
 from tools.strategy_catalog import ENTRY_OPTIONS
@@ -204,6 +204,10 @@ class SharedFeedSlots:
         }
 
     def publish(self, kind: str, payload: Any, *, received: str | None = None) -> None:
+        if kind == "book":
+            if received is None:
+                raise ValueError("Book publication requires its observation receipt")
+            seconds(received)
         self.sequence += 1
         self.queue.put_nowait(
             (

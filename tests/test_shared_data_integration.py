@@ -59,6 +59,21 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "bids": [{"price": "9.99", "volume": "100"}],
         }
 
+    async def test_rest_publication_retains_response_completion_through_cache_hit(self) -> None:
+        def response(symbol: str) -> dict[str, object]:
+            self.current += timedelta(seconds=2)
+            return self.book(START)
+
+        self.client.book.side_effect = response
+        publish = Mock()
+        await fetch_rest_book(self.gateway, "A", StringIO(), publish, AsyncMock())
+        completion = (START + timedelta(seconds=2)).isoformat()
+        publish.assert_called_once_with("book", ("A", self.book(START)), received=completion)
+        self.current += timedelta(seconds=3)
+        cached = await self.gateway.book("US", "A", max_age=60)
+        self.assertIn("A", cached.cache_hits)
+        self.assertEqual(cached.require("A").received_time, completion)
+
     async def test_ws_book_prevents_duplicate_rest_and_account_lag_does_not_trigger_repair(
         self,
     ) -> None:

@@ -54,7 +54,9 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
             1,
         ):
             result = await runner.apply(
-                sequence, {"first": AccountAction("book", row, stamp(sequence))}
+                sequence, {"first": AccountAction(
+                    "book", {**row, "source_received_at": row["received_at"]}, row["received_at"]
+                )}
             )
             runner.commit()
             self.assertTrue(result["first"].accepted_book)
@@ -64,7 +66,7 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
                     "symbol": row["symbol"],
                     "event_id": row["id"],
                     "source_at": row["book"]["timestamp"],
-                    "received_at": stamp(sequence),
+                    "received_at": row["received_at"],
                     "decision_at": row["received_at"],
                     "currency": "USD",
                     "midpoint": mirror.prices[row["symbol"]],
@@ -94,6 +96,28 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mirror.book.positions)
         self.assertTrue(mirror.pending)
         self.assertEqual(child.book.closed_net, mirror.book.closed_net)
+
+    async def test_original_receipt_survives_queue_delay_and_worker_restart(self) -> None:
+        account = AsyncLayeredPaper(100, policy="trend")
+        reference = account.fork()
+        self.addAsyncCleanup(reference.close)
+        runner = self.executor(a=account)
+        for sequence, (source, receipt, process) in enumerate(
+            ((0, 0, 0), (0.5, 0.999999, 2), (2.5, 3, 4)), 1
+        ):
+            row = event(at=process, source_received_at=stamp(receipt))
+            row["book"]["timestamp"] = stamp(source)
+            await reference.submit(row)
+            await runner.apply(sequence, {"a": AccountAction("book", row, stamp(receipt))})
+            runner.commit()
+            self.assertEqual(account.summary(), reference.summary())
+            self.assertEqual(account.book.liquidity, reference.book.liquidity)
+            self.assertEqual(len(account.book.order_attempts), int(sequence == 3))
+            if sequence != 3:
+                self.assertTrue(account.pending)
+                runner.close()
+                runner = self.executor(a=account)
+        self.assertEqual(len(account.book.trades), 1)
 
     async def test_same_source_marks_depth_and_acceptance_survive_worker_restart(self) -> None:
         account = AsyncLayeredPaper(25_000, market=KR, policy="trend")
@@ -449,13 +473,14 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
         await runner.apply(1, {"a": AccountAction("book", event())})
         runner.commit()
         exchange = runner._exchange
-        actions = {"a": AccountAction("book", event(at=2), stamp(3))}
+        payload = {**event(at=2), "source_received_at": stamp(2)}
+        actions = {"a": AccountAction("book", payload, stamp(2))}
         prior = account.summary()
         replacements = {
             "symbol": 42,
             "event_id": "other",
             "source_at": stamp(3),
-            "received_at": stamp(2),
+            "received_at": stamp(3),
             "decision_at": stamp(3),
             "currency": "KRW",
             "midpoint": 42.0,

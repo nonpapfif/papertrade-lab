@@ -21,7 +21,7 @@ from papertrade.api import ApiError
 from papertrade.clock import utc_iso as now
 from papertrade.core import SafetyError, Settings
 from papertrade.jsonio import private_json
-from tools.async_layered_paper import AsyncLayeredPaper
+from tools.async_layered_paper import AsyncLayeredPaper, seconds
 from tools.layered_paper import (
     FAMILIES,
     Feature,
@@ -52,6 +52,14 @@ SOURCES = (
 )
 
 
+# Historical validate_toss_stream.py producers that stamped each decoded ws.recv frame.
+CAPTURE_RECEIPT_SOURCES = frozenset({
+    "d47b6051099d7de28a7c80201ab5806b2b8d1b550763b0e0a1bf73448bbb04fa",  # 9f8fcfe
+    "da1d9bcfebc24fdef58d43bec1d1d373ae22eb2196495c80d5fdb6f7c44eb602",  # 5b429f4
+    "e817b01941066eed47ff8518c45f5cde9176e4b33c479ca191e9eaa58be8ab15",  # 51ae9e4
+})
+
+
 def parse(at: str) -> float:
     return datetime.fromisoformat(at).timestamp()
 
@@ -79,6 +87,9 @@ def variations() -> list[dict[str, Any]]:
 
 
 def read_recording(capture: Path, ids: dict[str, int]) -> tuple[dict, dict]:
+    manifest = json.loads((capture / "manifest.json").read_text())
+    if manifest.get("source_sha256") not in CAPTURE_RECEIPT_SOURCES:
+        raise ValueError("Unknown recording source for quote receipt")
     books: dict[int, list[dict[str, Any]]] = {s: [] for s in ids.values()}
     features: dict[int, list[tuple[float, Any]]] = {s: [] for s in ids.values()}
     with gzip.open(capture / "core-frames.jsonl.gz", "rt") as stream:
@@ -86,8 +97,12 @@ def read_recording(capture: Path, ids: dict[str, int]) -> tuple[dict, dict]:
             event = json.loads(line)
             f = event["frame"]
             if f["topic"].startswith("orderbook:"):
-                symbol = ids[f["topic"].rsplit(":", 1)[1]]
-                books[symbol].append({"received_at": event["received_at"], **f["data"]})
+                provider_symbol = f["topic"].rsplit(":", 1)[1]
+                if f["data"].get("symbol", provider_symbol) != provider_symbol:
+                    raise ValueError("Recorded quote does not match its topic")
+                seconds(event["received_at"])
+                symbol = ids[provider_symbol]
+                books[symbol].append({**f["data"], "received_at": event["received_at"]})
     for path in sorted(capture.glob("rest-*.json.gz")):
         with gzip.open(path, "rt") as stream:
             data = json.load(stream)
@@ -185,6 +200,7 @@ async def replay_case(
                     "id": f"{symbol}:{index}",
                     "symbol": symbol,
                     "received_at": row["received_at"],
+                    "source_received_at": row["received_at"],
                     "book": quote,
                     "feature": current_feature(symbol, tick),
                     "eligible": symbol in admitted,
