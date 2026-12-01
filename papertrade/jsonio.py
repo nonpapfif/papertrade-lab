@@ -41,11 +41,6 @@ def compact_unicode_json(value: object) -> str:
     return _compact_json(value, ensure_ascii=False)
 
 
-def recorded_json(value: object) -> str:
-    """Preserve insertion order and Unicode while rejecting non-finite recorded values."""
-    return _compact_json(value, ensure_ascii=False, allow_nan=False)
-
-
 def archive_json(value: object) -> str:
     """Preserve the archive's sorted-key Unicode bytes."""
     return _compact_json(value, ensure_ascii=False, sort_keys=True)
