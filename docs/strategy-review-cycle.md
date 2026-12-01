@@ -1,21 +1,14 @@
 # Paired strategy review
 
-Paired review supports KR only. Run one dated paper comparison after reviewing a recorded loss. The command freezes the market
-calendar, source tree, evidence hash, strategy settings, starting capital, and decision rule
-before opening. It writes to a new output directory and leaves the original experiment records
-available for replay.
+Finished KR sessions can still be reviewed. Paired starts and executable next plans are on
+hold because the recorded wall-clock receipt delay does not prove elapsed time. The hold
+applies to fresh starts, previous decisions and frozen plans. It requires a reviewed code
+change to lift. Direct scheduler and campaign runs remain subject to separate live-session
+approval. The installed Docker cutover job uses a different checkout.
 
 | Market | Loss evidence | Incumbent and candidate |
 | --- | --- | --- |
 | KR | November 9 audited loss replay, `audited-snapshot-check.json` | Rebound with equal allocation. The candidate requires positive proceeds after entry and exit costs at the rebound target. |
-
-Run the command before the specified market opens. It waits for the verified date and opening.
-Keep the process and its checkout available through close.
-
-```sh
-python -m tools.strategy_review_cycle --market KR --day YYYY-MM-DD \
-  --evidence /absolute/audited-snapshot-check.json --output /absolute/new-kr-experiment
-```
 
 Each new comparison uses two independent equally funded paper accounts. Account balances
 and positions remain recorded in their own sessions. A later comparison is a separately
@@ -52,8 +45,8 @@ a closing range at the observation cut.
 | Positive point or lower return, eligible fills and comparable incumbent | Retest the frozen pair on an unseen session |
 | Positive result with uncertain fill eligibility or no comparable incumbent | Hold for human review |
 
-A handoff can run only when both the saved terminal decision and the recomputed verdict
-are `retest`. A disagreement records both verdicts and requires human review. The loader
+A finished review can still record `retest`. Its next plan records `hold_paired_sessions`
+unless the opening has elapsed, in which case `hold_elapsed` takes precedence. A disagreement records both verdicts and requires human review. The loader
 checks the archived decision again before accepting an executable plan.
 
 A comparable incumbent range yields a range for the gap. A missing incumbent valuation cannot
@@ -62,17 +55,13 @@ a strategy.
 
 ## Linked comparisons
 
-Use `--previous-decision /absolute/decision.json` only with the same market, capital and loss
-evidence. Before opening the next session the CLI verifies the prior plan, resolves the canonical
+The following checks describe linked comparisons behind the hold. They require the same market, capital and loss evidence. Before opening the next session the CLI verifies the prior plan, resolves the canonical
 terminal report within its run directory, checks its digest, and recomputes the decision with
 the original runner exit and frozen profiles. A recorded host or container path is provenance.
 Both the saved and recomputed decisions must be retest. A repair blocks the linked comparison.
 An incomplete pair can still establish a candidate loss when its own evidence is eligible.
 
-A missing or unverifiable report blocks the linked run. Review the earlier record before
-explicitly starting a separate comparison with the original loss evidence. A fresh experiment
-does not inherit or erase the earlier failure. The CLI cannot identify every deliberate fresh
-rerun. No refusal starts one automatically.
+A missing or unverifiable report blocks a linked comparison. No refusal starts a fresh run.
 
 A KR verdict requires exactly one rebound-entry-cost slot. Its offset-aware start must
 precede the frozen plan end. A lineage or continued_from field disqualifies it, including
