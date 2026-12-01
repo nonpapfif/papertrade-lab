@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
+import json
 import math
+import os
+import stat
+import tempfile
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -152,6 +157,117 @@ def valuation_fields(account: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def fresh_slot(report: dict[str, Any], planned_end: object) -> dict[str, Any] | None:
+    slots = report.get("shared_slots")
+    if not isinstance(slots, list) or len(slots) != 1 or not isinstance(slots[0], dict):
+        return None
+    slot = slots[0]
+    if slot.get("slot_id") != SLOT or "continued_from" in slot or "lineage" in slot:
+        return None
+    try:
+        start = datetime.fromisoformat(slot["started_at"])
+        end = datetime.fromisoformat(planned_end) if isinstance(planned_end, str) else None
+        if end is None or start.utcoffset() is None or end.utcoffset() is None or start >= end:
+            return None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return slot
+
+
+def _decision_inputs(row: dict[str, Any]) -> tuple[Any, ...]:
+    interval = row.get("closing_liquidation_range") or {}
+    numbers = (
+        row["closed_net_realized"], row.get("initial_equity"), row.get("equity"),
+        row.get("estimated_bid_liquidation_equity"), row.get("open_positions"),
+        row.get("closed", 0), interval.get("low"), interval.get("high"),
+    )
+    for value in numbers:
+        if value is not None and (type(value) not in (float, int) or not math.isfinite(value)):
+            raise ValueError("Invalid numeric comparison evidence")
+    flags = (row.get("comparison_eligible"), interval.get("point_eligible"),
+             interval.get("ineligible_quote"))
+    if any(flag is not None and type(flag) is not bool for flag in flags):
+        raise ValueError("Invalid comparison eligibility")
+    return (*numbers, *flags, interval.get("reason"), row.get("input_sha256"))
+
+
+def _verdict_account(role: str, details: Any) -> tuple[dict[str, Any], bool]:
+    metrics: dict[str, Any] = {}
+    if not isinstance(details, dict):
+        return valuation_fields({}), False
+    paper = details.get("paper")
+    valid = paper is None or isinstance(paper, dict)
+    paper = (paper or {}) if valid else {}
+    raw = paper.get("account", {})
+    if not isinstance(raw, dict):
+        valid, raw = False, {}
+    account = {**details, "paper": {**paper, "account": raw}}
+    slot = {"slot_id": SLOT, "comparison": {"accounts": {role: account}}}
+    try:
+        metrics = compact_rows({"shared_slots": [slot]}, "KRW")[SLOT][role]
+        for field in ("initial_equity", "equity", "bid_liquidation_equity_estimate_krw",
+                      "closed_net_realized_krw"):
+            value = raw.get(field)
+            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                valid = False
+        interval = raw.get("closing_liquidation_range")
+        valid = valid and (interval is None or isinstance(interval, dict))
+        _decision_inputs(metrics)
+        return_range(metrics)
+        valid = valid and all(raw.get(key) is not None for key in (
+            "initial_equity", "equity", "closed", "open_positions", "closed_net_realized_krw",
+        ))
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        valid = False
+    try:
+        metrics.update(valuation_fields(metrics))
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        metrics.update(valuation_fields({}))
+        valid = False
+    return metrics, valid
+
+
+def evaluate(
+    market: str, report: dict[str, Any], ok: bool, planned_end: object
+) -> dict[str, Any]:
+    if market != "KR":
+        raise ValueError("Paired review supports KR only")
+    slot = fresh_slot(report, planned_end)
+    rows = report.get("shared_slots")
+    rows = rows if isinstance(rows, list) else []
+    selected = next((row for row in reversed(rows)
+                     if isinstance(row, dict) and row.get("slot_id") == SLOT), {})
+    sole = len(rows) == 1
+    source = rows[0] if sole and isinstance(rows[0], dict) else selected
+    comparison = source.get("comparison")
+    pair = comparison.get("accounts") if isinstance(comparison, dict) else None
+    pair = pair if isinstance(pair, dict) else {}
+    accounts = []
+    for role in ROLES:
+        details = pair.get(role)
+        metrics, valid = _verdict_account(role, details if selected else None)
+        metrics["input_sha256"] = (
+            details.get("input_sha256") if sole and isinstance(details, dict) else None
+        )
+        accounts.append((metrics, valid))
+    (a, valid_a), (b, valid_b) = accounts
+    feed = report.get("shared_feed")
+    complete = (
+        slot is not None and ok and valid_a and valid_b and report.get("state") == "complete"
+        and isinstance(feed, dict) and feed.get("complete") is True
+        and bool(a["input_sha256"]) and a["input_sha256"] == b["input_sha256"]
+        and a.get("initial_equity") == b.get("initial_equity")
+        and all(row.get("comparison_eligible") is True for row in (a, b))
+    )
+    traded = complete and b.get("closed", 0) > 0
+    return {
+        **account_decision(a, b, complete, traded),
+        "return_basis": "Estimated liquidation after costs",
+        "incumbent": a,
+        "candidate": b,
+    }
+
+
 def _artifact(path: Path, root: Path) -> dict[str, str]:
     return {"path": str(path.resolve().relative_to(root.resolve())), "sha256": file_digest(path)}
 
@@ -163,13 +279,20 @@ def run_artifact(run: Path, path: Path) -> Path:
     return resolved
 
 
+class UnexpectedResultPath(ValueError):
+    pass
+
+
 def result_path_for(run: Path) -> Path:
     schedule = run / "schedule"
     status = read_json(run_artifact(run, schedule / "status.json"))
     restarts = status.get("restarts")
     if not isinstance(restarts, list) or not all(isinstance(row, dict) for row in restarts):
         raise TypeError("Missing or malformed schedule restart history")
-    return run_artifact(run, run_status_path(schedule, status))
+    path = run_status_path(schedule, status)
+    if run.resolve() / path.relative_to(run) != path.resolve():
+        raise UnexpectedResultPath("Expected a regular result inside the run")
+    return run_artifact(run, path)
 
 
 def _money(value: Any) -> Decimal:
@@ -273,7 +396,9 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         artifacts["plan"] = _artifact(plan_path, run)
         artifacts["calendar"] = _artifact(run / "calendar.json", run)
         artifacts["decision"] = _artifact(decision_path, run)
-        decision = read_json(decision_path)
+        decision = json.loads(_verified_bytes(decision_path, artifacts["decision"]["sha256"]))
+        if json.loads(_verified_bytes(plan_path, artifacts["plan"]["sha256"])) != plan:
+            raise RuntimeError("Frozen plan changed during review")
         review["saved_decision"] = decision.get("decision")
         if decision["plan_sha256"] != artifacts["plan"]["sha256"] or (
             decision["market"],
@@ -284,11 +409,17 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         artifacts["result"] = _artifact(result_path, run)
         if decision["result_sha256"] != artifacts["result"]["sha256"]:
             raise ValueError("Terminal result digest does not match its decision")
-        report = read_json(result_path)
+        try:
+            verified = _verified_bytes(result_path, decision["result_sha256"])
+        except (OSError, ValueError) as error:
+            raise RuntimeError("Terminal result changed during verification") from error
+        report = json.loads(verified)
         review["terminal_state"] = report["state"]
         journal = run / "schedule" / "journal.sqlite3"
         if journal.is_file():
             artifacts["journal"] = _artifact(journal, run)
+        if fresh_slot(report, plan.get("end")) is None:
+            return review, False
         accounts, limitations, journal_complete = _kr_review(report, journal)
         review.update(accounts=accounts, limitations=limitations)
         a, b = (accounts[role] for role in ROLES)
@@ -301,14 +432,13 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             and a["input_sha256"] == b["input_sha256"]
             and a["comparison_eligible"]
             and b["comparison_eligible"]
-            and len(report["shared_slots"]) == 1
         )
         for row in (a, b):
             row.update(valuation_fields(row))
         review["return_basis"] = "Estimated liquidation after costs"
         complete = (
             complete
-            and decision["runner_exit"] == 0
+            and type(decision["runner_exit"]) is int and decision["runner_exit"] == 0
         )
         if complete:
             verdict = account_decision(
@@ -316,10 +446,14 @@ def _review(run: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             )
             review.update(verdict)
             complete = verdict["decision"] != "repair_evidence"
+            if complete and verdict["decision"] == "retest":
+                complete = evaluate(market, report, True, plan.get("end"))["decision"] == "retest"
             if complete:
                 review["quality"] = "qualified"
         return review, complete
-    except (OSError, ValueError, TypeError, KeyError, JournalError, InvalidOperation) as error:
+    except UnexpectedResultPath:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, JournalError, InvalidOperation) as error:
         review["limitations"].append(str(error))
         return review, False
 
@@ -432,6 +566,33 @@ def write_handoff(
                 observed = review["previous_artifacts"].get(name)
                 if observed and file_digest(archive) != observed["sha256"]:
                     raise ValueError(f"Prior {name} changed during review")
+        prior_result = None
+        if result_link := review["previous_artifacts"].get("result"):
+            source = result_path_for(run)
+            digest = result_link["sha256"]
+            saved = read_json(output / "prior-decision.json")
+            if source.stat().st_uid != os.geteuid():
+                raise ValueError("Cannot preserve result ownership")
+            if saved.get("result_sha256") != digest or _artifact(source, run) != result_link:
+                raise ValueError("Terminal result changed during review")
+            raw = _verified_bytes(source, digest)
+            target = output / "prior-result.json"
+            if target.is_symlink():
+                raise ValueError("Unexpected prior-result.json symlink")
+            fd, tmp = tempfile.mkstemp(dir=output, prefix=".prior-result-")
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    os.fchmod(stream.fileno(), source.stat().st_mode & 0o600)
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if result_path_for(run) != source or file_digest(source) != digest:
+                    raise ValueError("Terminal result changed during copy")
+                os.replace(tmp, target)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+            _verified_bytes(target, digest)
+            prior_result = {"path": target.name, "sha256": digest}
         prior_decision = output / "prior-decision.json"
         atomic_json(
             next_path,
@@ -448,6 +609,7 @@ def write_handoff(
                 "evidence": plan["evidence"],
                 "evidence_sha256": plan["evidence_sha256"],
                 "previous_day": plan["day"],
+                "previous_result": prior_result,
                 "previous_plan": _artifact(output / "prior-plan.json", output),
                 "previous_decision": _artifact(prior_decision, output)
                 if prior_decision.is_file()
@@ -461,13 +623,25 @@ def write_handoff(
         return executable
 
 
-def _linked(path: Path, link: dict[str, str], name: str) -> Path:
-    if link["path"] != name:
-        raise ValueError("Frozen next-session plan contains an unexpected artifact path")
-    target = path.with_name(name)
-    if file_digest(target) != link["sha256"]:
-        raise ValueError(f"Frozen next-session plan does not match {name}")
-    return target
+def _verified_bytes(path: Path, digest: object) -> bytes:
+    if path.is_symlink():
+        raise ValueError(f"Unexpected symlink: {path.name}")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"Expected a regular artifact: {path.name}")
+        data = stream.read()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"Frozen next-session plan does not match {path.name}")
+    return data
+
+
+def _linked(path: Path, link: Any, name: str) -> dict[str, Any]:
+    if not isinstance(link, dict) or link.get("path") != name:
+        raise ValueError(f"Missing or unexpected artifact path for {name}")
+    value = json.loads(_verified_bytes(path.with_name(name), link.get("sha256")))
+    if not isinstance(value, dict):
+        raise TypeError(f"Expected JSON object: {name}")
+    return value
 
 
 def load_next_plan(path: Path, market: str, day: str) -> dict[str, Any]:
@@ -478,11 +652,11 @@ def load_next_plan(path: Path, market: str, day: str) -> dict[str, Any]:
         raise ValueError("Next-session plan is blocked or intended for another market/date")
     if plan["action"] != "retest":
         raise ValueError("Next-session plan requires a profitable candidate retest")
-    prior_path = _linked(path, plan["previous_plan"], "prior-plan.json")
-    decision_path = _linked(path, plan["previous_decision"], "prior-decision.json")
-    review_path = _linked(path, plan["review"], "review.json")
-    calendar_path = _linked(path, plan["calendar"], "next-calendar.json")
-    prior, decision, review = map(read_json, (prior_path, decision_path, review_path))
+    report = _linked(path, plan.get("previous_result"), "prior-result.json")
+    prior = _linked(path, plan["previous_plan"], "prior-plan.json")
+    decision = _linked(path, plan["previous_decision"], "prior-decision.json")
+    review = _linked(path, plan["review"], "review.json")
+    calendar = _linked(path, plan["calendar"], "next-calendar.json")
     if decision.get("decision") != "retest":
         raise ValueError("Stale executable plan: the saved decision must be retest")
     if (
@@ -492,26 +666,35 @@ def load_next_plan(path: Path, market: str, day: str) -> dict[str, Any]:
         or plan["evidence_sha256"] != prior["evidence_sha256"]
         or plan["evidence"] != prior["evidence"]
         or decision["plan_sha256"] != plan["previous_plan"]["sha256"]
+        or decision["result_sha256"] != plan["previous_result"]["sha256"]
         or decision["result_sha256"] != plan["previous_artifacts"]["result"]["sha256"]
         or plan["previous_decision"]["sha256"] != plan["previous_artifacts"]["decision"]["sha256"]
         or plan["previous_artifacts"] != review["previous_artifacts"]
-        or decision.get("runner_exit") != 0
+        or type(decision.get("runner_exit")) is not int or decision["runner_exit"] != 0
         or review["quality"] != "qualified"
         or review["executable"] is not True
         or review["action"] != plan["action"]
     ):
         raise ValueError("Next-session plan does not reconcile with its evidence")
+    recomputed = evaluate(market, report, True, prior.get("end"))
+    if recomputed["decision"] != "retest" or review.get("recomputed_decision") != "retest":
+        raise ValueError("Stale executable plan: copied result must qualify for retest")
+    if any(recomputed[role]["initial_equity"] != prior["capital"] for role in ROLES):
+        raise ValueError("Copied result capital differs from the frozen plan")
     strategies = prior["strategies"].copy()
     action, _ = _recommend(review, True)
     if action != "retest":
         raise ValueError(f"Stale executable plan: the net liquidation rule requires {action}")
+    for role in ROLES:
+        if _decision_inputs(review["accounts"][role]) != _decision_inputs(recomputed[role]):
+            raise ValueError("Review account differs from the copied result")
     if plan["strategies"] != strategies:
         raise ValueError("Next-session strategy settings do not match the reviewed decision")
     start, end = (datetime.fromisoformat(plan[field]) for field in ("start", "end"))
     venue = KR
-    if (start, end) != venue.session(read_json(calendar_path), day):
+    if (start, end) != venue.session(calendar, day):
         raise ValueError("Next-session plan has an invalid market window")
-    plan["previous_decision"]["path"] = str(decision_path.resolve())
+    plan["previous_decision"]["path"] = str(path.with_name("prior-decision.json").resolve())
     return plan
 
 
