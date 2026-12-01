@@ -13,7 +13,7 @@ package uses the standard library. Live streaming uses the `websocket-probe` ext
 TradingAgents sessions use the `research` extra and the configured Codex CLI. Local isolated
 predictors and the deployed background jobs use macOS.
 
-This checkout also includes [Toss Trading Lab](docs/toss-trading-lab/README.md). It has its own
+This checkout also includes [Toss Trading Lab](apps/toss-trading-lab/README.md). It has its own
 package, CLI, test suite, and paper ledgers. Both applications use the research source in
 `papertrade/research/`.
 
@@ -73,7 +73,8 @@ Set `PAPERTRADE_DAY_TRADER_SOURCE` to the pinned Day Trader checkout to include 
 fixture tests. See [execution and recovery](docs/execution.md) for the next operational check.
 
 From the same checkout root, run `python3.12 -m unittest discover -s toss_tests` for the
-Toss Trading Lab suite. Install `./tosslab[research]` to include its pinned graph tests.
+Toss Trading Lab suite. Install `./apps/toss-trading-lab[research]` to include its pinned graph
+tests.
 
 ## Reference guides
 
