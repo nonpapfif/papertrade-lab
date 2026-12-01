@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from papertrade.ai import strict_object_schema
 from papertrade.core import SafetyError, Settings
 from papertrade.jsonio import atomic_json, read_json
 from tools.autotest_jobs import ROOT, poll_job, start_job
@@ -15,19 +16,8 @@ from tools.kr_comparison_ai import ASTRA, request_review
 from tools.paper_campaign.policy import fingerprint
 from tools.runtime_audit import RuntimeAudit
 
-SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": [
-        "quality",
-        "reason",
-        "next_slots",
-        "branch_source",
-        "branch_account",
-        "branch_target",
-        "park_slot",
-    ],
-    "properties": {
+SCHEMA: dict[str, Any] = strict_object_schema(
+    {
         "quality": {"type": "string", "enum": ["sufficient", "degraded"]},
         "reason": {"type": "string"},
         "next_slots": {"type": "array", "items": {"type": "string"}},
@@ -35,8 +25,8 @@ SCHEMA: dict[str, Any] = {
         "branch_account": {"type": "string", "enum": ["", "incumbent", "candidate"]},
         "branch_target": {"type": "string"},
         "park_slot": {"type": "string"},
-    },
-}
+    }
+)
 INSTRUCTIONS = """Review the supplied paper-market evidence only. Assess data quality and
 coverage first. If insufficient, report degraded, keep the current plan, and leave branch
 fields empty. Compare fee-inclusive marked return, drawdown, and consistency across distinct
