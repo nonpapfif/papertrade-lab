@@ -5,11 +5,11 @@ from __future__ import annotations
 import copy
 import math
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import ROUND_CEILING, Decimal
-from typing import Any
+from typing import Any, cast
 
 from tools.paper_market import KR, US, PaperMarket
 from tools.paper_market import us_limit_price as us_limit_price  # noqa: PLC0414 - public import
@@ -735,73 +735,46 @@ class LiveWeekEngine(WeekEngine):
         self.execution.frame = frame
         super().step(frame)
 
-    def _actual_step(
+    def _position_exit_prices(
         self,
-        state: dict[str, Any],
+        book: Book,
         frame: dict[str, Any],
         fresh: dict[int, float],
-        entry_allowed: bool,
-    ) -> None:
+        symbols: Iterator[int],
+    ) -> dict[int, float]:
         if self.execution.mode != "quotes":
-            super()._actual_step(state, frame, fresh, entry_allowed)
-            return
-        book: ExecutionBook = state["book"]
-        owners = state["owners"]
-        at, tick = frame["at"], frame["tick"]
-        for identifier in sorted(set(owners.values())):
-            executable = {}
-            for symbol, owner in owners.items():
-                if owner != identifier or symbol not in book.positions:
-                    continue
-                initial = frame.get("decision_orderbooks", {}).get(symbol)
-                if initial is None and self.execution.schedule.get("allow_partial_exits", 0):
-                    initial = frame.get("orderbooks", {}).get(symbol)
-                if initial is not None:
-                    try:
-                        age = (
-                            datetime.fromisoformat(frame.get("decision_at", frame["at"]))
-                            - datetime.fromisoformat(initial["timestamp"])
-                        ).total_seconds()
-                        bids = [
-                            float(r["price"]) for r in initial["bids"] if float(r["volume"]) >= 1
-                        ]
-                        if (
-                            initial.get("currency") == "USD"
-                            and 0 <= age <= 60
-                            and bids
-                            and all(math.isfinite(p) and p > 0 for p in bids)
-                        ):
-                            executable[symbol] = max(bids)
-                    except (KeyError, TypeError, ValueError):
-                        book._failure("decision_quote_invalid")
-                else:
-                    execution = book._execution(
-                        symbol, "SELL", int(book.positions[symbol].quantity), self.prices[symbol]
-                    )
-                    if execution is not None:
-                        executable[symbol] = execution[0]
-            if not executable:
+            return super()._position_exit_prices(book, frame, fresh, symbols)
+        execution_book = cast(ExecutionBook, book)
+        executable: dict[int, float] = {}
+        for symbol in symbols:
+            if symbol not in book.positions:
                 continue
-            config = self.config_by_id[identifier]
-            book.config = config
-            curve_length, trade_length = len(book.curve), len(book.trades)
-            book.step(
-                at,
-                tick,
-                executable,
-                self.prices,
-                frame["ranks"][config["signal"]][self.market_index],
-                False,
-            )
-            del book.curve[curve_length:]
-            for trade in book.trades[trade_length:]:
-                trade.update(configuration=identifier, day=self.day)
-            owners = {symbol: owner for symbol, owner in owners.items() if symbol in book.positions}
-            state["owners"] = owners
-        if state["policy"].get("allocation") == "family_ensemble":
-            self._ensemble_entries(state, frame, fresh, entry_allowed)
-        else:
-            self._winner_entries(state, frame, fresh, entry_allowed)
+            initial = frame.get("decision_orderbooks", {}).get(symbol)
+            if initial is None and self.execution.schedule.get("allow_partial_exits", 0):
+                initial = frame.get("orderbooks", {}).get(symbol)
+            if initial is not None:
+                try:
+                    age = (
+                        datetime.fromisoformat(frame.get("decision_at", frame["at"]))
+                        - datetime.fromisoformat(initial["timestamp"])
+                    ).total_seconds()
+                    bids = [float(row["price"]) for row in initial["bids"] if float(row["volume"]) >= 1]
+                    if (
+                        initial.get("currency") == "USD"
+                        and 0 <= age <= 60
+                        and bids
+                        and all(math.isfinite(price) and price > 0 for price in bids)
+                    ):
+                        executable[symbol] = max(bids)
+                except (KeyError, TypeError, ValueError):
+                    execution_book._failure("decision_quote_invalid")
+            else:
+                execution = execution_book._execution(
+                    symbol, "SELL", int(book.positions[symbol].quantity), self.prices[symbol],
+                )
+                if execution is not None:
+                    executable[symbol] = execution[0]
+        return executable
 
     def quote_requests(self, frame: dict[str, Any]) -> set[int]:
         if self.execution.mode == "last":
