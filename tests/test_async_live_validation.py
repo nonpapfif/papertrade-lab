@@ -542,13 +542,14 @@ class ComparisonTests(RuntimeTests):
             result = json.loads((output / "comparison.json").read_text())
             self.assertFalse(result["complete"])
             self.assertEqual(result["state"], "interrupted")
+            self.assertEqual(result["observation_status"], "inconclusive")
             self.assertEqual(result["qualification"], "not_assessed")
             self.assertTrue(result["source_unchanged"])
             self.assertTrue(result["input_files_sha256"])
             self.assertGreater(result["accounts"]["incumbent"]["paper"]["reserved_cash"], 0)
             before = copy.deepcopy(result["accounts"])
             with patch("tools.run_async_live_validation.ROOT", output):
-                write_comparison(output, {"state": "complete"}, r)
+                write_comparison(output, {"state": "complete", "checks": {"stream_observed": True}}, r)
             completed = json.loads((output / "comparison.json").read_text())
             self.assertTrue(completed["complete"])
             self.assertTrue(completed["freeze_matches"])
@@ -563,10 +564,13 @@ class ComparisonTests(RuntimeTests):
             (output / "events.jsonl").write_text("observations\n")
             source.write_text("changed\n")
             with patch("tools.run_async_live_validation.ROOT", output):
-                write_comparison(output, {"state": "complete"}, r)
+                write_comparison(output, {
+                    "state": "failed", "stream_usable_ack_seen": True, "market_messages": 1,
+                }, r)
             changed = json.loads((output / "comparison.json").read_text())
             self.assertFalse(changed["complete"])
             self.assertFalse(changed["source_unchanged"])
+            self.assertEqual(changed["observation_status"], "observed_short_sample")
             self.assertEqual(changed["accounts"], before)
 
     async def test_clock_expires_both_reservations_and_changed_policy_is_visible(self) -> None:
