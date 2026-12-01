@@ -1,8 +1,8 @@
 # KR Docker strategy cycle
 
 The KR service reviews sealed KR evidence and prepares a dated handoff. It uses the prior
-exchange calendar, checks the saved and recomputed verdicts and launches a comparison only
-for an eligible future session. A blocked handoff stops the cycle. A claimed output directory
+exchange calendar and checks the saved and recomputed verdicts. Current source starts no
+comparison. A new retest produces a blocked handoff and stops the cycle. A claimed output directory
 cannot be reused. The market lock prevents concurrent cycles on the same output root.
 
 Build inputs are the Dockerfile and a Finance bundle staged from the intended source:
@@ -34,7 +34,9 @@ Read historical reports with their execution source. The external Day Trader che
 sealed reports, journals and images remain preserved.
 
 The detached handoff carries its verified prior-result.json alongside the prior plan
-and decision. An old executable handoff without that copy is refused unchanged. Its
-lifecycle.json can still show next_plan_ready. The Docker cycle records the current
-failure in its separate KR-lifecycle.json and exits before launching the comparison.
+and decision. When an existing executable plan matches the handoff inputs, the cycle records
+`blocked` in `lifecycle.json` before the loader refuses the plan. The hold takes effect
+before the loader checks for a missing result copy. The plan and its linked evidence stay
+unchanged. If the cycle stops before reaching the loader path, an older `next_plan_ready`
+phase can remain. Docker records failures caught by `main()` in `KR-lifecycle.json`.
 Neither status file authorizes a run.
