@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import os
+import pickle
 import signal
 import subprocess
 import unittest
@@ -403,6 +404,44 @@ class AccountExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(rejected["a"].accepted_book)
         self.assertEqual(runner.accounts["a"]._books, {})
         self.assertIs(US, AsyncLayeredPaper(100).fork().context.market)
+
+    async def test_parent_rejects_only_the_corrupted_book_acceptance_flag(self) -> None:
+        normal = kr_event(1)
+        normal["eligible"] = False
+        no_mark = kr_event(2)
+        no_mark["book"]["bids"] = []
+        duplicate = {**no_mark, "id": "same-source", "received_at": kr_event(3)["received_at"]}
+        def flip_flag(exchange: Any, *args: Any) -> dict[str, Any]:
+            replies = exchange(*args)
+            result = replies["a"]
+            replies["a"] = replace(result, accepted_book=not result.accepted_book)
+            return replies
+
+        for row, accepted, has_mark in (
+            (normal, True, True), (no_mark, True, False), (duplicate, False, False)
+        ):
+            with self.subTest(event=row["id"]):
+                account = AsyncLayeredPaper(30_000, market=KR)
+                runner = self.executor(a=account)
+                if row is duplicate:
+                    await runner.apply(1, {"a": AccountAction("book", no_mark)})
+                    runner.commit()
+                sequence = 2 if row is duplicate else 1
+                action = {"a": AccountAction("book", row)}
+                before = pickle.dumps(account)
+                committed = runner._committed.copy()
+                with (
+                    patch.object(runner, "_exchange", side_effect=partial(flip_flag, runner._exchange)),
+                    self.assertRaisesRegex(AccountProtocolError, "^Account book acceptance mismatch$"),
+                ):
+                    await runner.apply(sequence, action)
+                self.assertEqual(pickle.dumps(account), before)
+                self.assertEqual(runner._committed, committed)
+                self.assertFalse(runner._results)
+                result = (await runner.apply(sequence, action))["a"]
+                self.assertIs(result.accepted_book, accepted)
+                self.assertEqual(result.accepted_mark is not None, has_mark)
+                runner.commit()
 
     async def test_malformed_and_inconsistent_worker_marks_are_rejected(self) -> None:
         account = AsyncLayeredPaper(100, policy="trend")
