@@ -12,6 +12,7 @@ import math
 import os
 import random
 import sqlite3
+import subprocess as subprocess  # noqa: PLC0414 - re-export
 import sys
 import time
 from bisect import bisect_left
