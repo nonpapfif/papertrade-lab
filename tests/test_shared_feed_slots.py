@@ -756,6 +756,30 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
             tuple(slot.runtime.checkpoint() for _, slot in recovered.active()), checkpoints
         )
 
+    async def test_nonrecurring_final_cancel_uses_account_cut_and_preserves_marker_time(self) -> None:
+        await self.seed()
+        await self.command(add("ordinary", 100))
+        runtime = self.slots.slots["ordinary"].runtime
+        end = START + timedelta(seconds=30)
+        runtime.end_epoch = end.timestamp()
+        await self.book("A", 1)
+        await self.feed("clock", None, 32)
+        marker = (START + timedelta(seconds=34)).isoformat()
+        await self.slots.marker("final_advance", marker)
+
+        slot = self.slots.slots["ordinary"]
+        self.assertEqual((slot.state, slot.stopped_at), ("completed", marker))
+        for account in runtime.accounts.values():
+            self.assertEqual(account.last_at, end.isoformat())
+            self.assertEqual(account.reserved_cash, 0)
+            self.assertFalse(account.pending)
+            self.assertFalse(account.book.trades)
+            self.assertEqual(account.book.cash, 100)
+            self.assertEqual(account.summary(end.isoformat())["outcomes"], [
+                {"intent_id": "live:1", "at": end.isoformat(), "status": "slot_stopped"},
+            ])
+        self.assertEqual(self.slots.status()["shared_slots"][0]["stopped_at"], marker)
+
     async def test_cutoff_cancels_in_flight_review_and_keeps_terminal_evidence(self) -> None:
         self.slots.enable_reviews(Settings(Path("."), {}))
         await self.seed()
