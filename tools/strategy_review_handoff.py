@@ -191,46 +191,75 @@ def _decision_inputs(row: dict[str, Any]) -> tuple[Any, ...]:
     return (*numbers, *flags, interval.get("reason"), row.get("input_sha256"))
 
 
+def _verdict_account(role: str, details: Any) -> tuple[dict[str, Any], bool]:
+    metrics: dict[str, Any] = {}
+    if not isinstance(details, dict):
+        return valuation_fields({}), False
+    paper = details.get("paper")
+    valid = paper is None or isinstance(paper, dict)
+    paper = (paper or {}) if valid else {}
+    raw = paper.get("account", {})
+    if not isinstance(raw, dict):
+        valid, raw = False, {}
+    account = {**details, "paper": {**paper, "account": raw}}
+    slot = {"slot_id": SLOT, "comparison": {"accounts": {role: account}}}
+    try:
+        metrics = compact_rows({"shared_slots": [slot]}, "KRW")[SLOT][role]
+        for field in ("initial_equity", "equity", "bid_liquidation_equity_estimate_krw",
+                      "closed_net_realized_krw"):
+            value = raw.get(field)
+            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                valid = False
+        interval = raw.get("closing_liquidation_range")
+        valid = valid and (interval is None or isinstance(interval, dict))
+        _decision_inputs(metrics)
+        return_range(metrics)
+        valid = valid and all(raw.get(key) is not None for key in (
+            "initial_equity", "equity", "closed", "open_positions", "closed_net_realized_krw",
+        ))
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        valid = False
+    try:
+        metrics.update(valuation_fields(metrics))
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        metrics.update(valuation_fields({}))
+        valid = False
+    return metrics, valid
+
+
 def evaluate(
     market: str, report: dict[str, Any], ok: bool, planned_end: object
 ) -> dict[str, Any]:
     if market != "KR":
         raise ValueError("Paired review supports KR only")
     slot = fresh_slot(report, planned_end)
-    try:
-        rows = report.get("shared_slots")
-        row = rows[0] if isinstance(rows, list) and len(rows) == 1 else {}
-        pair = row.get("comparison", {}).get("accounts", {})
-        accounts = compact_rows(report, "KRW").get(SLOT, {})
-        for name, metrics in accounts.items():
-            raw = pair.get(name, {}).get("paper", {}).get("account", {})
-            for field in ("initial_equity", "equity", "bid_liquidation_equity_estimate_krw",
-                          "closed_net_realized_krw"):
-                value = raw.get(field)
-                if isinstance(value, bool) or isinstance(value, float) and not math.isfinite(value):
-                    raise ValueError("Invalid account value")
-            _decision_inputs(metrics)
-            metrics.update(valuation_fields(metrics))
-            if metrics["closed"] is None:
-                raise ValueError("Invalid closed trade count")
-        shared_input = pair.get("incumbent", {}).get("input_sha256")
-    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
-        pair, accounts, shared_input = {}, {}, None
-    a, b = (accounts.get(key, {}) for key in ("incumbent", "candidate"))
+    rows = report.get("shared_slots")
+    rows = rows if isinstance(rows, list) else []
+    selected = next((row for row in reversed(rows)
+                     if isinstance(row, dict) and row.get("slot_id") == SLOT), {})
+    sole = len(rows) == 1
+    source = rows[0] if sole and isinstance(rows[0], dict) else selected
+    comparison = source.get("comparison")
+    pair = comparison.get("accounts") if isinstance(comparison, dict) else None
+    pair = pair if isinstance(pair, dict) else {}
+    accounts = []
+    for role in ROLES:
+        details = pair.get(role)
+        metrics, valid = _verdict_account(role, details if selected else None)
+        metrics["input_sha256"] = (
+            details.get("input_sha256") if sole and isinstance(details, dict) else None
+        )
+        accounts.append((metrics, valid))
+    (a, valid_a), (b, valid_b) = accounts
+    feed = report.get("shared_feed")
     complete = (
-        slot is not None and ok and report.get("state") == "complete"
-        and report.get("shared_feed", {}).get("complete") is True
-        and bool(shared_input) and shared_input == pair.get("candidate", {}).get("input_sha256")
+        slot is not None and ok and valid_a and valid_b and report.get("state") == "complete"
+        and isinstance(feed, dict) and feed.get("complete") is True
+        and bool(a["input_sha256"]) and a["input_sha256"] == b["input_sha256"]
         and a.get("initial_equity") == b.get("initial_equity")
         and all(row.get("comparison_eligible") is True for row in (a, b))
     )
-    for role, row in (("incumbent", a), ("candidate", b)):
-        row["input_sha256"] = pair.get(role, {}).get("input_sha256")
-    traded = b.get("closed", 0) > 0
-    a, b = dict(a), dict(b)
-    for row in (a, b):
-        if "valuation_basis" not in row:
-            row.update(valuation_fields(row))
+    traded = complete and b.get("closed", 0) > 0
     return {
         **account_decision(a, b, complete, traded),
         "return_basis": "Estimated liquidation after costs",

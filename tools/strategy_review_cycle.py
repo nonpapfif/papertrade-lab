@@ -125,7 +125,8 @@ def verify_previous(
     row = result["candidate"]
     qualified = (
         report.get("state") == "complete"
-        and report.get("shared_feed", {}).get("complete") is True
+        and isinstance(report.get("shared_feed"), dict)
+        and report["shared_feed"].get("complete") is True
         and row.get("comparison_eligible") is True
         and bool(row.get("input_sha256"))
         and row.get("initial_equity") == capital
