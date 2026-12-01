@@ -21,8 +21,6 @@ package, CLI, test suite, and paper ledgers. Both applications use the research 
 | --- | --- |
 | KR loss review and next-session comparison | Run `tools.strategy_review_cycle` with `--market KR` and the audited rebound evidence. |
 | US loss review and next-session comparison | Run the same CLI with `--market US`, the sealed loss session and the pinned Day Trader checkout. |
-| Recurring KR/US campaign | The macOS campaign service was unloaded and disabled on December 2, 2026. |
-| Refactor supervisor | A separate LaunchAgent runs validation and reviews. |
 | Toss Trading Lab | Run `python -m tosslab.cli --help` from the checkout root. The Toss guide covers installing the `tosslab` command. |
 | Other live and offline tasks | The execution inventory lists the entry points and their inputs. |
 
@@ -38,8 +36,6 @@ For the post-close review and next-session Docker path, see
   [KR scheduler](tools/schedule_async_live_validation.py) and
   [US Day Trader runner](tools/upstream_paper_session.py).
 - [Shared research sessions](tools/research_session.py) compare three virtual accounts.
-- [Recurring campaign](tools/run_paper_campaign.py) and the
-  [refactor supervisor](tools/autotest_supervisor.py) have independent entry points.
 - [Offline paper engine](paper_engine/README.md) implements the deterministic account and
   execution model for recorded or injected observations.
 
@@ -49,12 +45,12 @@ Local state lives under ignored `state/`. Current strategy comparisons store the
 journals, and post-session decisions in `state/strategy-review/<date>/<market>/`. The separate
 `<market>-job/` directory holds launcher status and logs. Preserve the original source identity,
 inputs, journals, and reports to reproduce an earlier session. For external storage, legacy
-ledgers, and the deployed campaign, see [execution and recovery](docs/execution.md).
+ledgers, and archived campaign records, see [execution and recovery](docs/execution.md).
 
 ## Monitoring
 
-The [Finance Grafana dashboard](http://127.0.0.1:3000/d/finance) displays paired reviews,
-recurring campaign market states, and the validation supervisor. The host collector reads
+The [Finance Grafana dashboard](http://127.0.0.1:3000/d/finance) displays paired reviews
+and archived campaign and supervisor status. The host collector reads
 the existing state and checks process or launcher evidence. See [monitoring operation](docs/execution.md#monitoring).
 
 ## Verification
@@ -87,7 +83,6 @@ tests.
 | [Current scope and backlog](docs/autotrade-implementation-plan.md) | Milestones, stop criteria and conditional future work |
 | [Asynchronous layered execution](docs/async-layered-paper.md) | Rule-based decisions, cash reservation, and delayed paper fills |
 | [Finite live-data validation](docs/async-live-validation.md) | Market-data integration and observed execution evidence |
-| [Event-driven validation supervisor](docs/autotest-supervisor.md) | Existing automated test and publication workflow |
 | [Market-day download](docs/market-day-download.md) | Coverage, pacing, checkpoints, raw data, and errors |
 | [Reverse monthly collection](docs/month-download.md) | Shared-rate parallel downloads, descending dates, and independent holidays |
 | [Five-minute replay](docs/five-minute-replay.md) | Isolated predictors and planned AI-call measurement |

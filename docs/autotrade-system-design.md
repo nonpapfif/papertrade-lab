@@ -25,7 +25,7 @@ execution adapter. Reuse rules only after confirming that they apply to both mar
 | Historical `papertrade/store.py` (pre-removal source) | SQLite transactions, unique trade keys, position revisions, verified database backups | Durable layered intents, reservations and version ownership |
 | Historical `papertrade/service.py` (pre-removal source) | Dead-worker detection, incident handling, process identity checks | Persistent trading pause and reconciled execution recovery |
 | `tools/async_layered_paper.py` | Reserved cash, delayed confirmation, partial fills and strategy-family ownership | Crash-safe account recovery and immutable strategy-version ownership |
-| `tools/autotest_supervisor.py` | Durable test jobs and reviewed GitHub publication; invalid review guards | Runtime strategy validation and promotion |
+| Historical `tools/autotest_supervisor.py` | Durable test jobs and reviewed GitHub publication; invalid review guards | Runtime strategy validation and promotion |
 | `papertrade/api.py` | OAuth and market-data allowlist | Any authorized real-account execution or reconciliation adapter |
 
 These are separate implementations. Legacy database recovery does not already protect the

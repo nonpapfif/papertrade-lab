@@ -8,7 +8,6 @@ from typing import Any
 from unittest.mock import patch
 
 from tools.adaptive_journal import AdaptiveJournal
-from tools.paper_campaign.policy import Admission
 from tools.paper_capacity import ArrivalBacklog, CapacityBenchmark, assess, strategies, workload
 
 START = datetime(2026, 11, 6, 15, tzinfo=UTC)
@@ -175,9 +174,6 @@ class CapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["source_digest"], "b" * 64)
         self.assertTrue(report["machine"])
         self.assertIs(report["real_orders"], False)
-        admitted = Admission.load(report, "US", "b" * 64)
-        self.assertEqual(admitted.max_slots, 2)
-        self.assertEqual(len(admitted.initial()), 2)
 
     async def test_protected_capacity_failure_keeps_previously_measured_slots(self) -> None:
         benchmark = CapacityBenchmark("US", 1000, 1)
@@ -192,7 +188,6 @@ class CapacityTests(unittest.IsolatedAsyncioTestCase):
             report = await benchmark.run(actionable_feed(), "a" * 64, "b" * 64)
         self.assertEqual(report["max_slots"], 1)
         self.assertEqual(len(report["measurements"]), 2)
-        self.assertEqual(Admission.load(report, "US", "b" * 64).max_slots, 1)
 
     async def test_real_shared_runtime_receives_equal_paper_inputs(self) -> None:
         rows = actionable_feed()
