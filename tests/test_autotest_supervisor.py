@@ -55,6 +55,21 @@ class AutotestSupervisorTests(unittest.TestCase):
         self.enterContext(patch.object(supervisor, "check_changes", return_value=["tools/task.py"]))
         self.enterContext(patch.object(supervisor, "changed_paths", return_value=["tools/task.py"]))
 
+    def test_retired_kr_comparison_rejects_requests_and_preserves_saved_state(self) -> None:
+        output = self.directory / "retired"
+        args = self.repo, output, Path("/test/codex"), self.inherited
+        with self.assertRaisesRegex(ValueError, "retired"):
+            supervisor.Supervisor(*args, kr_until="2026-11-04T06:00:00Z")
+        self.assertFalse(output.exists())
+        output.mkdir()
+        status = output / "status.json"
+        atomic_json(status, {"kr_until": "2026-11-04T06:00:00Z", "phase": "live_wait"})
+        saved = status.read_bytes()
+        with self.assertRaisesRegex(ValueError, "retired"):
+            supervisor.Supervisor(*args)
+        self.assertEqual(status.read_bytes(), saved)
+        self.launch.assert_not_called()
+
     @staticmethod
     def review(**changes: Any) -> dict[str, Any]:
         return {
