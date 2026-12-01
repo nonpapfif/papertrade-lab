@@ -15,9 +15,10 @@ Production AI calls for this purpose are prohibited. See [the core contract](doc
 
 | Task | How to run |
 | --- | --- |
-| KR loss review and next-session comparison | Review finished sessions with `tools.strategy_review_handoff`. Paired starts and executable next plans are on hold. |
+| KR loss review | Review finished sessions with `tools.strategy_review_handoff`. |
 | Other live and offline tasks | The execution inventory lists the entry points and their inputs. |
 
+Paired starts and executable next plans are on hold.
 See [paired strategy review](docs/strategy-review-cycle.md) for the current hold and
 [execution and recovery](docs/execution.md) for actual launchers, task status, and recovery.
 
@@ -26,7 +27,8 @@ For the post-close review and next-session Docker path, see
 
 ## Code entry points
 
-- [Loss review and next-session decision](tools/strategy_review_cycle.py) is on hold for new KR sessions. Direct scheduler or campaign runs still require separate live-session approval.
+- [Loss review and next-session decision](tools/strategy_review_cycle.py) is on hold for new KR
+  sessions. Direct scheduler or campaign runs still require separate live-session approval.
 
 ## Results and recovery
 
