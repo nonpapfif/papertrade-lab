@@ -97,6 +97,18 @@ identical command retries after the schedule closes so the operator can retrieve
 
 Each REST sweep reads the active US universe in batches of 200. The first sweep establishes a
 baseline. Subsequent sweeps rank absolute price changes between consecutive fresh observations.
+A transient price-batch failure records a delay and honors the latest applicable retry time.
+Missing, expired and non-finite retry times use a five-second wait, bounded by session cutoff.
+Held quotes use the same market-data limiter. A shared cooldown can block both requests until
+cutoff. The collector retries the failed batch first and refreshes every other batch before ranking.
+KR price records retain individual receipt times. Their outer receipt time marks when the complete
+sweep became available for selection. Adaptive account replay consumes committed account inputs.
+KR and US status and comparison evidence report the delay count, elapsed wait, successful sweeps
+with observations, and the last sweep outcome under `price_sweeps`. A normal cutoff after earlier
+successful sweeps preserves coverage. A transient failure sets `replacement_pending` until the
+whole replacement sweep finishes. Coverage is incomplete if that flag remains set at cutoff or
+no sweep produced observations. Cancellation and failures retain their own outcome. Cancellation
+at the session deadline is recorded as a cutoff.
 Only verified active USD common shares priced within initial capital are considered. This is a
 short-horizon integration hypothesis, not a validated profitability filter. Candidates refresh
 every sweep, nominally once a minute; this intentionally exercises subscription replacement more
@@ -104,6 +116,17 @@ frequently than the baseline five-minute selection design.
 
 One WebSocket connection monitors trade and book channels for up to 50 symbols, based on the
 provider's 100-topic connection capacity. Held and pending symbols take priority over candidates.
+All stream connections reject HTTP redirects. The receiver counts unknown frame types and records
+the first occurrence without its payload. A server shutdown uses the disconnect backoff and
+redeclares subscriptions. Revocation ends the run with a non-retryable authentication error.
+Other provider errors and rejected declarations stop the run.
+
+The November 12 KR frame was 85 bytes. Its SHA-256 was
+`9fee915e221b08ede9710e7e9d6c4a50610ea73950d7f2b2ebe7eae70f4e714e`, matching the compact
+`auth-revoked` example in Toss AsyncAPI 1.2.3. The source of the revocation is unknown. Recovery
+requires a valid existing token supplied outside this process. The November 9 US cause remains
+unconfirmed.
+
 The unmonitored universe is observed by REST only. No claim of continuous whole-universe coverage
 is made. Candidate candles, initial/resync books, and FX are fetched sequentially in worker threads
 using one shared client and its rate controller. The WebSocket receive task keeps running during

@@ -75,7 +75,9 @@ async def receive_market_stream(
 
     stream_market = market.lower()
 
-    def rejected_frame(frame: str | bytes, received: str, code: str) -> ValueError:
+    def rejected_frame(
+        frame: str | bytes, received: str, code: str, provider_code: str | None = None,
+    ) -> ValueError:
         data = (
             frame.encode("utf-8", errors="surrogatepass")
             if isinstance(frame, str)
@@ -90,15 +92,15 @@ async def receive_market_stream(
                     "byte_length": len(data),
                     "sha256": hashlib.sha256(data).hexdigest(),
                     "code": code,
+                    **({"provider_code": provider_code} if provider_code else {}),
                 }
             )
             + "\n"
         )
         raw.flush()
         error = ValueError(f"Invalid WebSocket frame: {code}")
-        audit.report_exception(
-            "provider_adapter", code, error, {"market": market},
-        )
+        if code != "server-shutdown":
+            audit.report_exception("provider_adapter", code, error, {"market": market})
         return error
 
     injected = False
@@ -180,7 +182,10 @@ async def receive_market_stream(
                         ):
                             raise rejected_frame(wire, received, "invalid_subscription")
                         actual = set(subscribed)
-                        if actual != expected or message.get("rejected"):
+                        if message.get("rejected"):
+                            rejected_frame(wire, received, "provider_error")
+                            raise ApiError("Subscription rejected", code="provider_error")
+                        if actual != expected:
                             raise rejected_frame(wire, received, "subscription_mismatch")
                         accepted, ack_pending = actual, False
                         stats["acks"].append(
@@ -222,8 +227,37 @@ async def receive_market_stream(
                                     "book", (symbol, observation.payload), received=received
                                 )
                         raw.write(json.dumps(frame) + "\n")
-                    else:
+                    elif kind == "error":
+                        detail = message.get("error")
+                        provider_code = "other"
+                        if (
+                            isinstance(detail, dict)
+                            and isinstance(detail.get("message"), str)
+                            and isinstance(detail.get("code"), str)
+                            and detail["code"] in (
+                                "wrong-format", "no-type", "invalid-type", "no-codes",
+                                "too-many-topics", "too-many", "rate-limit-exceeded",
+                                "internal-error", "auth-revoked", "server-shutdown",
+                            )
+                            and ("id" not in message or isinstance(message["id"], str))
+                        ):
+                            provider_code = detail["code"]
+                        if provider_code == "auth-revoked":
+                            rejected_frame(wire, received, "auth-revoked", provider_code)
+                            raise ApiError("Stream authorization revoked", code="auth-revoked")
+                        if provider_code == "server-shutdown":
+                            rejected_frame(wire, received, "server-shutdown", provider_code)
+                            transport = True
+                            raise ConnectionAbortedError("Provider shut down the stream")
+                        rejected_frame(wire, received, "provider_error", provider_code)
+                        raise ApiError("Provider rejected stream request", code="provider_error")
+                    elif not isinstance(kind, str) or not kind:
                         raise rejected_frame(wire, received, "unknown_type")
+                    else:
+                        count = stats.get("unknown_frames", 0) + 1
+                        stats["unknown_frames"] = count
+                        if count == 1:
+                            rejected_frame(wire, received, "unknown_type")
                 transport = True
         except InvalidStatus as error:
             status = error.response.status_code
@@ -253,5 +287,6 @@ async def receive_market_stream(
             )
             record("connection_failure", **error_details(error, token))
         if time.monotonic() < deadline:
-            record("reconnect_backoff", seconds=2)
-            await asyncio.sleep(2)
+            delay = min(2.0, max(0.0, deadline - time.monotonic()))
+            record("reconnect_backoff", seconds=delay)
+            await asyncio.sleep(delay)
