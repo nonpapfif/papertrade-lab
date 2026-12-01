@@ -341,11 +341,24 @@ class WeekEngine:
             free = max(0, config["slots"] - len(book.positions))
             slot_budget = capital / config["slots"]
             budget = min(book.cash, slot_budget * free)
-            candidates = self._whole_candidates(config, frame, book, fresh, budget)
-            for row, quantity in book.whole_orders(candidates, fresh, free, slot_budget, budget):
-                symbol, _, strength = row
-                book.fill(symbol, quantity, fresh[symbol], at, tick, "entry", strength)
+            self._whole_entries(book, frame, fresh, free, slot_budget, budget)
         book.mark(self.prices)
+
+    def _whole_entries(
+        self, book: Book, frame: dict[str, Any], fresh: dict[int, float],
+        free: int, slot_budget: float, budget: float, owners: dict[int, int] | None = None,
+    ) -> None:
+        config = book.config
+        at, tick = frame["at"], frame["tick"]
+        candidates = self._whole_candidates(config, frame, book, fresh, budget)
+        for (symbol, _, strength), quantity in book.whole_orders(
+            candidates, fresh, free, slot_budget, budget,
+        ):
+            book.fill(symbol, quantity, fresh[symbol], at, tick, "entry", strength)
+            if owners is not None:
+                owners[symbol] = config["id"]
+                if book.detailed:
+                    book.trades[-1].update(configuration=config["id"], day=self.day)
 
     def _winner_entries(
         self, state: dict[str, Any], frame: dict[str, Any], fresh: dict[int, float], allowed: bool
@@ -356,58 +369,40 @@ class WeekEngine:
         at, tick = frame["at"], frame["tick"]
         book.mark(self.prices)
         free = max(0, config["slots"] - len(book.positions))
+        capital = max(book.equity, 0) if config["compound"] else self.initial_equity
         if self.whole_shares:
-            capital = max(book.equity, 0) if config["compound"] else self.initial_equity
             slot_budget = capital / config["slots"]
             budget = min(book.cash, slot_budget * free) if allowed else 0.0
-            candidates_whole = self._whole_candidates(config, frame, book, fresh, budget)
-            for row, quantity in book.whole_orders(
-                candidates_whole, fresh, free, slot_budget, budget
-            ):
-                symbol, _, strength = row
-                book.fill(symbol, quantity, fresh[symbol], at, tick, "entry", strength)
-                state["owners"][symbol] = config["id"]
-                if book.detailed:
-                    book.trades[-1].update(configuration=config["id"], day=self.day)
-            book.step(at, tick, {}, self.prices, [], False)
-            if book.curve:
-                book.curve[-1]["day"] = self.day
-            return
-        candidates = (
-            [
-                row
-                for row in frame["ranks"][config["signal"]][self.market_index]
-                if row[0] not in book.positions
-                and row[0] in fresh
-                and book.cooldowns.get(row[0], -1) <= tick
-            ][:free]
-            if allowed
-            else []
-        )
-        remaining = max(
-            0.0,
-            max(book.equity, 0) * state["leverage"]
-            - sum(p.quantity * self.prices[s] for s, p in book.positions.items()),
-        )
-        capital = max(book.equity, 0) if config["compound"] else self.initial_equity
-        budget = min(remaining, capital * state["leverage"] / config["slots"] * len(candidates))
-        weights = [row[2] if config["sizing"] == "score" else 1.0 for row in candidates]
-        total = sum(weights)
-        if budget > 0 and total > 0:
-            for row, weight in zip(candidates, weights, strict=True):
-                symbol, _, strength = row
-                book.fill(
-                    symbol,
-                    budget * weight / total / fresh[symbol],
-                    fresh[symbol],
-                    at,
-                    tick,
-                    "entry",
-                    strength,
-                )
-                state["owners"][symbol] = config["id"]
-                if book.detailed:
-                    book.trades[-1].update(configuration=config["id"], day=self.day)
+            self._whole_entries(book, frame, fresh, free, slot_budget, budget, state["owners"])
+        else:
+            candidates = (
+                [
+                    row
+                    for row in frame["ranks"][config["signal"]][self.market_index]
+                    if row[0] not in book.positions
+                    and row[0] in fresh
+                    and book.cooldowns.get(row[0], -1) <= tick
+                ][:free]
+                if allowed
+                else []
+            )
+            remaining = max(
+                0.0,
+                max(book.equity, 0) * state["leverage"]
+                - sum(p.quantity * self.prices[s] for s, p in book.positions.items()),
+            )
+            budget = min(remaining, capital * state["leverage"] / config["slots"] * len(candidates))
+            weights = [row[2] if config["sizing"] == "score" else 1.0 for row in candidates]
+            total = sum(weights)
+            if budget > 0 and total > 0:
+                for (symbol, _, strength), weight in zip(candidates, weights, strict=True):
+                    book.fill(
+                        symbol, budget * weight / total / fresh[symbol], fresh[symbol],
+                        at, tick, "entry", strength,
+                    )
+                    state["owners"][symbol] = config["id"]
+                    if book.detailed:
+                        book.trades[-1].update(configuration=config["id"], day=self.day)
         book.step(at, tick, {}, self.prices, [], False)
         if book.curve:
             book.curve[-1]["day"] = self.day
@@ -450,15 +445,7 @@ class WeekEngine:
                 )
                 slot_budget = target / config["slots"]
                 budget = max(0.0, min(book.cash, target - exposure, slot_budget * free))
-                candidates_whole = self._whole_candidates(config, frame, book, fresh, budget)
-                for row, quantity in book.whole_orders(
-                    candidates_whole, fresh, free, slot_budget, budget
-                ):
-                    symbol, _, strength = row
-                    book.fill(symbol, quantity, fresh[symbol], at, tick, "entry", strength)
-                    state["owners"][symbol] = config["id"]
-                    if book.detailed:
-                        book.trades[-1].update(configuration=config["id"], day=self.day)
+                self._whole_entries(book, frame, fresh, free, slot_budget, budget, state["owners"])
                 continue
             candidates = [
                 row
@@ -496,6 +483,15 @@ class WeekEngine:
         if book.curve:
             book.curve[-1]["day"] = self.day
 
+    def _position_exit_prices(
+        self,
+        book: Book,
+        frame: dict[str, Any],
+        fresh: dict[int, float],
+        symbols: Iterator[int],
+    ) -> dict[int, float]:
+        return {symbol: fresh[symbol] for symbol in symbols if symbol in fresh}
+
     def _actual_step(
         self,
         state: dict[str, Any],
@@ -508,11 +504,10 @@ class WeekEngine:
         ranks = frame["ranks"]
         at, tick = frame["at"], frame["tick"]
         for identifier in sorted(set(owners.values())):
-            owned = {
-                symbol: fresh[symbol]
-                for symbol, owner in owners.items()
-                if owner == identifier and symbol in fresh
-            }
+            owned = self._position_exit_prices(
+                book, frame, fresh,
+                (symbol for symbol, owner in owners.items() if owner == identifier),
+            )
             if not owned:
                 continue
             config = self.config_by_id[identifier]
