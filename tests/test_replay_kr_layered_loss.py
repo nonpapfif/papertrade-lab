@@ -8,6 +8,7 @@ import unittest
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from tools.adaptive_journal import AdaptiveJournal, JournalError
 from tools.async_layered_paper import seconds
@@ -160,6 +161,32 @@ class ReplayAttributionTests(unittest.TestCase):
 
 
 class SealedReplayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_saved_end_refused_before_rebuilding_identity(self) -> None:
+        valid = journal_identity(100, seconds(START), KR, slot_control=Path("/control"))
+        for fields in [{}, *({"end_epoch": v} for v in (
+            None, True, "1", float("nan"), float("inf"), -float("inf"), 10**400,
+        ))]:
+            with self.subTest(fields=fields), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                run = root / "run"
+                run.mkdir()
+                identity = {k: v for k, v in valid.items() if k != "end_epoch"} | fields
+                path = root / "journal.sqlite3"
+                with AdaptiveJournal.open(path, identity, resume=False) as journal:
+                    journal.complete()
+                    status = {"state": "complete", "shared_slots": [{}],
+                              "journal": journal.evidence()}
+                (run / "status.json").write_text(json.dumps(status))
+                snapshot = path.read_bytes()
+                with (
+                    patch("tools.replay_kr_layered_loss.journal_identity") as rebuild,
+                    self.assertRaisesRegex(JournalError, "^Invalid shared-slot session end$"),
+                ):
+                    await replay(root, root / "output.json")
+                rebuild.assert_not_called()
+                self.assertEqual(path.read_bytes(), snapshot)
+                self.assertFalse(list(root.glob("output*")))
+
     async def test_loss_replay_refuses_old_execution_identity(self) -> None:
         for version in (None, 1, 2, -1, 3):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as work:

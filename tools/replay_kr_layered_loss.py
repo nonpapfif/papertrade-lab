@@ -28,7 +28,7 @@ from tools.layered_paper import Feature, assign
 from tools.live_execution import classify_book
 from tools.paper_market import KR
 from tools.run_async_live_validation import Runtime, journal_identity, subscription_set
-from tools.shared_feed_slots import SharedFeedSlots
+from tools.shared_feed_slots import SharedFeedSlots, recorded_slot_end
 from tools.slot_control import SlotControl
 
 EXPERIMENTS = {
@@ -434,6 +434,7 @@ async def replay(capture: Path, output: Path) -> None:
         if state != "complete" or chain != status["journal"]["chain_sha256"]:
             raise JournalError("Journal and completed status do not have the same anchor")
         identity = json.loads(raw)
+        recorded_slot_end(identity)
         expected = journal_identity(
             identity["capital"],
             identity["end_epoch"],
