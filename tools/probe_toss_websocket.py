@@ -9,19 +9,21 @@ import argparse
 import asyncio
 import contextlib
 import hashlib
+import http.client
 import json
 import logging
 import math
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from papertrade.api import SYMBOL, ApiError, MarketClient, secret_file
+from papertrade.api import SYMBOL, ApiError, MarketClient, NoRedirect, secret_file
 from papertrade.clock import now_utc
 from papertrade.clock import utc_iso as now
 from papertrade.core import SafetyError, Settings
@@ -30,13 +32,31 @@ from papertrade.jsonio import private_json
 ROOT = Path(__file__).resolve().parents[1]
 URL = "wss://openapi-ws.tossinvest.com/ws/v1"
 SPEC = "https://openapi.tossinvest.com/openapi-docs/latest/asyncapi.json"
+SPEC_MAX_BYTES = 256 * 1024
 KR_SYMBOL = re.compile(r"[A-Za-z0-9]{6}")
 MARKET_CHANNELS = ("trade", "orderbook")
 
 
 def read_spec() -> bytes:
-    with urllib.request.urlopen(SPEC, timeout=15) as response:
-        return response.read()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(SPEC, timeout=15) as response:
+            status = response.status
+            declared = response.headers.get("Content-Length")
+            body: bytes = response.read(SPEC_MAX_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise OSError(f"Public specification request failed (HTTP {error.code})") from None
+    except (OSError, http.client.HTTPException):
+        raise OSError("Public specification download failed") from None
+
+    if len(body) > SPEC_MAX_BYTES:
+        raise OSError("Public specification exceeds size limit")
+    if status != 200:
+        raise OSError("Incomplete public specification response")
+    if declared is not None and re.fullmatch(r"0*" + str(len(body)), declared.strip()) is None:
+        raise OSError("Incomplete public specification response")
+    return body
 
 
 def error_details(error: BaseException, token: str) -> dict[str, Any]:
