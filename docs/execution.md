@@ -40,7 +40,8 @@ output directory. The deployed detached runner stores the exact command and chec
   inputs. The paired CLI itself requires a new output for another dated run.
 - **Results.** `decision.json` is the decision linked to the frozen plan and observed result
   when the paired runner finishes. For KR keep the schedule journal, attempt status, and slot
-  state. Pass the audited KR report as evidence. Eligible decisions can be linked with `--previous-decision`.
+  state. Pass the audited KR report as evidence.
+  Linked starts with `--previous-decision` are on hold.
 
 ### Capacity and recovery
 

@@ -46,8 +46,9 @@ a closing range at the observation cut.
 | Positive result with uncertain fill eligibility or no comparable incumbent | Hold for human review |
 
 A finished review can still record `retest`. Its next plan records `hold_paired_sessions`
-unless the opening has elapsed, in which case `hold_elapsed` takes precedence. A disagreement records both verdicts and requires human review. The loader
-checks the archived decision again before accepting an executable plan.
+unless the opening has elapsed, in which case `hold_elapsed` takes precedence. A disagreement
+records both verdicts and requires human review. The loader checks the archived decision
+again before accepting an executable plan.
 
 A comparable incumbent range yields a range for the gap. A missing incumbent valuation cannot
 turn a known candidate loss into a repair. A single session cannot establish an edge or promote
@@ -55,8 +56,10 @@ a strategy.
 
 ## Linked comparisons
 
-The following checks describe linked comparisons behind the hold. They require the same market, capital and loss evidence. Before opening the next session the CLI verifies the prior plan, resolves the canonical
-terminal report within its run directory, checks its digest, and recomputes the decision with
+The following checks describe linked comparisons behind the hold. They require the same market,
+capital and loss evidence. Before opening the next session the CLI verifies the prior plan,
+resolves the canonical terminal report within its run directory, checks its digest, and
+recomputes the decision with
 the original runner exit and frozen profiles. A recorded host or container path is provenance.
 Both the saved and recomputed decisions must be retest. A repair blocks the linked comparison.
 An incomplete pair can still establish a candidate loss when its own evidence is eligible.
