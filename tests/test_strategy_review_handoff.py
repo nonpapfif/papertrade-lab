@@ -9,7 +9,7 @@ from papertrade.jsonio import atomic_json, read_json
 from tools.adaptive_journal import AdaptiveJournal
 from tools.source_identity import file_digest
 from tools.strategy_review_cycle import verify_previous
-from tools.strategy_review_handoff import load_next_plan, write_handoff
+from tools.strategy_review_handoff import SLOT, _kr_review, load_next_plan, write_handoff
 
 DAY = datetime.now(UTC).date().isoformat()
 NEXT_DAY = (datetime.now(UTC).date() + timedelta(days=2)).isoformat()
@@ -21,6 +21,26 @@ class StrategyReviewHandoffTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.prior = Path(temp.name) / "run"
         self.output = Path(temp.name) / "handoff"
+
+    def test_terminal_mark_wording_uses_reported_bases(self) -> None:
+        for left, right, label in (
+            (["best_bid"], ["best_bid"], "use best bids"),
+            (["midpoint", "best_bid"], ["midpoint"], "use midpoints and best bids"),
+            (["midpoint"], ["best_bid"], "use midpoints and best bids"),
+            ([None], ["best_bid"], "unrecognized basis"),
+            ([{}], ["midpoint"], "unrecognized basis"),
+        ):
+            with self.subTest(left=left, right=right):
+                accounts = {
+                    name: {"paper": {
+                        "account": {"mark_basis": "per_position"},
+                        "positions": {str(i): {"mark_basis": v} for i, v in enumerate(bases)},
+                    }}
+                    for name, bases in (("incumbent", left), ("candidate", right))
+                }
+                report = {"shared_slots": [{"slot_id": SLOT, "comparison": {"accounts": accounts}}]}
+                _, limitations, _ = _kr_review(report, self.prior / "missing")
+                self.assertIn(label, limitations[0])
 
     def make_plan(self, market: str, strategies: dict[str, Any], capital: int) -> datetime:
         atomic_json(
