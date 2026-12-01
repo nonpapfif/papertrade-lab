@@ -1,7 +1,7 @@
 # Strategy versions, evaluation and promotion
 
 Status: target design. See [system design](autotrade-system-design.md).
-This lifecycle is distinct from the engineering supervisor's GitHub review and publication.
+This lifecycle is distinct from the retired engineering supervisor's GitHub review and publication.
 
 ## Versions and position ownership
 

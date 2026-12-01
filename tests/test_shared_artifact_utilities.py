@@ -111,7 +111,10 @@ class SharedArtifactTests(unittest.TestCase):
             expected = hashlib.sha256(b"artifactabcexecutablelinksymlink:artifactmissingmissing")
             self.assertEqual(tree_digest(self.root), expected.hexdigest())
             artifact.chmod(0o600)
-            self.assertNotEqual(tree_digest(self.root), expected.hexdigest())
+            ordinary = tree_digest(self.root)
+            self.assertNotEqual(ordinary, expected.hexdigest())
+            artifact.chmod(0o644)
+            self.assertEqual(tree_digest(self.root), ordinary)
         self.assertEqual(file_digest(artifact), hashlib.sha256(b"abc").hexdigest())
 
     def test_metadata_retains_caller_encoding_and_existing_default(self) -> None:

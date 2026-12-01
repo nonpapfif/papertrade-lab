@@ -12,8 +12,6 @@ working directory. The common data root on this Mac is `~/Projects/Finance/state
 | --- | --- | --- |
 | KR paired review | Detached `tools.autotest_jobs` job, `/usr/bin/caffeinate -i`, then `python -m tools.strategy_review_cycle --market KR`. Checkout `Finance-strategy-review/` at `4b0995b`. Runtime `Finance/state/runtime/research-session-venv/bin/python`. | Running and waiting for the November 23 continuous session. The plan and scheduler waiting state were saved at 01:38 KST. |
 | US paired review | Separate detached job with the same checkout and runtime and `--market US`. Uses the Day Trader checkout at `Finance/state/runtime/day-trader-3d0f4ef/` at `3d0f4ef`. | Running and waiting for the US premarket scan. The universe was saved at 01:39 KST. Neither market had a decision at inspection. |
-| Recurring KR/US campaign | `~/Library/LaunchAgents/com.elsholtzia.papertrade.recurring.plist` runs `tools.run_paper_campaign` with `caffeinate -i`. Checkout `Finance/state/runtime/recurring-paper-20261112-recovery-source/` at `7528a89`. Runtime `Finance/state/runtime/paper-recovery-venv/bin/python`. | Unloaded and disabled December 2, 2026 (KST). Campaign state files were preserved unchanged. |
-| Refactor validation supervisor | `~/Library/LaunchAgents/com.elsholtzia.papertrade.test-supervisor-refactor.plist` invokes `tools.autotest_supervisor --scope concurrent-refactor` with `caffeinate -i`. Checkout `Finance/` at inspection was `0a4f06b`. Runtime `Finance/state/runtime/us-night-venv/bin/python`. | Registered and stopped. Last recorded phase on November 10 was blocked by a model-call failure. |
 
 The ordinary `Finance/` checkout was on an unmerged development branch at inspection.
 The local `master` worktree is `Finance/state/runtime/paper-repair-master/`. The running
@@ -26,8 +24,7 @@ tasks above use the specific checkouts and revisions in the table.
 Start an individual market with its [documented CLI command](strategy-review-cycle.md) from
 the desired frozen checkout before its verified opening. Each invocation requires a fresh
 output directory. The deployed detached runner stores the exact command and checkout in
-`state/strategy-review/2026-11-23/{KR,US}-job/spec.json`. The recurring controller and these
-one-off jobs have separate output directories.
+`state/strategy-review/2026-11-23/{KR,US}-job/spec.json`.
 
 - **Status and logs.** Read `plan.json` and the corresponding job's `target.json`, `exit.json`,
   `stdout.log`, and `stderr.log`. Check the recorded process and its command with
@@ -46,35 +43,28 @@ one-off jobs have separate output directories.
   the US comparison beside its sealed `journal.sqlite3` for loss attribution. Retest or
   evidence-repair decisions can be linked with `--previous-decision`.
 
-### Recurring campaign and refactor supervisor
+### Capacity and recovery
 
-Inspect the installed service with `launchctl print "gui/$(id -u)/<label>"`. To stop a
-registered service use `launchctl bootout "gui/$(id -u)/<label>"`. To start an authorized
-service using the existing definition, use
-`launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/<label>.plist"`.
-Use the labels from the deployment table. Both definitions start at load and restart after
-an unsuccessful process exit. A blocked application state may leave the controller waiting
-without launching another session.
+Before any new live paper session, measure the intended market and workload using
+`python3.12 -m tools.paper_capacity --journal SEALED_JOURNAL --market MARKET --capital CAPITAL
+--output REPORT` on the intended machine and source. Check the source and input digests,
+machine, market, latency budget, measured slots and `real_orders=false`. Zero accepted slots
+means the workload failed qualification. Use the recorded bound. Capacity evidence does not
+authorize a new session.
 
-For an authorized campaign rollback, run:
+The paired scheduler handles eligible transient failures with the same source. A journal
+resume requires exact identity, including the source hashes and execution liquidity version.
+The current source list excludes retired orchestration modules. Inspect earlier journals
+with the read-only status reader. Reproduce an earlier execution with its recorded source.
 
-```sh
-launchctl enable "gui/$(id -u)/com.elsholtzia.papertrade.recurring"
-launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.elsholtzia.papertrade.recurring.plist"
-```
-
-The campaign stores market state, dated plans, journals and repair handoffs in
+The recurring campaign was unloaded and disabled on December 2, 2026 (KST).
+Its retained KR/US state, plans and journals are under
 `Finance/state/runtime/recurring-paper-20261112-recovery-source/state/campaign/`.
-Its stdout and stderr are under
-`Finance/state/validation/paper-runtime-recovery-20261112/deployment/`. Resume only with the
-same source and capacity evidence, or use the recorded recovery handoff and verify any
-approved replacement source. Keep committed balances and positions.
-See [campaign recovery](recurring-paper-campaign.md).
-
-The supervisor saves `status.json`, `service.stdout.log`, `service.stderr.log`, and review
-cycles under `Finance/state/validation/autotest-concurrent-refactor-20261110/`. Keep its
-inherited input directory and earlier review records. Check independent child jobs before
-any restart. See [supervisor operation](autotest-supervisor.md).
+Historical supervisor logs and statuses are under
+`Finance/state/validation/autotest-concurrent-refactor-20261110/`.
+The last source revision before removal was `6c945544094ca98a599d0e88d4cfe93b5f837312`.
+These records and frozen checkouts are historical evidence. Current reviews use the paired
+review tools. The retired services have no supported restart path.
 
 ## Command-line inventory
 
@@ -94,15 +84,13 @@ Reproduce retired one-off runners from their executed commits in Git.
 | US Day Trader | `tools.upstream_paper_session` | Run with source, calendar and watchlist or verify a sealed session. Check the comparison and journal hash. [Guide](upstream-paper-session.md) |
 | Finite layered validation | `tools.run_async_live_validation` | Market/profile and finite duration. Check `status.json`, observations and comparison quality. [Guide](async-live-validation.md) |
 | Schedule finite validation | `tools.schedule_async_live_validation` | A dated window and source identity. Check scheduler and worker status and sealed journal when configured. [Guide](async-live-validation.md) |
-| Shared-slot operation | `tools.slot_control` | `--output /path/to/schedule list` reads the slot spool and prints command status. [Guide](recurring-paper-campaign.md) |
-| Recurring comparison | `tools.run_paper_campaign` | Frozen capacity and source evidence. Check per-market status, journal and handoff as described above. |
-| Refactor validation | `tools.autotest_supervisor` | Repository, inherited evidence and scope. Check the durable phase and reviewed requirements. |
+| Shared-slot operation | `tools.slot_control` | `--output /path/to/schedule list` reads the slot spool and prints command status. |
 | Detached job launcher | `tools.autotest_jobs` | Internal `--child /path/to/job` uses an existing job specification and saves `exit.json`. Inspect existing jobs through their status files. |
 | Parallel US paper accounts | `tools.run_live_parallel` | A market date and starting capital. The isolated output contains `live.sqlite3` and run reports. [Guide](live-parallel.md) |
 | KR loss replay | `tools.replay_kr_layered_loss` | Sealed capture and frozen source. Check reconciled baseline and rule alternatives. [Guide](kr-loss-replay-20261109.md) |
 | Layered stream replay | `tools.replay_layered_stream` | Recorded market stream. Inspect per-account results and recorded limitations. [Guide](async-live-validation.md) |
 | TossTradingLab selection comparison | `tools.compare_research_selection` | Capture, freeze, FX history and completed research selection. Compare isolated output accounts. [Guide](research-selection-comparison.md) |
-| Session capacity measurement | `tools.paper_capacity` | Sealed observed journal and measured workload. Check report and source identity. [Guide](recurring-paper-campaign.md) |
+| Session capacity measurement | `tools.paper_capacity` | Sealed observed journal and measured workload. Check report and source identity. |
 | Market-day download | `tools.download_market_day` | A date. `--status` checks an existing output's `market.sqlite3` and completion status. [Guide](market-day-download.md) |
 | Reverse monthly download | `tools.download_market_month` | A month and seed. `--status` shows per-day progress from the collection output. [Guide](month-download.md) |
 | Five-minute replay | `tools.replay_market_day` | Saved market database and new output. Inspect causal forecasts and planned calls. [Guide](five-minute-replay.md) |
@@ -110,7 +98,6 @@ Reproduce retired one-off runners from their executed commits in Git.
 | Portfolio rules | `tools.search_portfolios` | Market dataset and saved feature database. `--status` reads its portfolio search output. [Guide](portfolio-search.md) |
 | Weekly hypotheses, long-only and whole-share sweeps | `tools.run_week_experiment` | Prepared historical inputs and a finite deadline. `--status` reads an existing experiment. [Guide](week-hypotheses.md) |
 | WebSocket probe | `tools.probe_toss_websocket` | Explicit market, symbols and finite duration. Check acknowledgment and frame summary in its output. |
-| Local verification | `tools.local_validation` | Frozen repo, Python and fresh output directory. Check its validation report and command logs. |
 | Architecture report | `tools.check_architecture` | `--root .` inspects local imports, cycles and duplicate bodies and prints a JSON report. |
 
 The historical one-off tasks above are available on demand. Their documented inputs and
@@ -150,6 +137,9 @@ files and initialize tables. Preserve the original and its backups. This procedu
 not been tested against a real historical ledger.
 
 ## Monitoring
+
+The separate monitoring project should label campaign and supervisor rows as archived and
+exclude them from active-service health and restart expectations. Retain the paired-review rows.
 
 The Mac collector is deployed from `~/Projects/project-monitoring/finance_status.py` with
 `~/.local/bin/python3.12`. Its LaunchAgent

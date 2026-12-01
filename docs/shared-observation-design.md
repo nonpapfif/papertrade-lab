@@ -130,9 +130,7 @@ market traffic, or model calls:
 
 ## Delivery order
 
-The separately reproduced supervisor transition defects now have controller guards and
-regression coverage. They concern GitHub code publication and completion, not runtime strategy
-promotion. When exact live reproduction becomes an active requirement, introduce the shared
+When exact live reproduction becomes an active requirement, introduce the shared
 preparation seam with parity tests, migrate the two callers and add trace capture/replay evidence.
 For the current finite comparison, reuse existing execution and make only the local input-fanout
 changes needed by its acceptance criteria.
