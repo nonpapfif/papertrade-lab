@@ -74,6 +74,7 @@ def compact_rows(
                 "equity": numeric(account.get("equity")),
                 "initial_equity": numeric(account.get("initial_equity")),
                 "fee_inclusive_return_pct": numeric(account.get("return_pct")),
+                "closing_liquidation_range": account.get("closing_liquidation_range"),
                 "estimated_bid_liquidation_equity": numeric(
                     account.get(f"bid_liquidation_equity_estimate_{currency.lower()}")
                 ),

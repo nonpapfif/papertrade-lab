@@ -28,14 +28,62 @@ and positions remain recorded in their own sessions. A later comparison is a sep
 funded experiment with an explicit link to the prior decision.
 
 `plan.json` records the setup. `decision.json` links the plan to the verified report and records
-net results and the next action. An interrupted or unmarkable comparison calls for evidence
-repair. Both accounts use returns after costs against their starting equity. Open KR
-positions use the estimated bid liquidation equity. US uses the reported net liquidation P&L.
-Missing liquidation marks block the comparison. The review reports the candidate's absolute
-return first and its percentage-point gap to the incumbent second. With no completed candidate
-round trip, the pair stays on hold for human review. A zero or negative candidate return
-requires revision. Only a profitable candidate with a completed round trip qualifies for
-a frozen retest on an unseen session, even when the incumbent earned more. One session
-cannot establish an edge or promote a strategy.
-After repair or a retest decision, use `--previous-decision /absolute/decision.json` to link the
-next pair to the original evidence and preserve the same starting capital.
+net results and the next action. The review reports the candidate's net result against starting equity, then its difference
+from the incumbent in percentage points. It preserves the terminal marks in the account rows.
+
+## Closing valuation
+
+For a long-only account, a complete, eligible bid liquidation estimate supplies the point
+return. When the account has no positions, its closing value is cash. A new report also records
+a closing range at the observation cut.
+
+- Low equals cash plus net proceeds from shares covered by remaining eligible bids. Unfilled
+  shares contribute zero. KR walks the account's remaining bid levels in descending price.
+- High assumes every share sells at the best displayed bid, even if its size has already been
+  used. An empty or unusable bid contributes zero to low and leaves high unavailable. Stale or
+  ineligible data still requires repair. Each position records the bid, shares matched and shares
+  unfilled. Both ends include the normal sell-side costs, including KR sale tax and US fee minimums.
+- These values describe the stated fill model. High assumes liquidity the account did not observe.
+  It cannot establish achievable proceeds or bound the result of a corrected execution model.
+  If fee rounding makes the bounds inconsistent, the report gives the reason and omits them.
+
+US Day Trader has one displayed level. After a partial sale, its remaining quantity at any later
+quote is uncertain. The remaining shares contribute zero to low and their net best-bid proceeds
+to high. The existing US mark fields remain available for historical comparison. The decision uses
+the range for this position. A position sold in several fills also makes the account's realized
+cash uncertain. Its count is recorded once, including positions already closed. Candidate
+profits in that case require human review. A modelled loss can still require revision. An
+incumbent with this issue supplies no comparable value. Historical US reports without these
+diagnostics cannot authorize a retest. US bid depletion across quotes remains unresolved.
+Current US paper profits cannot qualify as strategy evidence.
+
+## Decisions
+
+| Eligible candidate evidence | Action |
+| --- | --- |
+| Incomplete or ineligible evidence, or no point and no recorded range | Repair evidence |
+| No completed candidate round trip | Hold for human review |
+| Point or upper return at or below zero | Revise |
+| Lower return at or below zero with positive or unknown upper return | Hold for human review |
+| Positive point or lower return, eligible fills and comparable incumbent | Retest the frozen pair on an unseen session |
+| Positive result with uncertain fill eligibility or no comparable incumbent | Hold for human review |
+
+A comparable incumbent range yields a range for the gap. A missing incumbent valuation cannot
+turn a known candidate loss into a repair. A single session cannot establish an edge or promote
+a strategy.
+
+## Linked comparisons
+
+Use `--previous-decision /absolute/decision.json` only with the same market, capital and loss
+evidence. Before opening the next session the CLI verifies the prior plan, resolves the canonical
+terminal report within its run directory, checks its digest, and recomputes the decision with
+the original runner exit and frozen profiles. A recorded host or container path is provenance.
+A verified repair may continue only if the candidate's own complete eligible data does not
+already establish a nonpositive net result. KR checks session completion, shared feed, starting
+equity and candidate quote eligibility. US checks a closed observed session, starting capital
+and candidate quote quality. Incomplete pairs can therefore still prove a candidate loss.
+
+A missing or unverifiable report blocks the linked run. Review the earlier record before
+explicitly starting a separate comparison with the original loss evidence. A fresh experiment
+does not inherit or erase the earlier failure. The CLI cannot identify every deliberate fresh
+rerun. No refusal starts one automatically.
