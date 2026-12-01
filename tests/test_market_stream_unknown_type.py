@@ -18,7 +18,7 @@ class UnknownTypeStreamTests(unittest.IsolatedAsyncioTestCase):
         token = "private-fixture-token"
         unknown = json.dumps({"type": "private-fixture-payload", "secret": token})
         acknowledgement = json.dumps({
-            "type": "subscriptions",
+            "type": "subscriptions", "id": "req-1", "rejected": [],
             "subscribed": ["trade:kr:005930", "orderbook:kr:005930"],
         })
         book = json.dumps({
@@ -89,6 +89,7 @@ class UnknownTypeStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ws.send.await_count, 2)
         sent_subscription, sent_ping = (call.args[0] for call in ws.send.await_args_list)
         self.assertEqual(json.loads(sent_subscription), [
+            {"id": "req-1"},
             {"type": "trade:kr", "codes": ["005930"]},
             {"type": "orderbook:kr", "codes": ["005930"]},
         ])
@@ -128,12 +129,12 @@ class UnknownTypeStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.call_args_list[1].args, ("subscription_ack",))
 
     async def test_shutdown_reconnects_redeclares_and_caps_backoff_at_deadline(self) -> None:
-        ack = json.dumps({"type": "subscriptions",
+        ack = json.dumps({"type": "subscriptions", "id": "req-1", "rejected": [],
                           "subscribed": ["trade:kr:005930", "orderbook:kr:005930"]})
         shutdown = json.dumps({"type": "error", "id": "private-id",
                                "error": {"code": "server-shutdown", "message": "fixture-token"}})
-        sockets = [Mock(send=AsyncMock(), recv=AsyncMock(side_effect=[ack, shutdown]))
-                   for _ in range(3)]
+        sockets = [Mock(send=AsyncMock(), recv=AsyncMock(side_effect=[ack.replace("req-1", f"req-{n}"), shutdown]))
+                   for n in range(1, 4)]
         connections = [AsyncMock() for _ in sockets]
         for connection, socket in zip(connections, sockets, strict=True):
             connection.__aenter__.return_value = socket
@@ -162,8 +163,8 @@ class UnknownTypeStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(waits, [2, 2, 1])
         self.assertEqual(resync.set.call_count, 3)
         self.assertEqual([entry["connection"] for entry in stats["acks"]], [1, 2, 3])
-        for socket in sockets:
-            self.assertEqual(socket.send.await_args_list, sockets[0].send.await_args_list)
+        for n, socket in enumerate(sockets, 1):
+            self.assertEqual(json.loads(socket.send.await_args_list[0].args[0])[0], {"id": f"req-{n}"})
             self.assertEqual(socket.send.await_count, 2)
         self.assertEqual(sum(call.args[0] == "connection_failure"
                              for call in record.call_args_list), 3)

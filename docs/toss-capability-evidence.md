@@ -161,6 +161,22 @@ symbols. Initialize state through REST because subscriptions have no initial sna
 seconds (60 seconds recommended), even while receiving data. Reconnect with backoff/jitter,
 close the old connection, and redeclare after disconnect or token renewal.
 
+The recorded AsyncAPI 1.2.3 describes declarations as full replacements. Acknowledgements precede
+data, list subscribed full topic names and identify rejected full names in `rejected[].target`.
+A whole-declaration error leaves the old subscription active. The campaign requires an echoed
+request ID and a complete, disjoint accounting of the requested topics. Before the first
+acknowledgement it discards all market frames. During replacement it uses only previously
+acknowledged topics also requested in the replacement. On reconnect it starts empty.
+
+The campaign subscribes to both trades and books. Trades supply raw observations and books feed
+the gateway and accounts. A partial rejection suppresses both channels for that symbol for the
+connection. Status and comparison evidence contain the acknowledged symbol count (`stream_symbols`),
+`rejected_topics`, allowlisted `subscription_rejection_codes`, and `ignored_market_frames` by reason.
+The receiver records at most one sanitized diagnostic per ignored-frame reason per run.
+REST observations retain their source and timestamps. Stream coverage requires an acknowledged
+symbol and observed authorized market traffic. Replay historical journals with their executed
+source. Older recordings may lack the ordering needed to check this contract retrospectively.
+
 Market streams favor latest state and may lose messages. No sequence is provided. Do not sum
 trade frames into authoritative volume. Personal-order streams retain backlog only inside the
 connection. Two seconds of sustained backpressure can close it, and disconnected events are

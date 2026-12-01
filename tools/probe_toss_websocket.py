@@ -47,7 +47,7 @@ def error_details(error: BaseException, token: str) -> dict[str, Any]:
             api_code=error.code
             if error.code in (
                 "cooldown", "transport_error", "invalid_response", "authentication_failed",
-                "auth-revoked", "provider_error",
+                "auth-revoked", "provider_error", "protected_subscription_rejected",
             )
             else "other",
             api_retry_at=error.retry_at,
