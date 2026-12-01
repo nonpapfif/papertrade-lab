@@ -17,10 +17,11 @@ from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
 from urllib.error import HTTPError
 from urllib.parse import unquote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler as HTTPRedirectHandler  # noqa: PLC0414 - re-export
 from urllib.request import ProxyHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
-from .market_data import _NoRedirect, _bounded_body
+from .market_data import _bounded_body, _NoRedirect
 
 ALPHA_VANTAGE = "alpha_vantage"
 OPENDART = "opendart"
