@@ -49,7 +49,9 @@ and puts new journals under the new writable run root.
 
 Each service reads the preceding market's report and ledger, verifies provenance and prepares
 a plan for the exchange calendar's next session. An executable plan feeds the same comparison CLI.
-A hold or repair decision stops that market's cycle with a reason. The services preserve separate
+Only a profitable candidate with a completed round trip can schedule an unchanged retest.
+Revision, hold and repair decisions stop that market's cycle. The loader checks the linked
+review under the current net liquidation rule and rejects stale executable plans. The services preserve separate
 plans, journals, and decisions. A new pair is a distinct experiment with equally funded accounts.
 A candidate requires new validation evidence before any decision to advance it.
 
