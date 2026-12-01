@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import math
 import os
 import time
 from collections import Counter, deque
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +27,21 @@ from tools.strategy_catalog import ENTRY_OPTIONS
 if TYPE_CHECKING:
     from tools.layered_paper import Feature
     from tools.run_async_live_validation import Runtime
+
+
+def recorded_slot_end(identity: dict[str, Any]) -> int | float | None:
+    if identity.get("experiment") != "shared_feed_slots":
+        return None
+    end = identity.get("end_epoch")
+    if isinstance(end, bool) or not isinstance(end, (int, float)):
+        raise JournalError("Invalid shared-slot session end")
+    try:
+        if not math.isfinite(end):
+            raise ValueError
+        datetime.fromtimestamp(end, UTC)
+    except (ValueError, OverflowError, OSError) as error:
+        raise JournalError("Invalid shared-slot session end") from error
+    return end
 
 
 def validate_session_seeds(seeds: Any) -> None:
@@ -79,6 +96,7 @@ class SharedFeedSlots:
         self.make_runtime = make_runtime
         self.subscribe = subscribe
         self.record = record
+        self.command_end = recorded_slot_end(journal.identity)
         self.journal = journal
         self.control = control
         self.session_seeds = session_seeds
@@ -127,6 +145,7 @@ class SharedFeedSlots:
             if source not in journals:
                 with AdaptiveJournal.read_completed(Path(source[0]), source[1]) as journal:
                     identity = journal.identity
+                    recorded_slot_end(identity)
                     if (
                         any(
                             identity.get(key) != self.journal.identity.get(key)
@@ -422,6 +441,8 @@ class SharedFeedSlots:
             else nullcontext()
         ):
             command.validate()
+        if self.command_end is not None and seconds(entry["at"]) >= self.command_end:
+            return command, "rejected", {"reason": "session_ended"}
         if command.action == "add":
             disposition, detail = await self._add(command, entry)
         elif command.action == "branch":

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import pickle
 import tempfile
 import time
@@ -15,17 +16,19 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 from papertrade.api import ApiError, MarketClient
 from papertrade.core import Settings
-from tools.adaptive_journal import AdaptiveJournal, read_status
+from tools.adaptive_journal import AdaptiveJournal, JournalError, read_status
 from tools.async_layered_paper import NET_TARGET_BLOCKED
 from tools.layered_paper import REBOUND_NET_TARGET
 from tools.run_async_live_validation import (
     Runtime,
+    campaign,
     fetch_rest_book,
+    journal_identity,
     recover_held_quotes,
     subscription_set,
     wait_for_rest_cooldown,
 )
-from tools.shared_feed_slots import SharedFeedSlots
+from tools.shared_feed_slots import SharedFeedSlots, recorded_slot_end
 from tools.slot_control import SlotCommand, SlotControl
 
 START = datetime(2026, 11, 4, 15, tzinfo=UTC)
@@ -84,6 +87,320 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
             },
             0,
         )
+
+    async def test_fixed_end_control_queue_and_recovery(self) -> None:
+        for recurring in (False, True):
+            for workers in (False, True):
+                with self.subTest(recurring=recurring, workers=workers):
+                    await self.check_fixed_end_queue(recurring, workers)
+
+    async def check_fixed_end_queue(self, recurring: bool, workers: bool) -> None:
+        end = START + timedelta(seconds=10)
+        before = (end - timedelta(microseconds=1)).isoformat()
+        after = (end + timedelta(microseconds=1)).isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            identity = {"experiment": "shared_feed_slots", "end_epoch": end.timestamp()}
+            with (
+                AdaptiveJournal.open(root / "journal", identity, resume=False) as journal,
+                SlotControl.open(root / "spool", initialize=True) as control,
+            ):
+                def coordinator() -> SharedFeedSlots:
+                    def runtime(capital: float, record: Any) -> Runtime:
+                        return Runtime(capital, record, profile="broker-constrained",
+                                       adaptive=True, end_epoch=end.timestamp())
+
+                    return SharedFeedSlots(
+                        runtime, subscription_set, lambda *a, **k: None, journal, control,
+                        session_seeds={} if recurring else None,
+                        concurrent_accounts=workers,
+                    )
+
+                slots = coordinator()
+                self.addAsyncCleanup(slots.close)
+
+                def submit(command: SlotCommand) -> None:
+                    with patch("tools.slot_control.time.time", return_value=end.timestamp() - 1):
+                        control.submit(command, end_epoch=end.timestamp())
+
+                async def process(at: str) -> None:
+                    with patch("tools.shared_feed_slots.now", return_value=before):
+                        slots.poll_controls()
+                    entry, _ = slots.queue.get_nowait()
+                    with patch("tools.shared_feed_slots.now", return_value=at):
+                        await slots._apply(entry, 0)
+                    slots.queue.task_done()
+
+                def branch(target: str) -> SlotCommand:
+                    return SlotCommand(target, "branch", target, {
+                        "source_slot": "source", "source_account": "candidate",
+                        "candidate": {**BASELINE, "policy": "rebound"},
+                    })
+
+                early = [add("source", 100), branch("copy"), add("to-stop", 100),
+                         add("to-park", 100), SlotCommand("s", "stop", "to-stop"),
+                         SlotCommand("p", "park", "to-park")]
+                for cmd in early:
+                    submit(cmd)
+                    await process(before)
+                    self.assertEqual(slots.commands[cmd.id][1], "applied")
+                snapshot = slots.status(end.isoformat())["shared_slots"]
+                checkpoints = {k: v.runtime.checkpoint() for k, v in slots.slots.items()}
+                for suffix, at in (("exact", end.isoformat()), ("late", after),
+                                   ("regressed", before)):
+                    commands = [add("new-" + suffix, 100), branch("copy-" + suffix),
+                                SlotCommand("stop-" + suffix, "stop", "source"),
+                                SlotCommand("park-" + suffix, "park", "source")]
+                    for cmd in commands:
+                        submit(cmd)
+                    for cmd in commands:
+                        await process(at)
+                        self.assertEqual(slots.commands[cmd.id][1:],
+                                         ("rejected", {"reason": "session_ended"}))
+                        saved = list(journal.events())[-1]
+                        self.assertEqual(saved["checkpoints"], checkpoints)
+                        self.assertEqual(saved["payload"], asdict(cmd))
+                        self.assertEqual(saved["received"], before)
+                        self.assertEqual(saved["at"], after if suffix == "regressed" else at)
+                        self.assertEqual(slots.status(end.isoformat())["shared_slots"], snapshot)
+                with (
+                    patch("tools.slot_control.time.time", return_value=end.timestamp() + 1),
+                    self.assertRaisesRegex(ValueError, "window has closed"),
+                ):
+                    control.submit(add("after-submit", 100), end_epoch=end.timestamp())
+                await slots.marker("session_close" if recurring else "final_advance", after)
+                restored = coordinator()
+                self.addAsyncCleanup(restored.close)
+                with patch("tools.shared_feed_slots.now", side_effect=AssertionError):
+                    await restored.restore()
+                restored.poll_controls()
+                self.assertTrue(restored.queue.empty())
+                self.assertEqual(restored.commands, slots.commands)
+                self.assertEqual(restored.status(after)["shared_slots"],
+                                 slots.status(after)["shared_slots"])
+                self.assertEqual(len(control.report()["commands"]), len(slots.commands))
+
+    async def test_late_commands_preserve_exposed_source(self) -> None:
+        end = (START + timedelta(hours=1)).timestamp()
+        identity = {"experiment": "shared_feed_slots", "end_epoch": end}
+        path = self.path.parent / "positions"
+        with AdaptiveJournal.open(path, identity, resume=False) as journal:
+            self.slots = self.coordinator(journal)
+            self.addAsyncCleanup(self.slots.close)
+            await self.seed()
+            await self.command(add("source", 100))
+            await self.book("A", 1)
+            await self.book("A", 3)
+            await self.book("B", 4, price=2)
+            source = self.slots.slots["source"].runtime
+            self.assertTrue(source.account.book.positions)
+            self.assertTrue(source.account.pending)
+            snapshot = source.checkpoint()
+            protected = self.slots.protected()
+            commands = [
+                SlotCommand("branch", "branch", "copy", {"source_slot": "source",
+                            "source_account": "candidate",
+                            "candidate": {**BASELINE, "policy": "rebound"}}),
+                SlotCommand("stop", "stop", "source"), SlotCommand("park", "park", "source"),
+            ]
+            for command in commands:
+                await self.command(command, 3600)
+                self.assertEqual(self.slots.commands[command.id][1:],
+                                 ("rejected", {"reason": "session_ended"}))
+                self.assertEqual(source.checkpoint(), snapshot)
+                self.assertEqual(self.slots.protected(), protected)
+                self.assertEqual(list(self.slots.slots), ["source"])
+            await self.slots.marker("final_advance", (START + timedelta(seconds=3601)).isoformat())
+            self.assertEqual(self.slots.slots["source"].state, "completed")
+            restored = self.coordinator(journal)
+            self.addAsyncCleanup(restored.close)
+            await restored.restore()
+            self.assertEqual(restored.slots["source"].runtime.checkpoint(), source.checkpoint())
+
+    async def test_unusable_utc_end_refused_before_campaign_creates_journal(self) -> None:
+        end = datetime.fromisoformat("9999-12-31T23:59:59-01:00").timestamp()
+        root = self.path.parent / "unused"
+        with (
+            patch("tools.run_async_live_validation._campaign", new_callable=AsyncMock) as run,
+            self.assertRaisesRegex(JournalError, "^Invalid shared-slot session end$"),
+        ):
+            await campaign(root / "output", 1, 100, adaptive=True, profile="broker-constrained",
+                           end_epoch=end, journal_path=root / "journal", slot_control=self.spool)
+        run.assert_not_awaited()
+        self.assertEqual(list(root.iterdir()), [])
+
+    async def test_resume_authenticates_recorded_end_and_experiment(self) -> None:
+        valid = int(time.time()) + 3600
+        root = self.path.parent
+        identity = journal_identity(100, valid, slot_control=self.spool)
+        variants = [
+            {k: v for k, v in identity.items() if k != "end_epoch"},
+            {k: v for k, v in identity.items() if k != "experiment"},
+            {**identity, "experiment": "unknown"},
+            {"capacity": True},
+            *({**identity, "end_epoch": value} for value in (
+                None, True, "1", math.nan, math.inf, -math.inf, 10**400,
+            )),
+        ]
+        for index, stored in enumerate(variants):
+            with self.subTest(index=index):
+                path = root / f"resume-{index}"
+                with AdaptiveJournal.open(path, stored, resume=False):
+                    pass
+                before = path.read_bytes()
+                with (
+                    patch("tools.run_async_live_validation._campaign") as start,
+                    self.assertRaisesRegex(JournalError, "Journal identity or state"),
+                ):
+                    await campaign(root / "output", 1, 100, adaptive=True,
+                                   profile="broker-constrained", end_epoch=valid,
+                                   journal_path=path, slot_control=self.spool, resume=True)
+                start.assert_not_called()
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse((root / "output").exists())
+
+    async def test_failed_predecessor_start_rechecks_each_source_on_resume(self) -> None:
+        root = self.path.parent
+        end = int(time.time()) + 3600
+        seeds = {}
+        sources = {}
+        for name in ("first", "second"):
+            path = root / name
+            identity = journal_identity(100, end - 60, slot_control=self.spool, campaign_seeds={})
+            if name == "second":
+                identity["end_epoch"] = None
+            with AdaptiveJournal.open(path, identity, resume=False) as journal:
+                if name == "first":
+                    slots = SharedFeedSlots(
+                        make_runtime, subscription_set, Mock(), journal, self.controls,
+                        session_seeds={}, concurrent_accounts=True,
+                    )
+                    command = add(name, 100)
+                    self.controls.submit(command, end_epoch=end)
+                    at = datetime.fromtimestamp(end - 100, UTC).isoformat()
+                    await slots._apply({"sequence": 1, "kind": "slot_command", "at": at,
+                                        "received": at, "payload": asdict(command)}, 0)
+                    slots.sequence = 1
+                    await slots.marker("session_close", at)
+                    await slots.close()
+                journal.complete()
+                seeds[name] = {"slot_id": name, "journal": str(path),
+                               "chain_sha256": journal.evidence()["chain_sha256"]}
+            sources[path] = path.read_bytes()
+
+        current = root / "current"
+        for resume in (False, True):
+            output = root / str(resume)
+            with (
+                patch.object(AdaptiveJournal, "read_completed",
+                             wraps=AdaptiveJournal.read_completed) as opened,
+                patch("tools.run_async_live_validation.DeadlineMarketClient") as client,
+                self.assertRaisesRegex(SystemExit, "Live validation failed"),
+            ):
+                await campaign(output, 1, 100, adaptive=True, profile="broker-constrained",
+                               end_epoch=end, journal_path=current, slot_control=self.spool,
+                               campaign_seeds=seeds, resume=resume)
+            client.assert_not_called()
+            self.assertEqual([c.args[0] for c in opened.call_args_list], list(sources))
+            for path, snapshot in sources.items():
+                self.assertEqual(path.read_bytes(), snapshot)
+            status = json.loads((output / "status.json").read_text())
+            self.assertEqual(status["state"], "failed")
+            self.assertEqual(status["error_type"], "JournalError")
+            self.assertFalse(status["shared_feed"]["complete"])
+            self.assertEqual(status["shared_slots"], [])
+            self.assertEqual(status["journal"]["records"], 0)
+            self.assertEqual(read_status(current)["state"], "active")
+            self.assertEqual(len(self.controls.report()["commands"]), 1)
+            with (
+                self.assertRaisesRegex(JournalError, "Predecessor is incomplete"),
+                AdaptiveJournal.read_completed(current, status["journal"]["chain_sha256"]),
+            ):
+                self.fail("An active journal cannot be a predecessor")
+
+    async def test_nested_predecessor_end_checked_before_relative_comparison(self) -> None:
+        root = self.path.parent
+        identity = journal_identity(100, 100, slot_control=self.spool)
+        for index, fields in enumerate([{}, *({"end_epoch": v} for v in (
+            None, False, "2", math.nan, math.inf, -math.inf, 10**400, 90, 91,
+        ))]):
+            with self.subTest(fields=fields):
+                seed: dict[str, Any] = {}
+                for depth in (0, 1):
+                    path = root / f"source-{index}-{depth}"
+                    prior = {k: v for k, v in identity.items() if k != "end_epoch"}
+                    prior.update(fields if depth == 0 else {"end_epoch": 90})
+                    prior["campaign_seeds"] = seed
+                    with AdaptiveJournal.open(path, prior, resume=False) as journal:
+                        journal.complete()
+                        seed = {"x": {"slot_id": "x", "journal": str(path),
+                                      "chain_sha256": journal.evidence()["chain_sha256"]}}
+                with AdaptiveJournal.open(root / f"current-{index}", identity, resume=False) as j:
+                    slots = SharedFeedSlots(make_runtime, subscription_set, Mock(), j,
+                                            self.controls, session_seeds=seed)
+                    message = ("Predecessor campaign identity is incompatible"
+                               if fields.get("end_epoch") in (90, 91)
+                               else "Invalid shared-slot session end")
+                    factory = Mock(side_effect=AssertionError)
+                    with self.assertRaisesRegex(JournalError, message):
+                        await slots.load_predecessors(factory)
+                    factory.assert_not_called()
+                    self.assertFalse(slots.predecessors)
+                    self.assertFalse(slots.slots)
+                    self.assertEqual(j.evidence()["records"], 0)
+
+    async def test_late_command_crash_before_commit_and_before_status(self) -> None:
+        end = START.timestamp()
+        identity = {"experiment": "shared_feed_slots", "end_epoch": end}
+        with AdaptiveJournal.open(self.path.parent / "cut", identity, resume=False) as journal:
+            command = add("retry", 100)
+            self.controls.submit(command, end_epoch=time.time() + 60)
+            entry = {"sequence": 1, "kind": "slot_command", "payload": asdict(command),
+                     "received": START.isoformat(), "at": START.isoformat()}
+            slots = self.coordinator(journal)
+            with (patch.object(journal, "append_account_cut", side_effect=JournalError("crash")),
+                  self.assertRaisesRegex(JournalError, "crash")):
+                await slots._apply(entry.copy(), 0)
+            self.assertEqual(journal.evidence()["records"], 0)
+            retried = self.coordinator(journal)
+            await retried.restore()
+            with (patch.object(self.controls, "record", side_effect=OSError("projection")),
+                  self.assertRaisesRegex(OSError, "projection")):
+                await retried._apply(entry.copy(), 0)
+            self.assertEqual(self.controls.pending(), [command])
+            for _ in range(2):
+                restored = self.coordinator(journal)
+                await restored.restore()
+                restored.poll_controls()
+                self.assertEqual(restored.commands[command.id][1:],
+                                 ("rejected", {"reason": "session_ended"}))
+                self.assertFalse(restored.slots)
+                self.assertTrue(restored.queue.empty())
+                self.assertEqual(journal.evidence()["records"], 1)
+            self.assertEqual(self.controls.report()["commands"][0]["disposition"], "rejected")
+            with self.assertRaisesRegex(JournalError, "Duplicate committed slot command"):
+                await restored._apply({**entry, "sequence": 2}, 0)
+            restored = self.coordinator(journal)
+            await restored.restore()
+            with self.assertRaisesRegex(ValueError, "Invalid slot command"):
+                await restored._apply({**entry, "sequence": 2,
+                                       "payload": {**asdict(command), "id": "bad",
+                                                   "action": "unknown"}}, 0)
+
+    def test_recorded_end_identity(self) -> None:
+        identity: dict[str, Any] = {"experiment": "shared_feed_slots"}
+        for value in [None, False, True, "1", math.nan, math.inf, -math.inf, 10**400]:
+            with self.subTest(value=value), self.assertRaisesRegex(
+                JournalError, "^Invalid shared-slot session end$"
+            ):
+                recorded_slot_end({**identity, "end_epoch": value})
+        with self.assertRaisesRegex(JournalError, "^Invalid shared-slot session end$"):
+            recorded_slot_end(identity)
+        latest = math.nextafter(253402300800.0, -math.inf)
+        for valid in [1, START.timestamp(), latest]:
+            saved = journal_identity(100, valid, slot_control=self.spool)
+            self.assertIs(recorded_slot_end(saved), valid)
+        self.assertIsNone(recorded_slot_end({"capacity": True}))
 
     async def test_research_feed_selects_without_slots_and_protects_external_exposure(self) -> None:
         self.slots.research_capital = 1000
@@ -597,7 +914,7 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
         root = self.path.parent
         prior_path = root / "prior.sqlite"
         prior_identity = {
-            **self.identity,
+            "experiment": "shared_feed_slots",
             "execution_liquidity_version": 3,
             "campaign_seeds": {},
             "end_epoch": (START + timedelta(hours=1)).timestamp(),
@@ -696,6 +1013,24 @@ class SharedFeedSlotTests(unittest.IsolatedAsyncioTestCase):
             incompatible = next_slots({"one": old_seed})
             with self.assertRaisesRegex(RuntimeError, "Predecessor campaign identity"):
                 await incompatible.load_predecessors(runtime_at)
+        with AdaptiveJournal.open(root / "late.sqlite", identity, resume=False) as late:
+            closed = SharedFeedSlots(
+                lambda capital, record: runtime_at(capital, record, next_end),
+                subscription_set, Mock(), late, self.controls, session_seeds=seeds,
+            )
+            await closed.load_predecessors(runtime_at)
+            checkpoint = closed.predecessors["one"].runtime.checkpoint()
+            self.assertTrue(closed.predecessors["one"].runtime.account.pending)
+            command = add("one", 100, "late-continuation")
+            self.controls.submit(command, end_epoch=time.time() + 60)
+            at = datetime.fromtimestamp(next_end, UTC).isoformat()
+            await closed._apply({"sequence": 1, "kind": "slot_command", "at": at,
+                                 "received": at, "payload": asdict(command)}, 0)
+            self.assertEqual(closed.commands[command.id][1:],
+                             ("rejected", {"reason": "session_ended"}))
+            self.assertEqual(closed.predecessors["one"].runtime.checkpoint(), checkpoint)
+            self.assertFalse(closed.slots)
+            await closed.close()
         self.slots = next_slots(seeds)
         self.addAsyncCleanup(self.slots.close)
         await self.slots.load_predecessors(runtime_at)
