@@ -201,6 +201,17 @@ class CapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(measured["observed_seconds"], 2)
         self.assertGreater(measured["processing_seconds"], 0)
 
+    async def test_capacity_add_after_simulated_end_has_no_recorded_cutoff(self) -> None:
+        rows = actionable_feed()
+        for row in rows:
+            row["at"] = (START + timedelta(minutes=2)).isoformat()
+        with patch("tools.paper_capacity.strategies", return_value=strategies()[:1]):
+            report = await CapacityBenchmark("US", 1000, 10).run(rows, "a" * 64, "b" * 64)
+        self.assertEqual(set(report["measurements"][0]["account_evidence"]),
+                         {"capacity-0.incumbent", "capacity-0.candidate"})
+        self.assertTrue(any("simulated" in text or "simulate load" in text
+                            for text in report["limits"]))
+
     async def test_legacy_journal_timing_is_usable_for_load_only(self) -> None:
         identity = {"market": "US", "currency": "USD", "profile": "broker-constrained",
                     "execution_liquidity_version": 1}

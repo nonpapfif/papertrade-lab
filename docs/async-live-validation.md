@@ -211,3 +211,25 @@ fill also has an unavailable spread and midpoint counterfactual. Bid execution, 
 ledger reconciliation still use the observed bid. The diagnostic snapshot records ordered
 confirmation touches as bid/ask pairs, with null for a missing ask. Historical results use
 their executed source and retain their original schema.
+
+### Fixed-end slot commands
+
+For shared-slot campaigns the authenticated journal identity records the fixed end. After
+sequence, command ID and payload validation, the worker compares the ordered processing time
+with that end. At or after it, add (including continuation), branch, stop and park are recorded
+as rejected with reason `session_ended`. Submission and queue times do not decide this result.
+A backward processing-clock step retains the previous processing instant. Restore uses the
+journaled processing instant and checks the disposition and checkpoints against the saved cut.
+Retrying the same request returns its existing result. Historical sessions use their executed
+source. A journal without a fixed-end contract, including a synthetic capacity workload, keeps
+its original command handling.
+
+A refused command leaves accounts and slots in place. Normal nonrecurring completion still
+stops active slots at the final marker and caps account cancellation time at the end. Recurring
+session close retains pending intents. Process shutdown and safety stops remain independent.
+
+Startup validates each sealed predecessor before replaying it, including nested predecessors.
+If a later predecessor is invalid, startup discards any earlier in-memory reconstruction and
+reports failure. Source journals remain unchanged. A new current journal may have its normal
+active header with zero events. It cannot serve as a completed predecessor. A permitted resume
+rechecks the entire configured predecessor set.

@@ -59,7 +59,7 @@ from tools.probe_toss_websocket import (
     read_spec,
 )
 from tools.runtime_audit import DISPATCH_BACKLOG_TIMEOUT, DISPATCH_TIMEOUT, RuntimeAudit
-from tools.shared_feed_slots import SharedFeedSlots, validate_session_seeds
+from tools.shared_feed_slots import SharedFeedSlots, recorded_slot_end, validate_session_seeds
 from tools.slot_control import SlotControl
 from tools.source_identity import file_digest
 from tools.strategy_catalog import ENTRY_OPTIONS
@@ -1821,7 +1821,7 @@ def journal_identity(
     slot_control: Path | None = None,
     campaign_seeds: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    identity = {
         "execution_liquidity_version": EXECUTION_LIQUIDITY_VERSION,
         "profile": "broker-constrained",
         "experiment": "adaptive_exploration" if slot_control is None else "shared_feed_slots",
@@ -1836,6 +1836,9 @@ def journal_identity(
         },
         "settings_sha256": file_digest(ROOT / "settings.toml"),
     }
+    if slot_control is not None:
+        recorded_slot_end(identity)
+    return identity
 
 
 async def campaign(
