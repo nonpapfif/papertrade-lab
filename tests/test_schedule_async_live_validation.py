@@ -54,6 +54,7 @@ class ScheduleTest(unittest.TestCase):
                 "--output",
                 directory,
                 "--recover",
+                "--dynamic-slots",
             ]
             with (
                 patch.object(sys, "argv", argv),
@@ -65,6 +66,9 @@ class ScheduleTest(unittest.TestCase):
             spec = run.call_args.args[1]
             self.assertEqual(spec["argv"][-2:], ["--market", "KR"])
             self.assertTrue(spec["recover"])
+            self.assertTrue(spec["dynamic_slots"])
+            self.assertNotIn("initial_slots", spec)
+            self.assertNotIn("--campaign-seeds", spec["argv"])
 
     def test_waits_then_launches_once_and_records_real_child_exit(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
