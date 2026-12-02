@@ -23,21 +23,20 @@ The [approval-gated bar-history probe](bar-history-probe.md) is an on-demand CLI
 
 ### KR paired review
 
-Start a KR comparison with its [documented CLI command](strategy-review-cycle.md) from
-the desired frozen checkout before its verified opening. Each invocation requires a fresh
-output directory. The deployed detached runner stores the exact command and checkout in
+KR paired starts are on hold. Finished-session review remains available through the
+[current guide](strategy-review-cycle.md). For the historical November 23 jobs, the detached
+runner recorded the exact command and checkout in
 `state/strategy-review/2026-11-23/{KR,US}-job/spec.json`.
 
-- **Status and logs.** Read `plan.json` and the corresponding job's `target.json`, `exit.json`,
-  `stdout.log`, and `stderr.log`. Check the recorded process and its command with
-  `ps -p PID -o pid=,ppid=,stat=,command=`. The KR scheduler also writes
+- **Status and logs.** To inspect an existing job, read `plan.json` and the job's `target.json`,
+  `exit.json`, `stdout.log`, and `stderr.log`. Check the recorded process and its command with
+  `ps -p PID -o pid=,ppid=,stat=,command=`. The November 23 KR scheduler wrote
   `schedule/status.json`.
-- **Stop and restart.** Interrupt a foreground CLI with Ctrl-C. For a detached launch, check
-  the target PID and its descendants against the job directory before signaling them with
-  `TERM`. Check the scheduler or session worker as well because the launcher and the runner
-  have separate processes. A detached job does not restart automatically. A claimed output
-  is retained. A started session may be recoverable through its original runner and frozen
-  inputs. The paired CLI itself requires a new output for another dated run.
+- **Stop and restart.** The historical foreground CLI accepted Ctrl-C. For an existing detached
+  job, check the target PID and its descendants against the job directory before signaling them
+  with `TERM`. Check the scheduler or session worker too because the launcher and runner have
+  separate processes. The detached job did not restart automatically. Its claimed output was
+  retained. Recovery depended on the original runner and frozen inputs.
 - **Results.** `decision.json` is the decision linked to the frozen plan and observed result
   when the paired runner finishes. For KR keep the schedule journal, attempt status, and slot
   state. Pass the audited KR report as evidence.
