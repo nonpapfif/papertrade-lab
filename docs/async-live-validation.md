@@ -14,6 +14,18 @@ endpoints and market WebSocket topics are used. This default mode makes no AI ca
 See [constrained runtime profiles](constrained-runtime.md) for KR and US native-currency
 operation, adaptive exploration, and scheduled recovery.
 
+The runner requires a cached token valid through its planned cutoff plus five minutes, including
+on restart. A retryable universe, stock-detail or US FX read increments its own
+`rest_read_skips` count. The collector retains the last universe and FX observation, skips
+unverified candidates and defers the affected read until eligible. A cycle without an initial
+universe or FX observation waits for the next scan.
+
+`chart_gaps.cycles` counts selected candidates per scan and chart failures by HTTP class or
+local error code when no active account pair had a usable feature at the failure. The session
+fraction divides these gaps by all candidate selections across scans. It is null before the
+first selection. Protected-only symbols and chart failures with a usable prior feature do not
+add to the numerator. Status and comparison reports use the same counters.
+
 ## Fixed-strategy comparison
 
 Add `--candidate-policy` to run a candidate beside the existing `router` incumbent, using the

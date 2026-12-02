@@ -120,13 +120,27 @@ def record_source_delta(stats: dict[str, Any], source: Any, received: str) -> No
     stats["interpretation"] = "raw_clock_difference_plus_delivery_delay_not_network_latency"
 
 
+class TokenLifetimeError(SafetyError):
+    pass
+
+
 class CachedTokenClient(MarketClient):
     """Never issue, invalidate, or refresh a credential during this probe."""
 
-    def access_token(self) -> str:
+    def access_token(self, *, valid_until: float | None = None) -> str:
         payload = json.loads(secret_file(self.settings.secrets_dir / "TOSS_ACCESS_TOKEN.json"))
         token = payload.get("access_token")
-        if not isinstance(token, str) or not token or payload.get("expires_at", 0) <= time.time():
+        expiry = payload.get("expires_at")
+        if (not isinstance(token, str) or not token or isinstance(expiry, bool)
+                or not isinstance(expiry, (float, int)) or not math.isfinite(expiry)):
+            raise SafetyError("A valid existing cached token is required")
+        remaining = expiry - time.time()
+        if valid_until is not None and expiry < valid_until:
+            raise TokenLifetimeError(
+                f"Cached token has {remaining / 3600:.3f} hours remaining; "
+                "the session needs coverage through cutoff plus five minutes"
+            )
+        if remaining <= 0:
             raise SafetyError("A valid existing cached token is required")
         return token
 
