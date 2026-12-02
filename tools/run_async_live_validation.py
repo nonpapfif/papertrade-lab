@@ -184,6 +184,10 @@ def latency_summary(values: list[float]) -> dict[str, float | int]:
     }
 
 
+class AuctionCutoffError(ValueError):
+    pass
+
+
 class CampaignCutoff(Exception):
     """The absolute adaptive deadline prevented another REST request."""
 
@@ -2066,6 +2070,32 @@ async def _campaign(
             market.trading_date(datetime.fromisoformat(now())) if constrained else now()[:10]
         )
         calendar = await asyncio.to_thread(adapter.read, client.calendar, market.code, calendar_day)
+        capped_at_auction = False
+        if market is KR:
+            window = us_regular_window(calendar, calendar_day, KR)
+            auction_cutoff = window[1] if window else None
+            effective = min(cutoff, auction_cutoff) if auction_cutoff is not None else cutoff
+            reason = "requested end"
+            if auction_cutoff is None:
+                reason = "auction time unknown"
+            elif effective == auction_cutoff:
+                reason = "closing auction"
+            session_end = {"requested_end_epoch": cutoff, "effective_end_epoch": effective,
+                           "reason": reason}
+            stats["session_end"] = session_end
+            record("session_end", **session_end)
+            if adaptive and effective < cutoff:
+                raise AuctionCutoffError("--end-at exceeds the KR closing auction start")
+            capped_at_auction = not adaptive and effective == auction_cutoff
+            if capped_at_auction:
+                assert isinstance(runtime, Runtime)
+                runtime.end_epoch = effective
+                deadline -= cutoff - effective
+                remaining = max(0.0, deadline - started)
+                stats.update(duration_seconds=remaining, expected_end_epoch=effective)
+                if time.monotonic() >= deadline:
+                    stats.update(state="incomplete", result="inconclusive", ended_at=now())
+                    return
         if constrained:
             runtime.publish("calendar", (calendar_day, calendar))
         private_json(
@@ -2467,7 +2497,7 @@ async def _campaign(
             token=token,
             deadline=deadline,
             started=started,
-            duration=duration,
+            duration=remaining if capped_at_auction else duration,
             adaptive=adaptive,
             raw=raw,
             stats=stats,
@@ -2505,7 +2535,8 @@ async def _campaign(
                 status = runtime.status(status_at)
             private_json(output / "status.json", {**stats, "at": status_at, **status})
             raw.flush()
-            await asyncio.sleep(1)
+            await asyncio.sleep(min(1, max(0.0, deadline - time.monotonic()))
+                                if capped_at_auction else 1)
         if slots is not None:
             slots.check_reviews()
             await slots.quiesce_reviews()
@@ -2549,6 +2580,7 @@ async def _campaign(
         report_at = (
             datetime.fromtimestamp(end_epoch, UTC).isoformat()
             if campaign_seeds is not None and end_epoch is not None
+            else runtime.account_time(at) if capped_at_auction and isinstance(runtime, Runtime)
             else at
         )
         sweep = stats["price_sweeps"]
@@ -2612,7 +2644,7 @@ async def _campaign(
     ) as error:
         at = now()
         details = error_details(error, token)
-        if isinstance(error, TokenLifetimeError):
+        if isinstance(error, (TokenLifetimeError, AuctionCutoffError)):
             details["message"] = str(error)
         if (403 in (details.get("api_status"), details.get("http_status"))
                 or isinstance(error, HTTPError) and error.code == 403):
