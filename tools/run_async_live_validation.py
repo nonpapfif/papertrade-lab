@@ -20,6 +20,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
+from urllib.error import HTTPError
 
 from papertrade.api import ApiError, MarketClient, retryable_feed_failure
 from papertrade.clock import utc_iso as now
@@ -55,6 +56,7 @@ from tools.probe_toss_websocket import (
     KR_SYMBOL,
     ROOT,
     CachedTokenClient,
+    TokenLifetimeError,
     error_details,
     read_spec,
 )
@@ -187,21 +189,9 @@ class CampaignCutoff(Exception):
 
 
 class DeadlineMarketClient(CachedTokenClient):
-    def __init__(
-        self, settings: Settings, end_epoch: float, *, recurring: bool = False
-    ) -> None:
+    def __init__(self, settings: Settings, end_epoch: float) -> None:
         super().__init__(settings)
         self.end_epoch = end_epoch
-        self.recurring = recurring
-
-    def access_token(self) -> str:
-        return self.recovery_token() if self.recurring else super().access_token()
-
-    def _invalidate_token(self) -> None:
-        if self.recurring:
-            MarketClient._invalidate_token(self)
-        else:
-            super()._invalidate_token()
 
     def _reserve(self, group: str) -> None:
         if time.time() >= self.end_epoch:
@@ -209,14 +199,6 @@ class DeadlineMarketClient(CachedTokenClient):
         super()._reserve(group)
         if time.time() >= self.end_epoch:
             raise CampaignCutoff
-
-    def recovery_token(self) -> str:
-        if time.time() >= self.end_epoch:
-            raise CampaignCutoff
-        token = MarketClient.access_token(self)
-        if time.time() >= self.end_epoch:
-            raise CampaignCutoff
-        return token
 
 
 class Runtime:
@@ -968,17 +950,8 @@ class Runtime:
             self.features[symbol] = feature
             self.counts["features_valid" if self.features[symbol] else "features_missing"] += 1
         elif kind == "fx":
-            conversion_error = None
-            try:
-                rate = float(payload["midRate"])
-            except (KeyError, TypeError, ValueError) as error:
-                conversion_error = error
-                rate = 0
-            pair_matches = (
-                payload.get("baseCurrency", "USD") == "USD"
-                and payload.get("quoteCurrency", "KRW") == "KRW"
-            )
-            if not math.isfinite(rate) or rate <= 0 or not pair_matches:
+            rate, conversion_error = fx_rate(payload)
+            if not rate:
                 self.counts["invalid_fx"] += 1
                 self._feed_incident("invalid_fx", sequence, error=conversion_error)
                 rate = 0
@@ -1447,6 +1420,17 @@ class Runtime:
                 ),
             }
         return result
+
+
+def fx_rate(payload: dict[str, Any]) -> tuple[float, Exception | None]:
+    try:
+        rate = float(payload["midRate"])
+    except (KeyError, TypeError, ValueError) as error:
+        return 0, error
+    if (not math.isfinite(rate) or rate <= 0 or payload.get("baseCurrency", "USD") != "USD"
+            or payload.get("quoteCurrency", "KRW") != "KRW"):
+        return 0, None
+    return rate, None
 
 
 def stream_covered(stats: dict[str, Any]) -> bool:
@@ -1953,6 +1937,8 @@ async def _campaign(
         "duration_seconds": duration,
         "malformed_books": {"stream_invalid_response": 0, "rest_invalid_payload": 0},
         "rest_cycles": [],
+        "rest_read_skips": Counter(universe=0, stocks=0, fx=0),
+        "chart_gaps": {"selected": 0, "missing": 0, "fraction": None, "cycles": []},
         "price_sweeps": {
             "delays": 0, "wait_seconds": 0.0, "successful": 0,
             "last_sweep_outcome": "not_started", "replacement_pending": False,
@@ -2019,10 +2005,7 @@ async def _campaign(
         data["limits"]["minimum_request_interval"] = 0.08
         market_settings = Settings(ROOT, data)
         client = (
-            DeadlineMarketClient(
-                market_settings, end_epoch,
-                recurring=campaign_seeds is not None,
-            )
+            DeadlineMarketClient(market_settings, end_epoch)
             if adaptive and end_epoch is not None
             else CachedTokenClient(market_settings)
         )
@@ -2037,24 +2020,46 @@ async def _campaign(
         files.callback(repository.close)
         shared_gateway = MarketDataGateway(repository, adapter, audit, clock=now)
         gateway = shared_gateway
-        token = (
-            client.recovery_token()
-            if resume and isinstance(client, DeadlineMarketClient)
-            else client.access_token()
-        )
+        cutoff = end_epoch if end_epoch is not None else time.time() + duration
+        token = client.access_token(valid_until=cutoff + 300)
+        started = time.monotonic()
+        remaining = cutoff - time.time()
+        deadline = started + remaining
         spec = await asyncio.to_thread(read_spec)
         (output / "asyncapi.json").write_bytes(spec)
-        universe = await asyncio.to_thread(adapter.read, feed.universe)
-        started = time.monotonic()
-        remaining = (end_epoch - time.time()) if end_epoch is not None else duration
-        if remaining <= 0:
-            raise ValueError("Campaign cutoff reached during initialization")
-        deadline = started + remaining
+
+        retry_after: dict[str, float] = {}
+
+        async def optional_read(kind: str, operation: Callable[..., Any], *args: Any) -> Any:
+            tick = time.monotonic()
+            if tick >= deadline:
+                return None
+            retry_at: float | None
+            if tick < retry_after.get(kind, 0):
+                status, code, retry_at = None, "cooldown", time.time() + retry_after[kind] - tick
+            else:
+                try:
+                    return await asyncio.to_thread(adapter.read, operation, *args)
+                except ApiError as error:
+                    if not retryable_feed_failure(error.status, error.code):
+                        raise
+                    status, code, retry_at = error.status, error.code, error.retry_at
+                    if retry_at is not None and math.isfinite(retry_at):
+                        retry_after[kind] = time.monotonic() + max(0, retry_at - time.time())
+            stats["rest_read_skips"][kind] += 1
+            record("rest_read_skipped", read=kind, status=status, code=code, retry_at=retry_at)
+            return None
+
+        initial = await optional_read("universe", feed.universe)
+        universe = initial or []
+        if time.monotonic() >= deadline:
+            stats.update(state="incomplete", result="inconclusive", ended_at=now())
+            return
         stats.update(
             state="running",
             duration_seconds=remaining,
             started_at=now(),
-            expected_end_epoch=end_epoch if end_epoch is not None else time.time() + duration,
+            expected_end_epoch=cutoff,
             universe_count=len(universe),
         )
         calendar_day = (
@@ -2210,8 +2215,33 @@ async def _campaign(
                     stale_until=stale_books,
                 )
 
-            cycle = 0
+            def active_pairs() -> list[Runtime]:
+                if isinstance(runtime, Runtime):
+                    return [runtime]
+                return [slot.runtime for _, slot in runtime.active()]
+
+            have_fx = any(pair.fx[0] > 0 for pair in active_pairs())
+            retry_universe = initial is None
+            cycle = -1
+            begin = time.monotonic()
             while time.monotonic() < deadline:
+                if cycle >= 0:
+                    next_cycle = min(begin + 60, deadline)
+                    while (remaining := next_cycle - time.monotonic()) > 0:
+                        collector_progress(waiting=True)
+                        try:
+                            await asyncio.wait_for(resync.wait(), min(1, remaining))
+                            resync.clear()
+                            break
+                        except TimeoutError:
+                            await recover_held()
+                if time.monotonic() >= deadline:
+                    break
+                cycle += 1
+                gaps = stats["chart_gaps"]
+                by_class: Counter[str] = Counter()
+                cycle_gaps = {"cycle": cycle, "selected": 0, "missing_by_class": by_class}
+                gaps["cycles"].append(cycle_gaps)
                 begin = time.monotonic()
                 await recover_held()
                 if time.monotonic() >= deadline:
@@ -2227,7 +2257,17 @@ async def _campaign(
                     if market is KR:
                         previous.clear()
                         metadata.clear()
-                        universe = await asyncio.to_thread(adapter.read, feed.universe)
+                        retry_universe = True
+                if retry_universe and (cycle > 0 or initial is not None):
+                    refreshed = await optional_read("universe", feed.universe)
+                    if refreshed is not None:
+                        universe = refreshed
+                        stats["universe_count"] = len(universe)
+                        retry_universe = False
+                    if time.monotonic() >= deadline:
+                        return
+                if retry_universe and not universe:
+                    continue
                 if not adaptive and cycle == 2:
                     prior_book_count = runtime.counts["book_events"]
                     record("rest_delay_start", seconds=5)
@@ -2312,7 +2352,10 @@ async def _campaign(
                         await recover_held()
                         if time.monotonic() >= deadline:
                             return
-                        for row in await asyncio.to_thread(adapter.read, client.stocks, missing):
+                        stock_rows = await optional_read("stocks", client.stocks, missing)
+                        if time.monotonic() >= deadline:
+                            return
+                        for row in stock_rows or []:
                             metadata[row["symbol"]] = row
                             raw.write(
                                 json.dumps({"kind": "stock_info", "received_at": now(), "row": row})
@@ -2321,12 +2364,27 @@ async def _campaign(
                     chosen.extend(s for s in batch if stock_is_eligible(metadata.get(s, {})))
                     if len(chosen) >= 50:
                         break
-                runtime.publish("selection", chosen[:50])
+                selected = set(chosen[:50])
+                cycle_gaps["selected"] = len(selected)
+                gaps["selected"] += len(selected)
+                if gaps["selected"]:
+                    gaps["fraction"] = gaps["missing"] / gaps["selected"]
+                defer_selection = market is US and not have_fx
+                if not defer_selection:
+                    runtime.publish("selection", chosen[:50])
+                fx = None
                 if market is US:
                     await recover_held()
                     if time.monotonic() >= deadline:
                         return
-                    fx = await asyncio.to_thread(adapter.read, feed.fx)
+                    fx = await optional_read("fx", feed.fx)
+                    if fx is None and not have_fx:
+                        continue
+                if defer_selection:
+                    runtime.publish("selection", chosen[:50])
+                if fx is not None:
+                    rate, _ = fx_rate(fx)
+                    have_fx = rate > 0
                     raw.write(json.dumps({"kind": "fx", "received_at": now(), "result": fx}) + "\n")
                     runtime.publish("fx", fx)
                 watch = subscription_set(chosen[:50], runtime.protected())
@@ -2361,6 +2419,14 @@ async def _campaign(
                                 received=observation.received_time,
                             )
                     except ApiError as error:
+                        failure_at = now()
+                        if symbol in selected and not any(
+                            pair._feature_at(symbol, failure_at) is not None for pair in active_pairs()
+                        ):
+                            category = (f"{error.status // 100}xx" if error.status else error.code)
+                            by_class[category] += 1
+                            gaps["missing"] += 1
+                            gaps["fraction"] = gaps["missing"] / gaps["selected"]
                         await symbol_failure(symbol, error, chart_request=True)
                         continue
                     await recover_held()
@@ -2382,16 +2448,6 @@ async def _campaign(
                     }
                 )
                 record("rest_cycle", **stats["rest_cycles"][-1])
-                cycle += 1
-                next_cycle = min(begin + 60, deadline)
-                while (remaining := next_cycle - time.monotonic()) > 0:
-                    collector_progress(waiting=True)
-                    try:
-                        await asyncio.wait_for(resync.wait(), min(1, remaining))
-                        resync.clear()
-                        break
-                    except TimeoutError:
-                        await recover_held()
 
         async def collect_until_cutoff() -> None:
             try:
@@ -2555,12 +2611,22 @@ async def _campaign(
         sqlite3.Error,
     ) as error:
         at = now()
-        stats.update(state="failed", at=at, **runtime.status(at), **error_details(error, token))
-        record("failed", **error_details(error, token))
+        details = error_details(error, token)
+        if isinstance(error, TokenLifetimeError):
+            details["message"] = str(error)
+        if (403 in (details.get("api_status"), details.get("http_status"))
+                or isinstance(error, HTTPError) and error.code == 403):
+            details["message"] = (
+                'Toss documents 403 as "IP not in the allowed list". '
+                'Update Toss WTS > Open API > \ud5c8\uc6a9 IP \uad00\ub9ac.'
+            )
+        stats.update(state="failed", at=at, **runtime.status(at), **details)
+        record("failed", **details)
         audit.report_exception(
             "campaign_runner", "campaign_failed", error, {"market": market.code},
         )
-        raise SystemExit("Live validation failed; inspect sanitized status") from None
+        message = details.get("message", "inspect sanitized status")
+        raise SystemExit(f"Live validation failed: {message}") from None
     finally:
         try:
             for task in tasks:
