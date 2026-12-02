@@ -265,7 +265,7 @@ class ComparisonTests(RuntimeTests):
                 patch(f"{runner}.LiveFeed") as feed,
                 self.assertRaisesRegex(SystemExit, "Live validation failed"),
             ):
-                def failed_token() -> str:
+                def failed_token(*, valid_until: float) -> str:
                     record_feed = feed.call_args.args[1]
                     record_feed("http", {"status": 200})
                     record_feed("http", {"status": 503})

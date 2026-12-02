@@ -629,7 +629,7 @@ class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
                 await restored.close()
 
     @unittest.skipUnless(importlib.util.find_spec("websockets"), "Optional WebSocket dependency")
-    async def test_expired_cached_token_refreshes_only_after_journal_replay(self) -> None:
+    async def test_expired_cached_token_refused_before_and_after_journal_replay(self) -> None:
         runner = "tools.run_async_live_validation"
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -647,12 +647,6 @@ class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
                 path.chmod(0o600)
             output = root / "initial"
             journal_path = root / "journal.db"
-
-            def oauth(method: str, path: str, **_kwargs: object) -> dict:
-                self.assertEqual((method, path), ("POST", "/oauth2/token"))
-                event_log = (root / "resumed" / "events.jsonl").read_text()
-                self.assertIn('"kind": "recovery_gap"', event_log)
-                return {"access_token": "fixture-renewed", "expires_in": 3600}
 
             async def run(output: Path, resume: bool) -> None:
                 with self.assertRaisesRegex(SystemExit, "Live validation failed"):
@@ -674,22 +668,24 @@ class AdaptiveJournalTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 patch(f"{runner}.time.time", return_value=BASE.timestamp()),
                 patch(f"{runner}.now", return_value=stamp(0)),
-                patch(f"{runner}.MarketClient._request", side_effect=oauth) as request,
+                patch(f"{runner}.MarketClient._request", side_effect=AssertionError("Unexpected request")) as request,
                 patch(f"{runner}.read_spec", side_effect=OSError("stop before market I/O")) as spec,
             ):
                 await run(output, resume=False)
                 request.assert_not_called()
                 spec.assert_not_called()
                 self.assertEqual(
-                    json.loads((output / "status.json").read_text())["error_type"], "SafetyError"
+                    json.loads((output / "status.json").read_text())["error_type"],
+                    "TokenLifetimeError",
                 )
 
                 await run(root / "resumed", resume=True)
-                request.assert_called_once()
-                spec.assert_called_once_with()
+                request.assert_not_called()
+                spec.assert_not_called()
+                self.assertIn('"kind": "recovery_gap"', (root / "resumed/events.jsonl").read_text())
                 self.assertEqual(
                     json.loads((secrets / "TOSS_ACCESS_TOKEN.json").read_text())["access_token"],
-                    "fixture-renewed",
+                    "expired",
                 )
 
     async def test_expired_recovery_does_not_open_journal_or_load_market_settings(self) -> None:

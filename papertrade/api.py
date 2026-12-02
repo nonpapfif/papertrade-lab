@@ -202,7 +202,11 @@ class MarketClient:
                     reported_interval,
                 )
                 delay = reset if str(remaining) == "0" else 0
-            return max(previous, now + delay + 0.05), interval, failures
+            next_at = max(previous, now + delay + 0.05)
+            if group == "MARKET_DATA_CHART" and limit:
+                # The previously reserved slot can precede a newly reported slower rate.
+                next_at = max(next_at, now + 1 / limit)
+            return next_at, interval, failures
 
         if self.store is not None:
             with self.store.transaction(write=True):
