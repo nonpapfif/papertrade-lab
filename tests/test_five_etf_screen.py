@@ -40,6 +40,26 @@ class FiveETFTests(unittest.TestCase):
         )
         self.assertGreater(mix["total"], 0.0)
 
+    def test_cash_before_bill_inception(self) -> None:
+        self.bars["BIL"] = {self.days[-1]: (100.0, 100.0)}
+        for weight in (0.0, 0.5, 1.0):
+            result = simulate(
+                "mix",
+                self.bars,
+                self.days,
+                self.lows,
+                [],
+                self.days[0],
+                self.days[-2],
+                False,
+                0.0,
+                0,
+                10,
+                weight,
+            )
+            self.assertAlmostEqual(result["total"], -0.005)
+            self.assertAlmostEqual(result["equity"], weight)
+
     def test_volatility(self) -> None:
         for i in range(21):
             self.bars["SPY"][self.days[i]] = (100.0, 100.0 + 10 * (i % 2))
