@@ -1,6 +1,7 @@
 """Exercise the runner's shared acquisition path with synthetic observations."""
 
 import asyncio
+import copy
 import gzip
 import hashlib
 import importlib.util
@@ -8,7 +9,9 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -17,6 +20,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from papertrade.api import ApiError, MarketClient
 from papertrade.core import Settings
+from tests.test_async_layered_paper import kr_event
 from tools.adaptive_journal import AdaptiveJournal
 from tools.market_data_adapter import MarketDataAdapter
 from tools.market_data_gateway import DataResult, MarketDataGateway
@@ -30,6 +34,7 @@ from tools.run_async_live_validation import (
     completed_candle_before,
     fetch_rest_book,
     journal_identity,
+    publish_rest_mark,
     recover_held_quotes,
     wait_for_rest_cooldown,
 )
@@ -58,6 +63,69 @@ class SharedDataIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "asks": [{"price": "10", "volume": "100"}],
             "bids": [{"price": "9.99", "volume": "100"}],
         }
+
+    async def test_held_rest_mark_never_confirms_an_exit(self) -> None:
+        for case in ("fresh", "stale_receipt", "crossed", "one_sided", "suspended", "cutoff"):
+            with self.subTest(case=case):
+                runtime = Runtime(25_000, Mock(), market=KR, profile="broker-constrained")
+                self.addAsyncCleanup(runtime.close)
+                symbol = "000001"
+                self.assertEqual(runtime.identifier(symbol), 0)
+                account = runtime.account
+                account.policy = "trend"
+                await account.submit(kr_event(0))
+                await account.submit(kr_event(2))
+                decision = kr_event(65)
+                decision["feature"] = replace(decision["feature"], r15=-0.01)
+                await account.submit(decision)
+                self.assertEqual(account.pending[0].side, "SELL")
+                # The last change was at decision time. A new REST receipt cannot confirm it.
+                book = copy.deepcopy(decision["book"])
+                if case == "crossed":
+                    book["bids"][0]["price"] = "5010"
+                elif case == "one_sided":
+                    book["asks"] = []
+                self.client.book.return_value = book
+                self.current = datetime.fromisoformat(kr_event(126)["received_at"])
+                receipt = self.current.timestamp()
+                window = (receipt - 200, receipt if case == "cutoff" else receipt + 500)
+                info = {"koreanMarketDetail": {"krxTradingSuspended": case == "suspended"}}
+                before = copy.deepcopy((account._books, account.book.liquidity, account.pending,
+                                        account.book.trades, account.book.order_attempts))
+                failure, executable = AsyncMock(), Mock()
+                await fetch_rest_book(
+                    self.gateway, symbol, StringIO(), executable, failure, market=KR,
+                    valuation=partial(publish_rest_mark, runtime=runtime, info=info, window=window),
+                )
+                failure.assert_awaited_once()
+                self.assertEqual(failure.await_args_list[0].args[1].code, "stale_market_data")
+                executable.assert_not_called()
+                at = kr_event(187 if case == "stale_receipt" else 126)["received_at"]
+                if not runtime.queue.empty():
+                    seq, kind, payload, received, _ = runtime.queue.get_nowait()
+                    self.assertEqual(kind, "unchanged_book_mark")
+                    await runtime._consume_event({
+                        "sequence": seq, "kind": kind, "payload": payload, "received": received,
+                        "at": at,
+                    }, 0)
+                report = runtime.status(at)
+                self.assertEqual(account.quote_health(at)["comparison_eligible"], case == "fresh")
+                self.assertFalse(account.quote_health(at, source_only=True)["comparison_eligible"])
+                self.assertEqual(report["paper"]["comparison_eligible"], case == "fresh")
+                self.assertEqual(runtime.counts["unchanged_book_mark"], int(case == "fresh"))
+                position = report["paper"]["positions"]["0"]
+                if case == "fresh":
+                    self.assertEqual(position["mark_basis"], "unchanged_book_mark")
+                    self.assertEqual(position["provider_age_seconds"], 61)
+                    self.assertEqual(position["receipt_age_seconds"], 0)
+                    self.assertEqual(position["receipt_time"], at)
+                    self.assertEqual(position["provider_time"], book["timestamp"])
+                    self.assertFalse(account.summary(kr_event(187)["received_at"])["comparison_eligible"])
+                else:
+                    self.assertNotEqual(position["mark_basis"], "unchanged_book_mark")
+                self.assertIsNone(report["paper"]["account"]["bid_liquidation_equity_estimate_krw"])
+                self.assertEqual(before, (account._books, account.book.liquidity, account.pending,
+                                          account.book.trades, account.book.order_attempts))
 
     async def test_rest_publication_retains_response_completion_through_cache_hit(self) -> None:
         def response(symbol: str) -> dict[str, object]:

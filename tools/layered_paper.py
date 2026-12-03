@@ -359,16 +359,22 @@ class LayeredPaper:
         self.last_at = at
 
     def summary(self, at: str | None = None) -> dict[str, Any]:
+        return self._marked_summary(at)
+
+    def _marked_summary(
+        self, at: str | None = None, *, marks: dict[int, tuple[float, str, str]] | None = None,
+    ) -> dict[str, Any]:
         at = self.last_at if at is None else at
         if at is None:
             raise ValueError("No account event has been processed")
+        prices = self.prices if not marks else self.prices | {s: m[0] for s, m in marks.items()}
         cutoff = datetime.fromisoformat(at)
         if self.last_at is not None and cutoff < datetime.fromisoformat(self.last_at):
             raise ValueError("Cannot value an account before its last event")
         mark_times: dict[int, str] = {}
         mark_ages: dict[int, float] = {}
         for symbol in self.book.positions:
-            stamp = self.times.get(symbol)
+            stamp = marks[symbol][2] if marks and symbol in marks else self.times.get(symbol)
             if not isinstance(stamp, str):
                 continue
             try:
@@ -377,7 +383,7 @@ class LayeredPaper:
                 continue
             mark_times[symbol] = stamp
         account = self.book.summary(
-            self.prices, {symbol: mark_times.get(symbol, "") for symbol in self.book.positions}, at
+            prices, {symbol: mark_times.get(symbol, "") for symbol in self.book.positions}, at
         )
         if mark_ages:
             account["oldest_open_quote_at"] = mark_times[max(mark_ages, key=mark_ages.__getitem__)]
@@ -396,13 +402,13 @@ class LayeredPaper:
                     "entry_price": position.entry,
                     f"entry_cost_{suffix}": position.quantity * position.entry,
                     f"remaining_entry_fees_{suffix}": self.book.entry_fees[symbol],
-                    "mark_price": self.prices[symbol],
+                    "mark_price": prices[symbol],
                     "mark_basis": self._mark_bases.get(symbol, "midpoint"),
                     "mark_at": mark_times.get(symbol),
                     "mark_age_seconds": mark_ages.get(symbol),
-                    f"market_value_{suffix}": position.quantity * self.prices[symbol],
+                    f"market_value_{suffix}": position.quantity * prices[symbol],
                     f"unrealized_{suffix}": position.quantity
-                    * (self.prices[symbol] - position.entry),
+                    * (prices[symbol] - position.entry),
                 }
                 for symbol, position in sorted(self.book.positions.items())
             },

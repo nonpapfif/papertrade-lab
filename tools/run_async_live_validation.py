@@ -313,7 +313,7 @@ class Runtime:
         excluded = {
             row["symbol"]
             for account in self.accounts.values()
-            for row in account.quote_health(at)["comparison_exclusions"]
+            for row in account.quote_health(at, source_only=True)["comparison_exclusions"]
         }
         return {symbol for symbol, identifier in self.ids.items() if identifier in excluded}
 
@@ -975,6 +975,22 @@ class Runtime:
                 entry["applied"] = self.policy_history[prior_version_count:]
             else:
                 self._apply_review(sequence, received, payload)
+        elif kind == "unchanged_book_mark":
+            symbol, book, window = payload
+            at = entry["at"] = entry.get("at") or now()
+            if window[0] <= seconds(received) <= seconds(at) < window[1] and "wall_at" not in entry:
+                held_id = self.ids.get(symbol)
+                if held_id is not None:
+                    for name, account in self.accounts.items():
+                        if account.record_rest_mark(held_id, book, received, at):
+                            self.counts["unchanged_book_mark"] += 1
+                            self.record(
+                                "unchanged_book_mark", account=name, symbol=symbol,
+                                provider_time=book["timestamp"], receipt_time=received, marked_at=at,
+                                provider_age_seconds=seconds(at) - seconds(book["timestamp"]),
+                                receipt_age_seconds=seconds(at) - seconds(received),
+                            )
+            return
         elif kind == "book":
             symbol, book = payload
             if saved is None and not replaying:
@@ -1369,7 +1385,7 @@ class Runtime:
 
     def status(self, at: str | None = None) -> dict[str, Any]:
         result = {
-            "counts": dict(self.counts),
+            "counts": {"unchanged_book_mark": 0, **self.counts},
             "desired": self.desired,
             "protected": sorted(self.protected()),
             "protected_rest_overflow": sorted(self.protected())[50:],
@@ -1693,6 +1709,20 @@ def completed_candle_before(at: str, *, timestamp_is_end: bool) -> str:
     return boundary.isoformat()
 
 
+def publish_rest_mark(
+    row: DataRecord, runtime: Runtime | SharedFeedSlots, info: dict, window: tuple[float, float] | None,
+) -> None:
+    if row.symbol not in runtime.protected():
+        return
+    detail = info.get("koreanMarketDetail") or {}
+    if (info.get("status", "ACTIVE") != "ACTIVE" or detail.get("krxTradingSuspended")
+            or detail.get("nxtTradingSuspended")):
+        return
+    if window and window[0] <= seconds(row.received_time) < window[1]:
+        runtime.publish("unchanged_book_mark", (row.symbol, row.payload, window),
+                        received=row.received_time)
+
+
 async def fetch_rest_book(
     client: MarketClient | MarketDataGateway,
     symbol: str,
@@ -1701,6 +1731,7 @@ async def fetch_rest_book(
     symbol_failure: Callable[[str, ApiError], Awaitable[None]],
     *,
     repair: bool = False,
+    valuation: Callable[[DataRecord], None] | None = None,
     market: PaperMarket = US,
     attempted_at: dict[str, float] | None = None,
     stale_until: dict[str, float] | None = None,
@@ -1720,6 +1751,9 @@ async def fetch_rest_book(
                 market.code, symbol, max_age=schedule["max_quote_age_seconds"],
                 cache_usable=lambda row: book_has_usable_depth(row, market),
             )
+            if valuation is not None:
+                for rejected in result.stale_rest_books:
+                    valuation(rejected)
             observation = result.require(symbol)
             if symbol in result.cache_hits:
                 if stale_until is not None:
@@ -2182,7 +2216,7 @@ async def _campaign(
         )
 
         async def collect() -> None:
-            nonlocal calendar_day, universe
+            nonlocal calendar, calendar_day, universe
             previous: dict[str, float] = {}
             metadata: dict[str, dict] = {}
             repairs: dict[str, float] = {}
@@ -2231,10 +2265,14 @@ async def _campaign(
                 )
                 collector_progress()
 
+            def valuation(row: DataRecord) -> None:
+                publish_rest_mark(row, runtime, metadata.get(row.symbol, {}),
+                                  us_regular_window(calendar, calendar_day, market))
+
             async def repair_book(symbol: str) -> None:
                 await fetch_rest_book(
                     shared_gateway, symbol, raw, runtime.publish, symbol_failure,
-                    repair=True, market=market, stale_until=stale_books,
+                    repair=True, market=market, stale_until=stale_books, valuation=valuation,
                 )
 
             async def recover_held() -> None:
@@ -2464,7 +2502,7 @@ async def _campaign(
                         break
                     await fetch_rest_book(
                         shared_gateway, symbol, raw, runtime.publish, symbol_failure,
-                        market=market, attempted_at=repairs, stale_until=stale_books,
+                        market=market, attempted_at=repairs, stale_until=stale_books, valuation=valuation,
                     )
                 elapsed = time.monotonic() - begin
                 stats["rest_cycles"].append(

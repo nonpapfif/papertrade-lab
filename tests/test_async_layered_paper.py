@@ -118,6 +118,17 @@ class AsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(account.book.positions)
         self.assertEqual(account.last_at, stamp(3))
 
+    async def test_rest_valuation_cannot_confirm_pending_entry(self) -> None:
+        account = await self.account()
+        await account.submit(event())
+        self.assertEqual(account.pending[0].side, "BUY")
+        book = event()["book"]
+        self.assertFalse(account.record_rest_mark(0, book, stamp(61), stamp(61)))
+        self.assertFalse(account.book.trades)
+        self.assertEqual(account.pending[0].side, "BUY")
+        await account.submit(event(at=61, book=book))
+        self.assertFalse(account.book.trades)
+
     async def test_held_quote_health_uses_provider_age_and_preserves_missing_marks(self) -> None:
         account = await self.account()
         self.assertTrue(account.quote_health(stamp(0))["comparison_eligible"])

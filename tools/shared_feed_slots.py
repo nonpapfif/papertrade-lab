@@ -376,7 +376,7 @@ class SharedFeedSlots:
         current = {key: getattr(account, key) for key in ENTRY_OPTIONS}
         if current == spec["candidate"]:
             return "rejected", {"reason": "candidate_policy_unchanged"}
-        health = account.quote_health(entry["at"])
+        health = account.quote_health(entry["at"], source_only=True)
         if not health["comparison_eligible"]:
             return "rejected", {"reason": "source_account_quote_ineligible", **health}
 
@@ -654,7 +654,7 @@ class SharedFeedSlots:
         else:
             if kind not in (
                 "selection", "calendar", "feature", "fx", "policy_review", "book", "clock",
-                "slot_review", "recovery_gap",
+                "slot_review", "recovery_gap", "unchanged_book_mark",
             ):
                 raise JournalError("Unknown shared-slot event")
             if kind in ("calendar", "selection", "fx"):
@@ -815,7 +815,10 @@ class SharedFeedSlots:
                 else {}
             ),
             "ai_calls": sum(row["ai_calls"] for row in rows),
-            "counts": dict(self.counts),
+            "counts": {
+                **self.counts,
+                "unchanged_book_mark": sum(row["counts"].get("unchanged_book_mark", 0) for row in rows),
+            },
             "committed_sequence": self.consumed,
             "desired": self.desired,
             "protected": sorted(self.protected()),
