@@ -144,6 +144,7 @@ class AsyncLayeredPaper(LayeredPaper):
         self._workers: dict[int, asyncio.Task] = {}
         self._source_times: dict[int, float] = {}
         self._receipts: dict[int, float] = {}
+        self.unchanged_book_marks: dict[int, tuple[float, str, str]] = {}
         self._processed: set[str] = set()
         self._books: dict[int, dict[str, Any]] = {}
         self._fx: tuple[float, str, str | None, str | None, bool] = (
@@ -642,14 +643,50 @@ class AsyncLayeredPaper(LayeredPaper):
         if self.book.cash < -1e-9 or self.reserved_cash > self.book.cash + 1e-9:
             raise RuntimeError("Unfunded paper execution")
 
-    def quote_health(self, at: str | None = None) -> dict[str, Any]:
-        """Evaluate held marks against the account's quote-age contract at a fixed cut."""
+    def record_rest_mark(self, symbol: int, book: dict[str, Any], received: str, at: str) -> bool:
+        source = seconds(book["timestamp"])
+        receipt = seconds(received)
+        limit = self.context.schedule["max_quote_age_seconds"]
+        kind, asks, bids = classify_book(self.context.market, book)
+        prior = self.unchanged_book_marks.get(symbol)
+        last_source = self._source_times.get(symbol, -math.inf)
+        if (symbol not in self.book.positions or kind != "two_sided"
+                or not 0 <= seconds(at) - receipt <= limit or receipt - source <= limit
+                or source < last_source
+                or (source == last_source and not same_book_content(
+                    self.context.market, self._books.get(symbol), book
+                ))
+                or receipt <= self._receipts.get(symbol, -math.inf)
+                or (prior and (source < seconds(prior[1]) or receipt <= seconds(prior[2])))):
+            return False
+        midpoint = (min(asks) + max(bids)) / 2
+        if prior and source == seconds(prior[1]) and midpoint != prior[0]:
+            return False
+        self.unchanged_book_marks[symbol] = (midpoint, book["timestamp"], received)
+        return True
+
+    def _valuation_marks(self, cut: float) -> dict[int, tuple[float, str, str]]:
+        return {
+            symbol: mark for symbol, mark in self.unchanged_book_marks.items()
+            if symbol in self.book.positions
+            and seconds(mark[2]) > self._receipts.get(symbol, -math.inf)
+            and 0 <= cut - seconds(mark[2]) <= self.context.schedule["max_quote_age_seconds"]
+        }
+
+    def quote_health(
+        self, at: str | None = None, *, source_only: bool = False,
+    ) -> dict[str, Any]:
+        """Source-only checks continue to govern REST repair and branching."""
         at = self.last_at if at is None else at
         cutoff = seconds(at) if at is not None else None
+        marks = {} if source_only or cutoff is None else self._valuation_marks(cutoff)
         exclusions: list[dict[str, Any]] = []
         valid_until = math.inf
         max_age = self.context.schedule["max_quote_age_seconds"]
         for symbol in sorted(self.book.positions):
+            if symbol in marks:
+                valid_until = min(valid_until, seconds(marks[symbol][2]) + max_age)
+                continue
             quote = self._books.get(symbol)
             source_at = quote.get("timestamp") if quote is not None else self.times.get(symbol)
             age = None
@@ -688,6 +725,9 @@ class AsyncLayeredPaper(LayeredPaper):
         }
 
     def summary(self, at: str | None = None) -> dict[str, Any]:
+        report_at = at or self.last_at
+        cut = seconds(report_at) if report_at else -math.inf
+        marks = self._valuation_marks(cut)
         previous_frame = self.context.frame
         self.context.frame = {
             "at": self.last_at if at is None else at,
@@ -699,15 +739,20 @@ class AsyncLayeredPaper(LayeredPaper):
             "fx_provider_validity_required": self._fx[4],
         }
         try:
-            result = super().summary(at)
+            result = self._marked_summary(at, marks=marks)
         finally:
             self.context.frame = previous_frame
+        for symbol, (_, source, receipt) in marks.items():
+            result["positions"][str(symbol)].update(
+                mark_basis="unchanged_book_mark", provider_time=source, receipt_time=receipt,
+                provider_age_seconds=cut - seconds(source), receipt_age_seconds=cut - seconds(receipt),
+            )
         health = self.quote_health(at)
         result.update(health)
         result["account"].update(health)
         result["account"]["stale_open_positions"] = len(health["comparison_exclusions"])
         result["account"]["mark_basis"] = (
-            "per_position" if any(p["mark_basis"] == "best_bid" for p in result["positions"].values())
+            "per_position" if marks or any(p["mark_basis"] == "best_bid" for p in result["positions"].values())
             else "book_midpoint_not_liquidated"
         )
         result.update(
