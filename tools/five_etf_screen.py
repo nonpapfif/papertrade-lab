@@ -114,11 +114,12 @@ def simulate(
             )
         if not history and target is None:
             target = {"BIL": 1.0}
+        cash_weight = 0.0
         if target is not None:
             target = {s: w for s, w in target.items() if w}
             # The extra sample holds uninvested USD in the defensive sleeve before BIL exists.
             if "BIL" in target and day < first_bill:
-                target.pop("BIL")
+                cash_weight = target.pop("BIL")
         if income and i:
             prior = days[i - 1]
             cash += sum(
@@ -127,7 +128,9 @@ def simulate(
             )
         trades, cost = 0, 0.0
         if target is not None:
+            opening = cash + sum(q * bars[s][day][0] for s, q in holdings.items())
             holdings, cash, trades, cost = rebalance(holdings, cash, target, bars, day, fee)
+            cash += cash_weight * (opening - cost)
         values = {s: q * bars[s][day][1] for s, q in holdings.items()}
         value = cash + sum(values.values())
         exposures.append(sum(v for s, v in values.items() if s in EQUITY) / value)
