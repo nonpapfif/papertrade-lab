@@ -21,16 +21,18 @@ NY = ZoneInfo("America/New_York")
 Bars = dict[str, dict[date, tuple[float, float]]]
 
 
-def load(directory: Path) -> Bars:
+def load(
+    directory: Path, symbols: list[str] = SYMBOLS, spy_lows: dict[date, float] | None = None
+) -> Bars:
     manifest = json.loads((directory / "manifest.json").read_bytes())
     if (
         manifest["complete"] is not True
         or manifest["adjusted"] is not True
         or manifest["interval"] != "1d"
-        or manifest["symbols"] != SYMBOLS
+        or manifest["symbols"] != symbols
     ):
         raise ValueError("Expected complete adjusted daily manifest for the fixed universe")
-    bars: Bars = {symbol: {} for symbol in SYMBOLS}
+    bars: Bars = {symbol: {} for symbol in symbols}
     cursors: dict[str, str | None] = {}
     for page in manifest["pages"]:
         symbol = page["symbol"]
@@ -56,8 +58,13 @@ def load(directory: Path) -> Bars:
                 or not all(math.isfinite(p) and p > 0 for p in prices)
             ):
                 raise ValueError(f"Invalid daily bar for {symbol} on {day}")
+            if spy_lows is not None and symbol == "SPY":
+                low = float(row["lowPrice"])
+                if not 0 < low <= min(prices):
+                    raise ValueError("Invalid SPY low")
+                spy_lows[day] = low
             bars[symbol][day] = prices
-    if set(cursors) != set(SYMBOLS) or any(cursors.values()) or not all(bars.values()):
+    if set(cursors) != set(symbols) or any(cursors.values()) or not all(bars.values()):
         raise ValueError("Missing final page or empty series")
     return bars
 
@@ -93,7 +100,12 @@ def sector_target(bars: Bars, ends: dict[int, date], day: date) -> dict[str, flo
 
 
 def rebalance(
-    holdings: dict[str, float], cash: float, target: dict[str, float], bars: Bars, day: date
+    holdings: dict[str, float],
+    cash: float,
+    target: dict[str, float],
+    bars: Bars,
+    day: date,
+    commission: float = COMMISSION,
 ) -> tuple[dict[str, float], float, int, float]:
     prices = {s: bars[s][day][0] for s in sorted(holdings.keys() | target.keys())}
     values = {s: holdings.get(s, 0) * p for s, p in prices.items()}
@@ -103,12 +115,12 @@ def rebalance(
     for _ in range(55):
         mid = (low + high) / 2
         turnover = sum(abs(target.get(s, 0) * mid - v) for s, v in values.items())
-        if mid + COMMISSION * turnover <= wealth:
+        if mid + commission * turnover <= wealth:
             low = mid
         else:
             high = mid
     delta = {s: target.get(s, 0) * low - v for s, v in values.items()}
-    fee = sum(abs(v) for v in delta.values()) * COMMISSION
+    fee = sum(abs(v) for v in delta.values()) * commission
     return (
         {s: w * low / prices[s] for s, w in target.items()},
         max(0.0, wealth - low - fee),
