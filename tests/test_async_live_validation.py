@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from papertrade.api import ApiError
 from tools.adaptive_journal import read_status
@@ -26,6 +26,7 @@ from tools.run_async_live_validation import (
     campaign,
     latency_summary,
     rank_candidates,
+    recover_held_quotes,
     subscription_set,
     wait_for_rest_cooldown,
     write_comparison,
@@ -82,8 +83,23 @@ class SelectionTests(unittest.TestCase):
         selected = subscription_set([f"S{i}" for i in range(70)], protected)
         self.assertEqual(len(selected), 50)
         self.assertTrue(protected <= set(selected))
-        with self.assertRaises(ValueError):
-            subscription_set([], {str(i) for i in range(51)})
+        for count in (50, 51):
+            protected = {f"P{i:02}" for i in range(count)}
+            self.assertEqual(subscription_set(["CANDIDATE"], protected), sorted(protected)[:50])
+
+    def test_overflow_remains_protected_and_recoverable_by_rest(self) -> None:
+        runtime = Runtime(100, lambda *_args, **_kwargs: None)
+        protected = {f"P{i:02}" for i in range(51)}
+        with patch.object(runtime, "protected", return_value=protected):
+            runtime.desired = subscription_set(["CANDIDATE"], protected)
+            status = runtime.status()
+            self.assertEqual(set(status["protected"]), protected)
+            self.assertEqual(status["protected_rest_overflow"], ["P50"])
+            repair = AsyncMock()
+            gateway = Mock()
+            gateway.cached.return_value = {}
+            asyncio.run(recover_held_quotes(runtime, repair, {}, float("inf"), gateway=gateway))
+            self.assertEqual([c.args[0] for c in repair.await_args_list], sorted(protected))
 
     def test_empty_and_observed_latency(self) -> None:
         self.assertEqual(latency_summary([]), {"count": 0})

@@ -167,9 +167,7 @@ def rank_candidates(
 
 
 def subscription_set(candidates: list[str], protected: set[str]) -> list[str]:
-    if len(protected) > 50:
-        raise ValueError("Protected positions exceed one connection capacity")
-    return sorted(protected) + [s for s in candidates if s not in protected][: 50 - len(protected)]
+    return (sorted(protected) + [s for s in candidates if s not in protected])[:50]
 
 
 def latency_summary(values: list[float]) -> dict[str, float | int]:
@@ -1374,6 +1372,7 @@ class Runtime:
             "counts": dict(self.counts),
             "desired": self.desired,
             "protected": sorted(self.protected()),
+            "protected_rest_overflow": sorted(self.protected())[50:],
             "symbol_ids": self.ids,
             "queue_depth": self.queue.qsize(),
             "max_queue_depth": self.max_queue,
@@ -2603,8 +2602,9 @@ async def _campaign(
             < 1,
             "subscription_replaced": len({tuple(a["symbols"]) for a in stats["acks"]}) >= 2,
             "protected_subscription_retained": all(
-                set(a["protected"]) <= set(a["symbols"]) for a in stats["acks"]
-            ),
+                set(a.get("protected_at_declaration", a["protected"])) <= set(a["symbols"])
+                for a in stats["acks"]
+            ) and (not stats["acks"] or runtime.protected() <= set(stats["acks"][-1]["symbols"])),
             "cash_not_overreserved": all(
                 account.reserved_cash <= account.book.cash + 1e-9
                 for pair in (
