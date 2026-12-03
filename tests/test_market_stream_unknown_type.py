@@ -84,6 +84,7 @@ class UnknownTypeStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["market_messages"], 1)
         self.assertEqual(stats["acks"], [{
             "at": received, "connection": 1, "symbols": ["005930"], "protected": ["005930"],
+            "protected_at_declaration": ["005930"],
         }])
         self.assertTrue(resync.is_set())
         self.assertEqual(ws.send.await_count, 2)

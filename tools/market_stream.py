@@ -160,6 +160,7 @@ async def receive_market_stream(
                         "provider_adapter", code, {"market": market}, state="resolved",
                     )
                 resync.set()
+                protected_at_declaration: set[str] = set()
                 selected: list[str] = []
                 accepted: set[str] = set()
                 expected: set[str] = set()
@@ -198,6 +199,7 @@ async def receive_market_stream(
                         and tick - declaration_at >= 1
                     ):
                         selected = list(target.desired)
+                        protected_at_declaration = set(target.protected())
                         expected = subscription_topics(stream_market, selected)
                         request_number += 1
                         pending = f"req-{request_number}"
@@ -268,6 +270,7 @@ async def receive_market_stream(
                                 "connection": stats["connections"],
                                 "symbols": healthy,
                                 "protected": sorted(target.protected()),
+                                "protected_at_declaration": sorted(protected_at_declaration),
                             }
                         )
                         record("subscription_ack", symbols=healthy)

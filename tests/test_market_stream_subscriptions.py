@@ -131,6 +131,17 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.target.publish.assert_called_once()
         self.assertEqual(self.audit.report_exception.call_count, 1)
 
+    async def test_protection_grows_while_replacement_is_pending(self) -> None:
+        await self.play([
+            ack(1, topics("A")), (["B"], 0), ({"A"}, ack(2, topics("B"))),
+            (["A", "B"], 0), ack(3, topics("A") + topics("B")),
+        ])
+        _, pending, recovered = self.stats["acks"]
+        self.assertEqual(pending["protected_at_declaration"], [])
+        self.assertEqual(pending["protected"], ["A"])
+        self.assertEqual(recovered["protected_at_declaration"], ["A"])
+        self.assertIn("A", recovered["symbols"])
+
     async def test_replacement_and_whole_failure(self) -> None:
         a, b, c = topics("A"), topics("B"), topics("C")
         fail = {"type": "error", "id": "req-3", "error": {"code": "no-codes", "message": "private"}}
