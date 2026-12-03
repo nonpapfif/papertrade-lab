@@ -84,7 +84,7 @@ def validate_request(method: str, path: str) -> None:
     if method == "GET" and path in GET_PATHS:
         return
     if method == "GET" and re.fullmatch(
-        r"/api/v1/stocks/[A-Za-z0-9.\-]{1,24}/(?:warnings|investor-trading)", path
+        r"/api/v1/stocks/(?!\.+/)[A-Za-z0-9.\-]{1,24}/(?:warnings|investor-trading)", path
     ):
         return
     raise SafetyError("Endpoint is outside the market-data-only allowlist")
