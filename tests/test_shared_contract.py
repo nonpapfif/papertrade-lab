@@ -103,8 +103,27 @@ class SharedChecks(unittest.TestCase):
             ("GET", "/api/v1/prices"),
             ("GET", "/api/v1/orderbook"),
             ("GET", "/api/v1/stocks/NVDA/warnings"),
+            ("GET", "/api/v1/stocks/A005930/investor-trading"),
         ]:
             validate_request(method, path)
+
+    def test_investor_trading_path_is_get_only_with_a_valid_symbol(self) -> None:
+        for method, path in [
+            ("POST", "/api/v1/stocks/A005930/investor-trading"),
+            ("PUT", "/api/v1/stocks/A005930/investor-trading"),
+            ("DELETE", "/api/v1/stocks/A005930/investor-trading"),
+            ("GET", "/api/v1/stocks/A005930/investor-trading/extra"),
+            ("GET", "/api/v1/stocks//investor-trading"),
+            ("GET", "/api/v1/stocks/../orders/investor-trading"),
+            ("GET", "/api/v1/stocks/%2e%2e/investor-trading"),
+            ("GET", "/api/v1/stocks/A005930/orders"),
+            ("GET", "/api/v1/stocks/" + "A" * 25 + "/investor-trading"),
+            ("GET", "/api/v1/stocks/A005930/investor-trading?x=1"),
+            ("GET", "/api/v1/accounts/investor-trading"),
+            ("GET", "/api/v1/orders/investor-trading"),
+        ]:
+            with self.subTest(method=method, path=path), self.assertRaises(SafetyError):
+                validate_request(method, path)
 
     def test_redirects_cannot_forward_credentials(self) -> None:
         handler: urllib.request.HTTPRedirectHandler = NoRedirect()
