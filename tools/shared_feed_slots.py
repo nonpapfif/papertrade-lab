@@ -819,6 +819,7 @@ class SharedFeedSlots:
             "committed_sequence": self.consumed,
             "desired": self.desired,
             "protected": sorted(self.protected()),
+            "protected_rest_overflow": sorted(self.protected())[50:],
             "queue_depth": self.queue.qsize(),
             "max_queue_depth": self.max_queue,
         }
