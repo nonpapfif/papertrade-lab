@@ -83,7 +83,9 @@ def validate_request(method: str, path: str) -> None:
         return
     if method == "GET" and path in GET_PATHS:
         return
-    if method == "GET" and re.fullmatch(r"/api/v1/stocks/[A-Za-z0-9.\-]{1,24}/warnings", path):
+    if method == "GET" and re.fullmatch(
+        r"/api/v1/stocks/[A-Za-z0-9.\-]{1,24}/(?:warnings|investor-trading)", path
+    ):
         return
     raise SafetyError("Endpoint is outside the market-data-only allowlist")
 
@@ -511,7 +513,7 @@ class MarketClient:
             not isinstance(result, list) or any(not isinstance(row, dict) for row in result)
         ):
             raise ApiError("Invalid market-data list", code="invalid_response")
-        flexible = path == "/api/v1/stocks" or path.endswith("/warnings")
+        flexible = path == "/api/v1/stocks" or path.endswith(("/warnings", "/investor-trading"))
         if path not in list_paths and not isinstance(result, (dict, list) if flexible else dict):
             raise ApiError("Invalid market-data result", code="invalid_response")
         return result
