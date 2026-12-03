@@ -52,6 +52,7 @@ class DataResult:
     missing: tuple[str, ...]
     failures: tuple[DataFailure, ...]
     cache_hits: tuple[str, ...] = ()
+    stale_rest_books: tuple[DataRecord, ...] = ()
 
     def require(self, symbol: str) -> DataRecord:
         for failure in self.failures:
@@ -202,11 +203,16 @@ class MarketDataGateway:
         outcomes = dict(zip(missing, await asyncio.gather(*waiting), strict=True))
         now = epoch(self._clock())
         records, absent, failures = [], [], []
+        stale_rest_books = []
         for symbol in request.symbols:
             outcome = cached.get(symbol) or outcomes.get(symbol)
             if isinstance(outcome, DataRecord):
                 if request.max_age and not self._fresh(outcome, request, now):
                     failures.append(DataFailure(symbol, "stale_market_data"))
+                    if (request.kind == "book" and symbol not in cached
+                            and outcome.source_identity == "toss-rest"
+                            and 0 <= now - epoch(outcome.received_time) <= request.max_age):
+                        stale_rest_books.append(outcome)
                     self._record(
                         group, "stale_market_data", (symbol,),
                         severity="warning", max_age=request.max_age,
@@ -225,6 +231,7 @@ class MarketDataGateway:
             tuple(absent),
             tuple(failures),
             tuple(record.symbol for record in records if record.symbol in cached),
+            tuple(stale_rest_books),
         )
 
     @staticmethod
