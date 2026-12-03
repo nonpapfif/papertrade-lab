@@ -104,6 +104,10 @@ class SharedChecks(unittest.TestCase):
             ("GET", "/api/v1/orderbook"),
             ("GET", "/api/v1/stocks/NVDA/warnings"),
             ("GET", "/api/v1/stocks/A005930/investor-trading"),
+            ("GET", "/api/v1/stocks/NVDA/investor-trading"),
+            ("GET", "/api/v1/stocks/BRK.B/investor-trading"),
+            ("GET", "/api/v1/stocks/BRK.B/warnings"),
+            ("GET", "/api/v1/stocks/.A/warnings"),
         ]:
             validate_request(method, path)
 
@@ -117,6 +121,12 @@ class SharedChecks(unittest.TestCase):
             ("GET", "/api/v1/stocks/../orders/investor-trading"),
             ("GET", "/api/v1/stocks/%2e%2e/investor-trading"),
             ("GET", "/api/v1/stocks/A005930/orders"),
+            ("GET", "/api/v1/stocks/./investor-trading"),
+            ("GET", "/api/v1/stocks/../investor-trading"),
+            ("GET", "/api/v1/stocks/.../investor-trading"),
+            ("GET", "/api/v1/stocks/./warnings"),
+            ("GET", "/api/v1/stocks/../warnings"),
+            ("GET", "/api/v1/stocks/.../warnings"),
             ("GET", "/api/v1/stocks/" + "A" * 25 + "/investor-trading"),
             ("GET", "/api/v1/stocks/A005930/investor-trading?x=1"),
             ("GET", "/api/v1/accounts/investor-trading"),
