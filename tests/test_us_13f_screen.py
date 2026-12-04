@@ -101,6 +101,16 @@ class ParseTests(unittest.TestCase):
             got = f.parse_dataset(path, {date(2022, 12, 31): date(2023, 2, 14)})
         self.assertEqual(got[date(2022, 12, 31)]["1"], {"C1": 600_000_000.0})
 
+    def test_tables_inside_a_folder_are_found(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "x.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("01JUN2025-31AUG2025_form13f/COVERPAGE.tsv", "A\tB\n1\t2\n")
+            with zipfile.ZipFile(path) as archive:
+                self.assertEqual(list(f.table(archive, "COVERPAGE.tsv")), [{"A": "1", "B": "2"}])
+                with self.assertRaises(ValueError):
+                    f.table(archive, "SUBMISSION.tsv")
+
     def test_missing_columns_fail_loudly(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "x.zip"
@@ -216,6 +226,9 @@ class CusipRankTests(unittest.TestCase):
         got = f.cusip_targets(filers, skip)
         self.assertEqual([c for c, _, _ in got], ["S1", "U", "S0"])
         self.assertEqual(got[0][1:], (2, 160.0))
+        mapping["S1"] = {"ticker": "BKS", "type": "Common Stock", "from": "2015-01-02"}
+        self.assertEqual(f.stock_key(mapping, "S1", date(2014, 12, 31)), "CUSIP:S1")
+        self.assertEqual(f.stock_key(mapping, "S1", date(2015, 1, 2)), "BKS")
         self.assertEqual(f.stock_key(mapping, "S0"), "ACM")
         self.assertEqual(f.stock_key(mapping, "U"), "CUSIP:U")
         self.assertEqual(f.stock_key(mapping, "F"), "CUSIP:F")

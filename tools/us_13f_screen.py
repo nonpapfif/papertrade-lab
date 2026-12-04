@@ -120,7 +120,10 @@ def zip_links(html: str) -> list[tuple[str, date, date]]:
 
 
 def table(archive: zipfile.ZipFile, name: str) -> Any:
-    handle = archive.open(name)
+    members = [m for m in archive.namelist() if m == name or m.endswith("/" + name)]
+    if len(members) != 1:
+        raise ValueError(f"Expected one {name} in the archive, found {members}")
+    handle = archive.open(members[0])
     reader = csv.DictReader(io.TextIOWrapper(handle, encoding="utf-8", newline=""), delimiter="\t")
     if reader.fieldnames is None:
         raise ValueError(f"{name} has no header")
@@ -258,9 +261,14 @@ def cusip_targets(filers: dict[str, Positions], excluded: set[str]) -> list[tupl
     return [(c, count[c], value[c]) for c in ranked[:TARGET_STOCKS]]
 
 
-def stock_key(mapping: dict[str, dict[str, str] | None], cusip: str) -> str:
+def stock_key(
+    mapping: dict[str, dict[str, str] | None], cusip: str, day: date | None = None
+) -> str:
+    """Return the price key for a CUSIP. An entry with a valid-from date is unpriced before it."""
     entry = mapping.get(cusip)
     if entry is None or entry["type"] in FUND_TYPES:
+        return "CUSIP:" + cusip
+    if day is not None and "from" in entry and day < date.fromisoformat(entry["from"]):
         return "CUSIP:" + cusip
     return entry["ticker"].replace("/", ".")
 
@@ -515,6 +523,8 @@ def build_plan(
         record = read_json(path)
         period = date.fromisoformat(record["period"])
         limit = date.fromisoformat(record["deadline"])
+        if not record["filers"]:
+            continue
         day = next((d for d in sessions if d > limit), None)
         if day is None or not begin <= day <= end:
             continue
@@ -523,7 +533,7 @@ def build_plan(
             cusips = {c for p in record["filers"].values() for c in p}
             skip = excluded_cusips(official, cusips, mapping)
             top = cusip_targets(record["filers"], skip)
-            plan.append((day, [stock_key(mapping, c) for c, _, _ in top]))
+            plan.append((day, [stock_key(mapping, c, day) for c, _, _ in top]))
             continue
         chosen = targets(record["filers"], mapping)
         plan.append((day, [t for t, _, _ in chosen]))
@@ -701,7 +711,7 @@ def needed_tickers(root: Path, begin: date, end: date, rank: str = "ticker") -> 
     tickers = {"SPY"}
     for path in [*(root / "filers").glob("*.json.gz"), *(root / "filers-roll").glob("*.json.gz")]:
         record = read_json(path)
-        if begin <= date.fromisoformat(record["period"]) <= end:
+        if record["filers"] and begin <= date.fromisoformat(record["period"]) <= end:
             period = date.fromisoformat(record["period"])
             if rank == "cusip":
                 official = read_json(root / "sec13f-lists" / (list_name(period) + ".json.gz"))
