@@ -202,6 +202,26 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(got, [("X", 1, 15.0)])
 
 
+class CusipRankTests(unittest.TestCase):
+    def test_ranking_by_cusip_needs_no_mapping_and_skips_funds(self) -> None:
+        official = {"E": "SPDR S&P 500 ETF TR UNIT", "S0": "ACME INC COM", "S1": "BETA INC CL A"}
+        mapping: dict[str, dict[str, str] | None] = {
+            "S0": stock("ACM"),
+            "F": stock("FND", "Mutual Fund"),
+        }
+        skip = f.excluded_cusips(official, {"E", "S0", "S1", "F", "U"}, mapping)
+        self.assertEqual(skip, {"E", "F"})
+        filers = {"1": {"E": 900.0, "F": 800.0, "S0": 100.0, "S1": 90.0, "U": 50.0}}
+        filers["2"] = {"S1": 70.0, "U": 60.0}
+        got = f.cusip_targets(filers, skip)
+        self.assertEqual([c for c, _, _ in got], ["S1", "U", "S0"])
+        self.assertEqual(got[0][1:], (2, 160.0))
+        self.assertEqual(f.stock_key(mapping, "S0"), "ACM")
+        self.assertEqual(f.stock_key(mapping, "U"), "CUSIP:U")
+        self.assertEqual(f.stock_key(mapping, "F"), "CUSIP:F")
+        self.assertEqual(f.list_name(date(2013, 12, 31)), "2013q4")
+
+
 def series(start: date, days: int, price: float) -> dict[date, tuple[float, float]]:
     out: dict[date, tuple[float, float]] = {}
     day = start
