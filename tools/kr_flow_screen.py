@@ -179,14 +179,22 @@ def last_close(series: list[Row | None], i: int) -> float:
 
 
 def simulate(
-    market: Market, first: int, last: int, costs: Costs, variant: Variant = VARIANTS["C1"]
+    market: Market,
+    first: int,
+    last: int,
+    costs: Costs,
+    variant: Variant = VARIANTS["C1"],
+    delist_exit: bool = False,
 ) -> Run:
+    """Run one variant. With delist_exit, orders and holdings in names with no later data end."""
     cash = float(CAPITAL)
     positions: list[Position] = []
     pending: list[Pending] = []
     run = Run([], [], 0.0)
     for i in range(first, last + 1):
         held = {p.ticker for p in positions} | {p.ticker for p in pending}
+        if delist_exit:
+            cash = settle_delisted(market, positions, pending, run, cash, i, costs)
         for pos in list(positions):
             if i < pos.exit_idx:
                 continue
@@ -243,6 +251,35 @@ def simulate(
         for p in positions
     )
     return run
+
+
+def settle_delisted(
+    market: Market,
+    positions: list[Position],
+    pending: list[Pending],
+    run: Run,
+    cash: float,
+    i: int,
+    costs: Costs,
+) -> float:
+    """Cancel pending buys and sell holdings at the last close once a name has no later data."""
+
+    def gone(ticker: str) -> bool:
+        return all(r is None for r in market.rows[ticker][i:])
+
+    for order in [o for o in pending if gone(o.ticker)]:
+        pending.remove(order)
+        run.events.append(event("buy_cancelled_delisted", order.ticker, market.sessions[i]))
+    for pos in [p for p in positions if gone(p.ticker)]:
+        price = last_close(market.rows[pos.ticker], i) * (1 - costs.slippage)
+        proceeds = pos.shares * price * (1 - costs.commission - costs.tax)
+        cash += proceeds
+        positions.remove(pos)
+        run.events.append(event("sold_delisted", pos.ticker, market.sessions[i]))
+        entry = market.sessions[pos.entry_idx]
+        trade = Trade(pos.ticker, entry, market.sessions[i], pos.shares, proceeds / pos.cost - 1)
+        run.trades.append(trade)
+    return cash
 
 
 def choose(
@@ -431,14 +468,17 @@ def load_market(root: Path, begin: str, end: str) -> Market:
     return Market(sessions, rows, listed, bench)
 
 
-def run_split(market: Market, split: str, slippage: float, variant: str = "C1") -> dict[str, Any]:
+def run_split(
+    market: Market, split: str, slippage: float, variant: str = "C1", delist_exit: bool = False
+) -> dict[str, Any]:
     first, last = window(market, split)
     costs = Costs(slippage=slippage)
-    strategy = simulate(market, first, last, costs, VARIANTS[variant])
+    strategy = simulate(market, first, last, costs, VARIANTS[variant], delist_exit)
     held = benchmark(market, first, last, costs)
     cash = Run(strategy.dates, [float(CAPITAL)] * len(strategy.dates), float(CAPITAL))
     return {
         "variant": variant,
+        "delist_exit": delist_exit,
         "split": split,
         "slippage": slippage,
         "strategy": metrics(strategy),
@@ -543,6 +583,7 @@ def main() -> None:
     run.add_argument("--root", type=Path, required=True)
     run.add_argument("--split", choices=sorted(SPLITS), required=True)
     run.add_argument("--variant", choices=sorted(VARIANTS), default="C1")
+    run.add_argument("--delist-exit", action="store_true")
     run.add_argument("--slippage", type=float, default=SLIPPAGE)
     run.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -556,7 +597,7 @@ def main() -> None:
         raise SystemExit("The holdout run was already made at the base slippage")
     end = SPLITS[args.split][1]
     market = load_market(args.root, "20150101", end)
-    result = run_split(market, args.split, args.slippage, args.variant)
+    result = run_split(market, args.split, args.slippage, args.variant, args.delist_exit)
     args.out.write_text(json.dumps(result, indent=1))
     if args.split == "holdout" and args.slippage == SLIPPAGE:
         lock.write_text(args.out.name)
