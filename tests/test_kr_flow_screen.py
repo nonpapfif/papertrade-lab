@@ -238,6 +238,74 @@ class SimulationTests(unittest.TestCase):
         self.assertLess(stress.final, base.final)
 
 
+class VariantTests(unittest.TestCase):
+    def test_c1_drops_an_unaffordable_pick_without_replacement(self) -> None:
+        market = build(45, 2)
+        trigger(market, code(0), 25, 2.0)
+        trigger(market, code(1), 25, 1.0)
+        market.rows[code(0)][26] = flat_row(price=300000.0)
+        run = kr.simulate(market, 22, 44, NO_COSTS)
+        self.assertEqual([t.ticker for t in run.trades], [code(1)])
+        self.assertEqual([e["kind"] for e in run.events], ["unaffordable"])
+
+    def test_c2_skips_an_unaffordable_pick_and_takes_the_next_ranked(self) -> None:
+        market = build(45, 7)
+        for n in range(7):
+            trigger(market, code(n), 25, float(10 - n))
+        market.rows[code(0)][26] = flat_row(price=300000.0)
+        run = kr.simulate(market, 22, 44, NO_COSTS, kr.VARIANTS["C2"])
+        self.assertEqual(sorted(t.ticker for t in run.trades), [code(n) for n in range(1, 6)])
+        self.assertEqual([e["kind"] for e in run.events], ["skipped_unaffordable"])
+        self.assertEqual(run.events[0]["ticker"], code(0))
+
+    def test_c2_ranks_by_flow_over_market_cap(self) -> None:
+        market = build(30, 2)
+        trigger(market, code(0), 25, 10.0)
+        trigger(market, code(1), 25, 9.0)
+        edit(market.rows[code(1)], 25, cap=kr.MIN_CAP)
+        raw = [t for t, _ in kr.passing(market, 25)]
+        scaled = kr.passing(market, 25, normalized=True)
+        self.assertEqual(raw, [code(0), code(1)])
+        self.assertEqual([t for t, _ in scaled], [code(1), code(0)])
+        self.assertAlmostEqual(scaled[0][1], 9.0 / kr.MIN_CAP)
+
+    def test_c3_holds_twenty_sessions(self) -> None:
+        market = build(70, 1)
+        trigger(market, code(0), 25)
+        run = kr.simulate(market, 22, 69, NO_COSTS, kr.VARIANTS["C3"])
+        self.assertEqual(run.trades[0].entry, market.sessions[26])
+        self.assertEqual(run.trades[0].exit, market.sessions[46])
+
+    def test_c3_extends_without_a_new_buy_while_still_top_five(self) -> None:
+        market = build(70, 1)
+        trigger(market, code(0), 25)
+        trigger(market, code(0), 45)
+        run = kr.simulate(market, 22, 69, NO_COSTS, kr.VARIANTS["C3"])
+        self.assertEqual(len(run.trades), 1)
+        self.assertEqual(run.trades[0].exit, market.sessions[66])
+        self.assertEqual(len(run.buys), 1)
+        self.assertEqual([e["kind"] for e in run.events], ["extended"])
+
+    def test_c3_sells_when_the_name_ranks_outside_the_top_five(self) -> None:
+        market = build(70, 7)
+        trigger(market, code(0), 25, 1.0)
+        for n in range(1, 7):
+            trigger(market, code(n), 45, 100.0 + n)
+        trigger(market, code(0), 45, 1.0)
+        run = kr.simulate(market, 22, 69, NO_COSTS, kr.VARIANTS["C3"])
+        first = [t for t in run.trades if t.ticker == code(0)]
+        self.assertEqual(first[0].exit, market.sessions[46])
+
+    def test_turnover_is_buy_value_over_average_equity(self) -> None:
+        run = kr.Run(
+            ["20200102", "20200103"],
+            [1_000_000.0, 1_000_000.0],
+            1_000_000.0,
+            buys=[("20200102", 500_000.0)],
+        )
+        self.assertAlmostEqual(kr.turnover(run)["2020"], 0.5)
+
+
 class MetricTests(unittest.TestCase):
     def test_metrics_and_rejection(self) -> None:
         run = kr.Run(

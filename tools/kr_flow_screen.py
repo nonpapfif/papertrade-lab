@@ -58,6 +58,21 @@ class Market:
     bench: list[Row | None]
 
 
+@dataclass(frozen=True)
+class Variant:
+    normalized: bool = False
+    hold: int = HOLD_OPENS
+    skip_unaffordable: bool = False
+    extend: bool = False
+
+
+VARIANTS = {
+    "C1": Variant(),
+    "C2": Variant(normalized=True, skip_unaffordable=True),
+    "C3": Variant(hold=20, skip_unaffordable=True, extend=True),
+}
+
+
 @dataclass
 class Costs:
     commission: float = COMMISSION
@@ -98,6 +113,7 @@ class Run:
     trades: list[Trade] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     open_positions: int = 0
+    buys: list[tuple[str, float]] = field(default_factory=list)
 
 
 def day_dir(root: Path) -> Path:
@@ -113,7 +129,12 @@ def usable_open(row: Row | None) -> bool:
 
 
 def signals(market: Market, i: int) -> list[tuple[str, float]]:
-    """Return the tickers that pass C1 after close i, best score first."""
+    """Return the C1 candidates after close i: the top 5 that pass every filter."""
+    return passing(market, i)[:MAX_POSITIONS]
+
+
+def passing(market: Market, i: int, normalized: bool = False) -> list[tuple[str, float]]:
+    """Return every ticker that passes steps 1-3 after close i, best score first."""
     if i < max(MA_DAYS - 1, FLOW_DAYS - 1, VOLUME_DAYS):
         return []
     scored: list[tuple[float, str]] = []
@@ -127,7 +148,8 @@ def signals(market: Market, i: int) -> list[tuple[str, float]]:
         flows = series[i - FLOW_DAYS + 1 : i + 1]
         if any(r is None for r in flows):
             continue
-        scored.append((sum(r.foreign + r.inst for r in flows if r), ticker))
+        flow = sum(r.foreign + r.inst for r in flows if r)
+        scored.append((flow / today.cap if normalized else flow, ticker))
     scored.sort(key=lambda item: (-item[0], item[1]))
     passed = []
     for score, ticker in scored[:TOP_RANKED]:
@@ -145,7 +167,7 @@ def signals(market: Market, i: int) -> list[tuple[str, float]]:
         if today.close <= fmean(r.close for r in closes if r):
             continue
         passed.append((ticker, score))
-    return passed[:MAX_POSITIONS]
+    return passed
 
 
 def last_close(series: list[Row | None], i: int) -> float:
@@ -156,7 +178,9 @@ def last_close(series: list[Row | None], i: int) -> float:
     return 0.0
 
 
-def simulate(market: Market, first: int, last: int, costs: Costs) -> Run:
+def simulate(
+    market: Market, first: int, last: int, costs: Costs, variant: Variant = VARIANTS["C1"]
+) -> Run:
     cash = float(CAPITAL)
     positions: list[Position] = []
     pending: list[Pending] = []
@@ -166,6 +190,12 @@ def simulate(market: Market, first: int, last: int, costs: Costs) -> Run:
         for pos in list(positions):
             if i < pos.exit_idx:
                 continue
+            if variant.extend and i == pos.exit_idx and i > first:
+                top = [t for t, _ in passing(market, i - 1)[:MAX_POSITIONS]]
+                if pos.ticker in top:
+                    pos.exit_idx += variant.hold
+                    run.events.append(event("extended", pos.ticker, market.sessions[i]))
+                    continue
             row = market.rows[pos.ticker][i]
             if not usable_open(row):
                 run.events.append(event("sell_failed", pos.ticker, market.sessions[i]))
@@ -186,13 +216,13 @@ def simulate(market: Market, first: int, last: int, costs: Costs) -> Run:
                 continue
             pending.remove(order)
             assert row is not None
-            cash = enter(market, positions, run, cash, order, row, i, costs)
+            cash = enter(market, positions, run, cash, order, row, i, costs, variant)
         if i > first:
             free = MAX_POSITIONS - len(positions) - len(pending)
             reserved = sum(p.target for p in pending)
             if free > 0:
                 target = (cash - reserved) / free
-                picks = [t for t, _ in signals(market, i - 1) if t not in held][:free]
+                picks = choose(market, run, i, free, target, held, costs, variant)
                 for ticker in picks:
                     order = Pending(ticker, target, i - 1)
                     row = market.rows[ticker][i]
@@ -201,7 +231,7 @@ def simulate(market: Market, first: int, last: int, costs: Costs) -> Run:
                         pending.append(order)
                         continue
                     assert row is not None
-                    cash = enter(market, positions, run, cash, order, row, i, costs)
+                    cash = enter(market, positions, run, cash, order, row, i, costs, variant)
         value = cash + sum(p.shares * last_close(market.rows[p.ticker], i) for p in positions)
         run.dates.append(market.sessions[i])
         run.equity.append(value)
@@ -213,6 +243,36 @@ def simulate(market: Market, first: int, last: int, costs: Costs) -> Run:
         for p in positions
     )
     return run
+
+
+def choose(
+    market: Market,
+    run: Run,
+    i: int,
+    free: int,
+    target: float,
+    held: set[str],
+    costs: Costs,
+    variant: Variant,
+) -> list[str]:
+    """Pick the tickers to buy at open i from the signals of close i-1."""
+    ranked = [t for t, _ in passing(market, i - 1, variant.normalized) if t not in held]
+    wanted = [t for t, _ in passing(market, i - 1, variant.normalized)[:MAX_POSITIONS]]
+    if not variant.skip_unaffordable:
+        return [t for t in wanted if t not in held][:free]
+    need = min(free, len([t for t in wanted if t not in held]))
+    picks: list[str] = []
+    for ticker in ranked:
+        if len(picks) == need:
+            break
+        row = market.rows[ticker][i]
+        if usable_open(row):
+            assert row is not None
+            if row.open * (1 + costs.slippage) * (1 + costs.commission) > target:
+                run.events.append(event("skipped_unaffordable", ticker, market.sessions[i]))
+                continue
+        picks.append(ticker)
+    return picks
 
 
 def event(kind: str, ticker: str, day: str) -> dict[str, Any]:
@@ -228,6 +288,7 @@ def enter(
     row: Row,
     i: int,
     costs: Costs,
+    variant: Variant,
 ) -> float:
     unit = row.open * (1 + costs.slippage) * (1 + costs.commission)
     shares = min(math.floor(order.target / unit), math.floor(cash / unit))
@@ -235,7 +296,8 @@ def enter(
         run.events.append(event("unaffordable", order.ticker, market.sessions[i]))
         return cash
     cost = shares * unit
-    positions.append(Position(order.ticker, shares, i, i + HOLD_OPENS, cost))
+    positions.append(Position(order.ticker, shares, i, i + variant.hold, cost))
+    run.buys.append((market.sessions[i], cost))
     return cash - cost
 
 
@@ -288,6 +350,16 @@ def yearly(run: Run) -> dict[str, float]:
     return result
 
 
+def turnover(run: Run) -> dict[str, float]:
+    """Buy value per calendar year divided by the average equity of that year."""
+    result = {}
+    for year in sorted({d[:4] for d in run.dates}):
+        values = [v for d, v in zip(run.dates, run.equity, strict=True) if d[:4] == year]
+        bought = sum(v for d, v in run.buys if d[:4] == year)
+        result[year] = bought / fmean(values)
+    return result
+
+
 def metrics(run: Run) -> dict[str, Any]:
     total = run.final / CAPITAL - 1
     first = date.fromisoformat(f"{run.dates[0][:4]}-{run.dates[0][4:6]}-{run.dates[0][6:]}")
@@ -307,6 +379,7 @@ def metrics(run: Run) -> dict[str, Any]:
         "open_positions_at_end": run.open_positions,
         "events": len(run.events),
         "yearly": yearly(run),
+        "turnover": turnover(run),
     }
 
 
@@ -358,13 +431,14 @@ def load_market(root: Path, begin: str, end: str) -> Market:
     return Market(sessions, rows, listed, bench)
 
 
-def run_split(market: Market, split: str, slippage: float) -> dict[str, Any]:
+def run_split(market: Market, split: str, slippage: float, variant: str = "C1") -> dict[str, Any]:
     first, last = window(market, split)
     costs = Costs(slippage=slippage)
-    strategy = simulate(market, first, last, costs)
+    strategy = simulate(market, first, last, costs, VARIANTS[variant])
     held = benchmark(market, first, last, costs)
     cash = Run(strategy.dates, [float(CAPITAL)] * len(strategy.dates), float(CAPITAL))
     return {
+        "variant": variant,
         "split": split,
         "slippage": slippage,
         "strategy": metrics(strategy),
@@ -468,6 +542,7 @@ def main() -> None:
     run = sub.add_parser("run")
     run.add_argument("--root", type=Path, required=True)
     run.add_argument("--split", choices=sorted(SPLITS), required=True)
+    run.add_argument("--variant", choices=sorted(VARIANTS), default="C1")
     run.add_argument("--slippage", type=float, default=SLIPPAGE)
     run.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -476,12 +551,12 @@ def main() -> None:
         manifest = download(args.root, args.begin, args.end, stock)
         print(json.dumps({"sessions": len(manifest["sessions"]), "failures": manifest["failures"]}))
         return
-    lock = args.root / "holdout.lock"
+    lock = args.root / f"holdout-{args.variant}.lock"
     if args.split == "holdout" and args.slippage == SLIPPAGE and lock.exists():
         raise SystemExit("The holdout run was already made at the base slippage")
     end = SPLITS[args.split][1]
     market = load_market(args.root, "20150101", end)
-    result = run_split(market, args.split, args.slippage)
+    result = run_split(market, args.split, args.slippage, args.variant)
     args.out.write_text(json.dumps(result, indent=1))
     if args.split == "holdout" and args.slippage == SLIPPAGE:
         lock.write_text(args.out.name)
