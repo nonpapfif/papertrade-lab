@@ -68,8 +68,17 @@ def quarter_end(year: int, quarter: int) -> date:
     return date(year, month, [31, 30, 30, 31][quarter - 1])
 
 
-def deadline(period: date) -> date:
-    return period + timedelta(days=DEADLINE_DAYS)
+def presidents_day(year: int) -> date:
+    first = date(year, 2, 1)
+    return first + timedelta(days=(7 - first.weekday()) % 7 + 14)
+
+
+def deadline(period: date, roll: bool = False) -> date:
+    """Return quarter end plus 45 days. With roll, move off weekends and Presidents' Day."""
+    day = period + timedelta(days=DEADLINE_DAYS)
+    while roll and (day.weekday() >= 5 or day == presidents_day(day.year)):
+        day += timedelta(days=1)
+    return day
 
 
 def rebalance_day(period: date, sessions: list[date]) -> date | None:
@@ -209,7 +218,7 @@ def common_ticker(mapping: dict[str, dict[str, str] | None], cusip: str) -> str 
     entry = mapping.get(cusip)
     if entry is None or entry["type"] not in COMMON_TYPES:
         return None
-    return entry["ticker"]
+    return entry["ticker"].replace("/", ".")
 
 
 def targets(
@@ -429,15 +438,23 @@ def load_bars(root: Path) -> Bars:
     return bars
 
 
+def filers_dir(root: Path, roll: bool) -> Path:
+    return root / ("filers-roll" if roll else "filers")
+
+
 def build_plan(
-    root: Path, mapping: dict[str, dict[str, str] | None], sessions: list[date], split: str
+    root: Path,
+    mapping: dict[str, dict[str, str] | None],
+    sessions: list[date],
+    split: str,
+    roll: bool = False,
 ) -> list[tuple[date, list[str]]]:
     begin, end = SPLITS[split]
     plan = []
-    for path in sorted((root / "filers").glob("*.json.gz")):
+    for path in sorted(filers_dir(root, roll).glob("*.json.gz")):
         record = read_json(path)
-        period = date.fromisoformat(record["period"])
-        day = rebalance_day(period, sessions)
+        limit = date.fromisoformat(record["deadline"])
+        day = next((d for d in sessions if d > limit), None)
         if day is None or not begin <= day <= end:
             continue
         chosen = targets(record["filers"], mapping)
@@ -445,11 +462,11 @@ def build_plan(
     return sorted(plan)
 
 
-def run_split(root: Path, split: str, slippage: float) -> dict[str, Any]:
+def run_split(root: Path, split: str, slippage: float, roll: bool = False) -> dict[str, Any]:
     bars = load_bars(root)
     mapping = read_json(root / "figi.json")
     sessions = sorted(bars["SPY"])
-    plan = build_plan(root, mapping, sessions, split)
+    plan = build_plan(root, mapping, sessions, split, roll)
     last = min(SPLITS[split][1], sessions[-1])
     costs = Costs(slippage=slippage)
     strategy = simulate(plan, bars, sessions, last, costs)
@@ -458,6 +475,7 @@ def run_split(root: Path, split: str, slippage: float) -> dict[str, Any]:
     return {
         "split": split,
         "slippage": slippage,
+        "roll_deadline": roll,
         "strategy": metrics(strategy),
         "benchmark": metrics(held),
         "cash": metrics(cash),
@@ -511,10 +529,12 @@ def figi_post(jobs: list[dict[str, str]]) -> list[dict[str, Any]]:
     raise RuntimeError("unreachable")
 
 
-def fetch_filers(root: Path, begin: date, end: date, edgar: Edgar) -> dict[str, Any]:
+def fetch_filers(
+    root: Path, begin: date, end: date, edgar: Edgar, roll: bool = False
+) -> dict[str, Any]:
     """Download the data sets that cover the filing windows and cache qualifying filers."""
     periods = periods_between(begin, end)
-    wanted = {p: deadline(p) for p in periods}
+    wanted = {p: deadline(p, roll) for p in periods}
     html = edgar.get(DATASET_PAGE).decode("utf-8", "replace")
     links = zip_links(html)
     manifest: dict[str, Any] = {"zips": {}, "periods": {}}
@@ -532,7 +552,7 @@ def fetch_filers(root: Path, begin: date, end: date, edgar: Edgar) -> dict[str, 
             result[period].update(filers)
     for period, filers in result.items():
         write_json(
-            root / "filers" / f"{period.isoformat()}.json.gz",
+            filers_dir(root, roll) / f"{period.isoformat()}.json.gz",
             {
                 "period": period.isoformat(),
                 "deadline": wanted[period].isoformat(),
@@ -540,7 +560,7 @@ def fetch_filers(root: Path, begin: date, end: date, edgar: Edgar) -> dict[str, 
             },
         )
         manifest["periods"][period.isoformat()] = len(filers)
-    write_json(root / "filers-manifest.json", manifest)
+    write_json(root / ("filers-roll-manifest.json" if roll else "filers-manifest.json"), manifest)
     return manifest
 
 
@@ -548,7 +568,7 @@ def fetch_figi(root: Path) -> dict[str, Any]:
     path = root / "figi.json"
     mapping: dict[str, dict[str, str] | None] = read_json(path) if path.exists() else {}
     seen: set[str] = set()
-    for path_ in (root / "filers").glob("*.json.gz"):
+    for path_ in [*(root / "filers").glob("*.json.gz"), *(root / "filers-roll").glob("*.json.gz")]:
         for positions in read_json(path_)["filers"].values():
             seen.update(positions)
     wanted = sorted(seen - set(mapping))
@@ -565,7 +585,7 @@ def fetch_figi(root: Path) -> dict[str, Any]:
 def fetch_prices(root: Path, settings_root: Path, tickers: list[str]) -> dict[str, Any]:
     from papertrade.api import ApiError
     from papertrade.core import SafetyError, Settings
-    from tools.download_client import DownloadClient
+    from tools.download_client import DownloadAuthError, DownloadClient
 
     client = DownloadClient(Settings.load(settings_root))
     manifest_path = root / "prices-manifest.json"
@@ -584,6 +604,8 @@ def fetch_prices(root: Path, settings_root: Path, tickers: list[str]) -> dict[st
                 oldest = min(rows) if rows else ""
                 before = "" if oldest and oldest < PRICE_FLOOR else page.get("nextBefore") or ""
                 time.sleep(0.3)
+        except DownloadAuthError:
+            raise
         except (ApiError, SafetyError) as error:
             manifest["failed"][ticker] = (
                 type(error).__name__ + " " + str(getattr(error, "code", ""))
@@ -604,7 +626,7 @@ def fetch_prices(root: Path, settings_root: Path, tickers: list[str]) -> dict[st
 def needed_tickers(root: Path, begin: date, end: date) -> list[str]:
     mapping = read_json(root / "figi.json")
     tickers = {"SPY"}
-    for path in (root / "filers").glob("*.json.gz"):
+    for path in [*(root / "filers").glob("*.json.gz"), *(root / "filers-roll").glob("*.json.gz")]:
         record = read_json(path)
         if begin <= date.fromisoformat(record["period"]) <= end:
             tickers.update(t for t, _, _ in targets(record["filers"], mapping))
@@ -621,9 +643,12 @@ def main() -> None:
             step.add_argument("--settings-root", type=Path, required=True)
         if name != "figi":
             step.add_argument("--split", choices=sorted(SPLITS), default="design")
+        if name == "edgar":
+            step.add_argument("--roll-deadline", action="store_true")
     run = sub.add_parser("run")
     run.add_argument("--root", type=Path, required=True)
     run.add_argument("--split", choices=sorted(SPLITS), required=True)
+    run.add_argument("--roll-deadline", action="store_true")
     run.add_argument("--slippage", type=float, default=SLIPPAGE)
     run.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -634,7 +659,11 @@ def main() -> None:
         begin, end = SPLITS[args.split]
         end = min(end, date.today())
         if args.command == "edgar":
-            print(json.dumps(fetch_filers(args.root, begin, end, Edgar())["periods"]))
+            print(
+                json.dumps(
+                    fetch_filers(args.root, begin, end, Edgar(), args.roll_deadline)["periods"]
+                )
+            )
         else:
             tickers = needed_tickers(args.root, *periods_span(begin, end))
             done = fetch_prices(args.root, args.settings_root, tickers)
@@ -643,7 +672,7 @@ def main() -> None:
     lock = args.root / "holdout.lock"
     if args.split == "holdout" and args.slippage == SLIPPAGE and lock.exists():
         raise SystemExit("The holdout run was already made at the base slippage")
-    result = run_split(args.root, args.split, args.slippage)
+    result = run_split(args.root, args.split, args.slippage, args.roll_deadline)
     args.out.write_text(json.dumps(result, indent=1))
     if args.split == "holdout" and args.slippage == SLIPPAGE:
         lock.write_text(args.out.name)

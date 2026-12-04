@@ -126,6 +126,10 @@ class ParseTests(unittest.TestCase):
         for title in ("PFD", "CONV NOTE", "SPDR ETF", "WARRANTS", "UNIT SER 1"):
             self.assertFalse(f.is_common_title(title))
         self.assertEqual(f.deadline(PERIOD), DEADLINE)
+        self.assertEqual(f.deadline(date(2015, 12, 31)), date(2016, 2, 14))
+        self.assertEqual(f.deadline(date(2015, 12, 31), roll=True), date(2016, 2, 16))
+        self.assertEqual(f.deadline(date(2014, 12, 31), roll=True), date(2015, 2, 17))
+        self.assertEqual(f.deadline(PERIOD, roll=True), DEADLINE)
         sessions = [date(2014, 5, 14), date(2014, 5, 15), date(2014, 5, 16), date(2014, 5, 19)]
         self.assertEqual(f.rebalance_day(PERIOD, sessions), date(2014, 5, 16))
         design = f.periods_between(*f.SPLITS["design"])
@@ -298,7 +302,11 @@ class EndToEndTests(unittest.TestCase):
             sessions = series(date(2014, 1, 2), 300, 100.0)
             f.write_json(
                 root / "filers" / f"{period.isoformat()}.json.gz",
-                {"period": period.isoformat(), "filers": {"1": {"C1": 1e9}}},
+                {
+                    "period": period.isoformat(),
+                    "deadline": "2014-02-14",
+                    "filers": {"1": {"C1": 1e9}},
+                },
             )
             f.write_json(root / "figi.json", {"C1": stock("AAA")})
             f.write_json(
