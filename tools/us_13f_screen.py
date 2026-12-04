@@ -763,7 +763,7 @@ def main() -> None:
             done = fetch_prices(args.root, args.settings_root, tickers)
             print(json.dumps({"done": len(done["done"]), "failed": done["failed"]}))
         return
-    lock = args.root / "holdout.lock"
+    lock = args.root / ("holdout-roll.lock" if args.roll_deadline else "holdout.lock")
     if args.split == "holdout" and args.slippage == SLIPPAGE and lock.exists():
         raise SystemExit("The holdout run was already made at the base slippage")
     result = run_split(args.root, args.split, args.slippage, args.roll_deadline, args.rank)
