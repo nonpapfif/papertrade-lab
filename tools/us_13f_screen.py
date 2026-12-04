@@ -134,7 +134,9 @@ def require(row: dict[str, str], *names: str) -> None:
         raise ValueError(f"Missing columns {missing}; have {sorted(row)}")
 
 
-def parse_dataset(path: Path, wanted: dict[date, date]) -> dict[date, dict[str, Positions]]:
+def parse_dataset(
+    path: Path, wanted: dict[date, date], names: dict[str, str] | None = None
+) -> dict[date, dict[str, Positions]]:
     """Return qualifying filers per period from one data set zip.
 
     wanted maps a period end to its filing deadline. Only 13F-HR filings and restatement
@@ -179,6 +181,8 @@ def parse_dataset(path: Path, wanted: dict[date, date]) -> dict[date, dict[str, 
             scale = 1.0 if filed_on[acc] >= DOLLAR_VALUES_FROM else 1000.0
             cusip = row["CUSIP"].strip().upper()
             holdings[acc][cusip] = holdings[acc].get(cusip, 0.0) + value * scale
+            if names is not None:
+                names.setdefault(cusip, row.get("NAMEOFISSUER", "").strip())
     result: dict[date, dict[str, Positions]] = {p: {} for p in wanted}
     for acc, positions in holdings.items():
         cik, period = owner[acc]
@@ -212,6 +216,61 @@ def map_cusips(
             )
         sleep(pause)
     return result
+
+
+FUND_TYPES = frozenset({"Mutual Fund", "ETP", "Closed-End Fund", "Open-End Fund"})
+LIST_NOT_COMMON = re.compile(
+    r"\b(ETF|ETN|FUND|FD|INDEX|IDX|PFD|PREF\w*|WARR\w*|WT\w*|RIGHTS?|UNITS?|NOTE\w*"
+    r"|CONV\w*|BOND\w*|DEBT\w*|CALL|PUT)\b"
+)
+
+
+def list_name(period: date) -> str:
+    return f"{period.year}q{(period.month - 1) // 3 + 1}"
+
+
+def excluded_cusips(
+    official: dict[str, str], cusips: set[str], mapping: dict[str, dict[str, str] | None]
+) -> set[str]:
+    """CUSIPs that are funds or non-common instruments by the SEC 13(f) list or FIGI type."""
+    result = set()
+    for cusip in cusips:
+        entry = mapping.get(cusip)
+        if (
+            LIST_NOT_COMMON.search(official.get(cusip, "").upper())
+            or entry is not None
+            and entry["type"] in FUND_TYPES
+        ):
+            result.add(cusip)
+    return result
+
+
+def cusip_targets(filers: dict[str, Positions], excluded: set[str]) -> list[tuple[str, int, float]]:
+    """Rank CUSIPs by the number of filers holding them in their top 10 non-excluded positions."""
+    count: dict[str, int] = {}
+    value: dict[str, float] = {}
+    for positions in filers.values():
+        items = [(c, v) for c, v in positions.items() if c not in excluded]
+        for cusip, amount in sorted(items, key=lambda item: (-item[1], item[0]))[:TOP_POSITIONS]:
+            count[cusip] = count.get(cusip, 0) + 1
+            value[cusip] = value.get(cusip, 0.0) + amount
+    ranked = sorted(count, key=lambda c: (-count[c], -value[c], c))
+    return [(c, count[c], value[c]) for c in ranked[:TARGET_STOCKS]]
+
+
+def stock_key(mapping: dict[str, dict[str, str] | None], cusip: str) -> str:
+    entry = mapping.get(cusip)
+    if entry is None or entry["type"] in FUND_TYPES:
+        return "CUSIP:" + cusip
+    return entry["ticker"].replace("/", ".")
+
+
+def load_mapping(root: Path) -> dict[str, dict[str, str] | None]:
+    mapping: dict[str, dict[str, str] | None] = read_json(root / "figi.json")
+    extra = root / "figi-extra.json"
+    if extra.exists():
+        mapping.update({c: v for c, v in read_json(extra).items() if v})
+    return mapping
 
 
 def common_ticker(mapping: dict[str, dict[str, str] | None], cusip: str) -> str | None:
@@ -448,25 +507,36 @@ def build_plan(
     sessions: list[date],
     split: str,
     roll: bool = False,
+    rank: str = "ticker",
 ) -> list[tuple[date, list[str]]]:
     begin, end = SPLITS[split]
     plan = []
     for path in sorted(filers_dir(root, roll).glob("*.json.gz")):
         record = read_json(path)
+        period = date.fromisoformat(record["period"])
         limit = date.fromisoformat(record["deadline"])
         day = next((d for d in sessions if d > limit), None)
         if day is None or not begin <= day <= end:
+            continue
+        if rank == "cusip":
+            official = read_json(root / "sec13f-lists" / (list_name(period) + ".json.gz"))
+            cusips = {c for p in record["filers"].values() for c in p}
+            skip = excluded_cusips(official, cusips, mapping)
+            top = cusip_targets(record["filers"], skip)
+            plan.append((day, [stock_key(mapping, c) for c, _, _ in top]))
             continue
         chosen = targets(record["filers"], mapping)
         plan.append((day, [t for t, _, _ in chosen]))
     return sorted(plan)
 
 
-def run_split(root: Path, split: str, slippage: float, roll: bool = False) -> dict[str, Any]:
+def run_split(
+    root: Path, split: str, slippage: float, roll: bool = False, rank: str = "ticker"
+) -> dict[str, Any]:
     bars = load_bars(root)
-    mapping = read_json(root / "figi.json")
+    mapping = load_mapping(root)
     sessions = sorted(bars["SPY"])
-    plan = build_plan(root, mapping, sessions, split, roll)
+    plan = build_plan(root, mapping, sessions, split, roll, rank)
     last = min(SPLITS[split][1], sessions[-1])
     costs = Costs(slippage=slippage)
     strategy = simulate(plan, bars, sessions, last, costs)
@@ -476,6 +546,7 @@ def run_split(root: Path, split: str, slippage: float, roll: bool = False) -> di
         "split": split,
         "slippage": slippage,
         "roll_deadline": roll,
+        "rank": rank,
         "strategy": metrics(strategy),
         "benchmark": metrics(held),
         "cash": metrics(cash),
@@ -539,6 +610,7 @@ def fetch_filers(
     links = zip_links(html)
     manifest: dict[str, Any] = {"zips": {}, "periods": {}}
     result: dict[date, dict[str, Positions]] = {p: {} for p in periods}
+    names: dict[str, str] = {}
     for url, first, final in links:
         if not any(first <= wanted[p] and final > p for p in periods):
             continue
@@ -548,7 +620,7 @@ def fetch_filers(
             absolute = url if url.startswith("http") else "https://www.sec.gov" + url
             path.write_bytes(edgar.get(absolute))
         manifest["zips"][path.name] = path.stat().st_size
-        for period, filers in parse_dataset(path, wanted).items():
+        for period, filers in parse_dataset(path, wanted, names).items():
             result[period].update(filers)
     for period, filers in result.items():
         write_json(
@@ -557,6 +629,7 @@ def fetch_filers(
                 "period": period.isoformat(),
                 "deadline": wanted[period].isoformat(),
                 "filers": filers,
+                "names": {c: names.get(c, "") for p in filers.values() for c in p},
             },
         )
         manifest["periods"][period.isoformat()] = len(filers)
@@ -623,13 +696,22 @@ def fetch_prices(root: Path, settings_root: Path, tickers: list[str]) -> dict[st
     return manifest
 
 
-def needed_tickers(root: Path, begin: date, end: date) -> list[str]:
-    mapping = read_json(root / "figi.json")
+def needed_tickers(root: Path, begin: date, end: date, rank: str = "ticker") -> list[str]:
+    mapping = load_mapping(root)
     tickers = {"SPY"}
     for path in [*(root / "filers").glob("*.json.gz"), *(root / "filers-roll").glob("*.json.gz")]:
         record = read_json(path)
         if begin <= date.fromisoformat(record["period"]) <= end:
-            tickers.update(t for t, _, _ in targets(record["filers"], mapping))
+            period = date.fromisoformat(record["period"])
+            if rank == "cusip":
+                official = read_json(root / "sec13f-lists" / (list_name(period) + ".json.gz"))
+                cusips = {c for p in record["filers"].values() for c in p}
+                top = cusip_targets(record["filers"], excluded_cusips(official, cusips, mapping))
+                tickers.update(
+                    k for k in (stock_key(mapping, c) for c, _, _ in top) if ":" not in k
+                )
+            else:
+                tickers.update(t for t, _, _ in targets(record["filers"], mapping))
     return sorted(tickers)
 
 
@@ -641,6 +723,7 @@ def main() -> None:
         step.add_argument("--root", type=Path, required=True)
         if name == "prices":
             step.add_argument("--settings-root", type=Path, required=True)
+            step.add_argument("--rank", choices=("ticker", "cusip"), default="ticker")
         if name != "figi":
             step.add_argument("--split", choices=sorted(SPLITS), default="design")
         if name == "edgar":
@@ -649,6 +732,7 @@ def main() -> None:
     run.add_argument("--root", type=Path, required=True)
     run.add_argument("--split", choices=sorted(SPLITS), required=True)
     run.add_argument("--roll-deadline", action="store_true")
+    run.add_argument("--rank", choices=("ticker", "cusip"), default="ticker")
     run.add_argument("--slippage", type=float, default=SLIPPAGE)
     run.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -665,14 +749,14 @@ def main() -> None:
                 )
             )
         else:
-            tickers = needed_tickers(args.root, *periods_span(begin, end))
+            tickers = needed_tickers(args.root, *periods_span(begin, end), args.rank)
             done = fetch_prices(args.root, args.settings_root, tickers)
             print(json.dumps({"done": len(done["done"]), "failed": done["failed"]}))
         return
     lock = args.root / "holdout.lock"
     if args.split == "holdout" and args.slippage == SLIPPAGE and lock.exists():
         raise SystemExit("The holdout run was already made at the base slippage")
-    result = run_split(args.root, args.split, args.slippage, args.roll_deadline)
+    result = run_split(args.root, args.split, args.slippage, args.roll_deadline, args.rank)
     args.out.write_text(json.dumps(result, indent=1))
     if args.split == "holdout" and args.slippage == SLIPPAGE:
         lock.write_text(args.out.name)
