@@ -306,6 +306,35 @@ class VariantTests(unittest.TestCase):
         self.assertAlmostEqual(kr.turnover(run)["2020"], 0.5)
 
 
+class DelistTests(unittest.TestCase):
+    def test_literal_rules_keep_retrying_a_name_that_never_trades_again(self) -> None:
+        market = build(45, 1)
+        trigger(market, code(0), 25)
+        market.rows[code(0)][26:] = [None] * 19
+        run = kr.simulate(market, 22, 44, NO_COSTS)
+        self.assertEqual(run.trades, [])
+        self.assertEqual({e["kind"] for e in run.events}, {"buy_failed"})
+        self.assertEqual(len(run.events), 19)
+
+    def test_delist_exit_cancels_a_pending_buy(self) -> None:
+        market = build(45, 1)
+        trigger(market, code(0), 25)
+        market.rows[code(0)][26:] = [None] * 19
+        run = kr.simulate(market, 22, 44, NO_COSTS, delist_exit=True)
+        self.assertEqual([e["kind"] for e in run.events], ["buy_failed", "buy_cancelled_delisted"])
+        self.assertEqual(run.final, kr.CAPITAL)
+
+    def test_delist_exit_sells_a_held_name_at_its_last_close(self) -> None:
+        market = build(45, 1)
+        trigger(market, code(0), 25)
+        market.rows[code(0)][30:] = [None] * 15
+        market.rows[code(0)][29] = flat_row(price=50.0)
+        run = kr.simulate(market, 22, 44, NO_COSTS, delist_exit=True)
+        self.assertEqual(run.trades[0].exit, market.sessions[30])
+        self.assertAlmostEqual(run.trades[0].ret, -0.5)
+        self.assertEqual([e["kind"] for e in run.events], ["sold_delisted"])
+
+
 class MetricTests(unittest.TestCase):
     def test_metrics_and_rejection(self) -> None:
         run = kr.Run(
