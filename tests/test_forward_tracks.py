@@ -49,6 +49,13 @@ class F1ForwardTest(unittest.TestCase):
         self.assertEqual(held, {"000000001": 150.0})
         self.assertEqual(names, {"000000001": "ACME"})
 
+    def test_embedded_picks_the_named_xml_block(self) -> None:
+        text = b"<DOCUMENT><XML>\n" + COVER + b"\n</XML></DOCUMENT><DOCUMENT><XML>\n" + INFO + b"\n</XML>"
+        self.assertEqual(f1.embedded(text, "edgarSubmission"), COVER)
+        self.assertEqual(f1.embedded(text, "informationTable"), INFO)
+        with self.assertRaises(ValueError):
+            f1.embedded(b"<XML><other/></XML>", "informationTable")
+
     def test_sec_list_columns(self) -> None:
         line = "B38564108*CMB.TECH NV                   SHS                                    E"
         self.assertEqual(f1.sec_list(line + "\nheader line"), {"B38564108": "CMB.TECH NV SHS"})

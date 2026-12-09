@@ -123,12 +123,8 @@ def edgar_filers(period: date, edgar: Edgar, cache: Path) -> dict[str, Any]:
             else:
                 try:
                     info = cover(edgar.get(folder + "primary_doc.xml"))
-                except urllib.error.HTTPError as error:
-                    if error.code != 404:
-                        raise
-                    files = json.loads(edgar.get(folder + "index.json"))["directory"]["item"]
-                    name = next(f["name"] for f in files if "primary" in f["name"].lower())
-                    info = cover(edgar.get(folder + name))
+                except urllib.error.HTTPError:
+                    info = cover(embedded(edgar.get(SEC + "Archives/" + path), "edgarSubmission"))
                 with cache.open("a") as stream:
                     stream.write(json.dumps({"path": path, "info": info}) + "\n")
             if info["period"] != period.strftime("%m-%d-%Y"):
@@ -139,24 +135,24 @@ def edgar_filers(period: date, edgar: Edgar, cache: Path) -> dict[str, Any]:
                 chosen[cik] = (filed, path, folder, info)
     filers: dict[str, Positions] = {}
     names: dict[str, str] = {}
-    for cik, (filed, _, folder, info) in sorted(chosen.items()):
+    for cik, (filed, path, _, info) in sorted(chosen.items()):
         value = float(info["value"] or 0) * (1.0 if filed >= DOLLAR_VALUES_FROM else 1000.0)
         if value < MIN_FILER_VALUE or int(info["entries"] or 0) > MAX_TABLE_ENTRIES:
             continue
-        files = json.loads(edgar.get(folder + "index.json"))["directory"]["item"]
-        tables = [
-            f["name"]
-            for f in files
-            if f["name"].lower().endswith(".xml") and "primary" not in f["name"].lower()
-        ]
-        if len(tables) != 1:
-            raise ValueError(f"Expected one information table in {folder}, found {tables}")
-        held, found = positions(edgar.get(folder + tables[0]), filed)
+        submission = edgar.get(SEC + "Archives/" + path)
+        held, found = positions(embedded(submission, "informationTable"), filed)
         if sum(held.values()) >= MIN_FILER_VALUE and 0 < len(held) <= MAX_FILER_POSITIONS:
             filers[cik] = held
             names.update({c: n for c, n in found.items() if c in held})
     return {"period": period.isoformat(), "deadline": last.isoformat(), "filers": filers,
             "names": names}
+
+
+def embedded(submission: bytes, root: str) -> bytes:
+    for block in re.findall(rb"(?s)<XML>\s*(.*?)\s*</XML>", submission):
+        if re.search(rb"<(?:\w+:)?" + root.encode() + rb"[\s>]", block[:2000]):
+            return bytes(block)
+    raise ValueError(f"No {root} document in the submission")
 
 
 def sec_list(text: str) -> dict[str, str]:
