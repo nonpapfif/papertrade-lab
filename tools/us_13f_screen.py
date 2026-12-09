@@ -399,12 +399,14 @@ def rebalance(
     return cash
 
 
-def benchmark(bars: Bars, sessions: list[date], first: date, last: date, costs: Costs) -> Run:
-    days = [d for d in sessions if first <= d <= last and d in bars["SPY"]]
-    unit = bars["SPY"][days[0]][0] * (1 + costs.slippage) * (1 + costs.commission)
+def benchmark(
+    bars: Bars, sessions: list[date], first: date, last: date, costs: Costs, symbol: str = "SPY"
+) -> Run:
+    days = [d for d in sessions if first <= d <= last and d in bars[symbol]]
+    unit = bars[symbol][days[0]][0] * (1 + costs.slippage) * (1 + costs.commission)
     held = CAPITAL / unit
-    run = Run(days, [held * bars["SPY"][d][1] for d in days], 0.0)
-    run.final = held * bars["SPY"][days[-1]][1] * (1 - costs.slippage) * (1 - costs.commission)
+    run = Run(days, [held * bars[symbol][d][1] for d in days], 0.0)
+    run.final = held * bars[symbol][days[-1]][1] * (1 - costs.slippage) * (1 - costs.commission)
     return run
 
 
@@ -665,7 +667,9 @@ def fetch_figi(root: Path) -> dict[str, Any]:
     return {"cusips": len(mapping), "mapped": mapped, "common": common}
 
 
-def fetch_prices(root: Path, settings_root: Path, tickers: list[str]) -> dict[str, Any]:
+def fetch_prices(
+    root: Path, settings_root: Path, tickers: list[str], floor: str = PRICE_FLOOR
+) -> dict[str, Any]:
     from papertrade.api import ApiError
     from papertrade.core import SafetyError, Settings
     from tools.download_client import DownloadAuthError, DownloadClient
@@ -685,7 +689,7 @@ def fetch_prices(root: Path, settings_root: Path, tickers: list[str]) -> dict[st
                     day = datetime.fromisoformat(row["timestamp"]).astimezone(NY).date()
                     rows[day.isoformat()] = (float(row["openPrice"]), float(row["closePrice"]))
                 oldest = min(rows) if rows else ""
-                before = "" if oldest and oldest < PRICE_FLOOR else page.get("nextBefore") or ""
+                before = "" if oldest and oldest < floor else page.get("nextBefore") or ""
                 time.sleep(0.3)
         except DownloadAuthError:
             raise

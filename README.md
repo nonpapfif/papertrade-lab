@@ -16,6 +16,7 @@ Production AI calls for this purpose are prohibited. See [the core contract](doc
 | Task | How to run |
 | --- | --- |
 | KR loss review | Review finished sessions with `tools.strategy_review_handoff`. |
+| Forward paper tracks | F1 13F tracking and weekly 8-K selection. See [forward paper tracks](docs/forward-paper-tracks.md). |
 | Other live and offline tasks | The execution inventory lists the entry points and their inputs. |
 
 Paired starts and executable next plans are on hold.
