@@ -587,8 +587,15 @@ class Edgar:
             self.sleep(wait)
         self.last = time.monotonic()
         request = urllib.request.Request(url, headers={"User-Agent": self.agent})
-        with urllib.request.urlopen(request, timeout=120) as response:
-            return bytes(response.read())
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    return bytes(response.read())
+            except urllib.error.HTTPError as error:
+                if error.code < 500 or attempt == 3:
+                    raise
+                self.sleep(10.0 * (attempt + 1))
+        raise RuntimeError("unreachable")
 
 
 def figi_post(jobs: list[dict[str, str]]) -> list[dict[str, Any]]:
