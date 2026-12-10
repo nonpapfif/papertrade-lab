@@ -3,7 +3,7 @@ set -u
 source "$HOME/.zshenv"
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin"
 cd "${0:A:h:h}" || exit 1
-data="$HOME/Projects/finance/state/forward"
+data="$HOME/Projects/finance/papertrade-lab/state/forward"
 mkdir -p "$data/filings" "$data/f1"
 date -u +%Y-%m-%dT%H:%M:%SZ >> "$data/filings.log"
 python3.12 -m tools.filing_pick_forward --root "$data/filings" --settings-root . >> "$data/filings.log" 2>&1
