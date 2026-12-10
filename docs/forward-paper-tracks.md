@@ -51,7 +51,7 @@ A pass never authorizes real orders. These rules are frozen before the first for
 - Runner: [tools/run_forward_tracks.sh](../tools/run_forward_tracks.sh), run by the launchd
   agent `com.nonpapfif.forward-tracks` from a fixed detached checkout under
   `state/runtime/forward-tracks-source`.
-- Data and logs: `~/Projects/finance/state/forward/` (outside Git). `filings/state.json` holds
-  the track 2 book. `filings/weeks/<week>/` holds each prompt, answer and record.
-  `f1/report.json` holds the track 1 report.
+- Data and logs: `~/Projects/finance/papertrade-lab/state/forward/` (ignored by Git).
+  `filings/state.json` holds the track 2 book. `filings/weeks/<week>/` holds each prompt,
+  answer and record. `f1/report.json` holds the track 1 report.
 - SEC requests use `SEC_USER_AGENT`. Toss tokens are reused or issued by the market client.
