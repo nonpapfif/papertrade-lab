@@ -6,7 +6,7 @@ The canonical source is [nonpapfif/papertrade-lab](https://github.com/nonpapfif/
 on `master`. This is an active project. The table records observations on November 23, 2026
 (KST), separately from the project status. Paths starting with `Finance/` or
 `Finance-strategy-review/` are relative to `~/Projects/`. Use the task's checkout as its
-working directory. The common data root on this Mac is `~/Projects/Finance/state/`.
+working directory. The common data root on this Mac is `~/Projects/finance/papertrade-lab/state/`.
 
 | Task | Actual launcher, checkout, and Python runtime | Observed state and progress |
 | --- | --- | --- |
