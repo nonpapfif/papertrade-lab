@@ -51,6 +51,10 @@ A pass never authorizes real orders. These rules are frozen before the first for
 - Runner: [tools/run_forward_tracks.sh](../tools/run_forward_tracks.sh), run by the launchd
   agent `com.nonpapfif.forward-tracks` from a fixed detached checkout under
   `state/runtime/forward-tracks-source`.
+- F1 takes a quarterly filer snapshot only after the deadline date has passed in New York.
+  The snapshot is cached.
+- F1 keeps the last saved price files when a download fails. A run with any failed price
+  download reports `prices_incomplete` and no performance figures.
 - Data and logs: `~/Projects/finance/papertrade-lab/state/forward/` (ignored by Git).
   `filings/state.json` holds the track 2 book. `filings/weeks/<week>/` holds each prompt,
   answer and record. `f1/report.json` holds the track 1 report.
