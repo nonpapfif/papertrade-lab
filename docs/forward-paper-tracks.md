@@ -53,6 +53,9 @@ A pass never authorizes real orders. These rules are frozen before the first for
   `state/runtime/forward-tracks-source`.
 - F1 takes a quarterly filer snapshot only after the deadline date has passed in New York.
   The snapshot is cached.
+- F1 waits and retries a price page after a Toss rate limit or cooldown. It waits until the
+  retry time in the error, or 1, 2, 4 seconds and longer when none is given. All waits in one
+  run stop at 600 seconds.
 - F1 keeps the last saved price files when a download fails. A run with any failed price
   download reports `prices_incomplete` and no performance figures.
 - Data and logs: `~/Projects/finance/papertrade-lab/state/forward/` (ignored by Git).

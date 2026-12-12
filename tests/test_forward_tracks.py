@@ -5,8 +5,10 @@ from pathlib import Path
 from typing import Any, Self
 from unittest import mock
 
+from papertrade.api import ApiError
 from tools import f1_forward as f1
 from tools import filing_pick_forward as fp
+from tools import us_13f_screen as screen
 
 INFO = b"""<informationTable xmlns="http://www.sec.gov/edgar/document/thirteenf/informationtable">
 <infoTable><nameOfIssuer>ACME</nameOfIssuer><titleOfClass>COM</titleOfClass><cusip>000000001</cusip>
@@ -105,8 +107,13 @@ class F1ForwardTest(unittest.TestCase):
     def test_failed_price_download_keeps_old_prices_and_reports_incomplete(self) -> None:
         days = ["2026-12-10", "2026-12-11"]
         manifest: dict[str, Any] = {"done": [], "failed": {}}
+        deadlines: list[float | None] = []
 
-        def fetch(root: Path, settings_root: Path, tickers: list[str], floor: str) -> dict[str, Any]:
+        def fetch(
+            root: Path, settings_root: Path, tickers: list[str], floor: str,
+            deadline: float | None = None,
+        ) -> dict[str, Any]:
+            deadlines.append(deadline)
             for ticker in tickers:
                 if ticker == "AAPL":
                     manifest["failed"][ticker] = "ApiError cooldown"
@@ -139,6 +146,52 @@ class F1ForwardTest(unittest.TestCase):
         self.assertEqual(result["state"], "prices_incomplete")
         self.assertEqual(result["failed"], {"AAPL": "ApiError cooldown"})
         self.assertNotIn("strategy", result)
+        self.assertEqual(len(deadlines), 2)
+        self.assertEqual(len(set(deadlines)), 1)
+        self.assertIsNotNone(deadlines[0])
+
+
+class FetchPricesTest(unittest.TestCase):
+    def fetch(self, errors: list[ApiError], deadline: float) -> tuple[dict[str, Any], list[float]]:
+        clock = [1000.0]
+        sleeps: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        def daily(ticker: str, before: str, adjusted: bool) -> dict[str, Any]:
+            if errors:
+                raise errors.pop(0)
+            return {"candles": [{"timestamp": "2026-12-10T09:30:00-05:00", "openPrice": "1",
+                                 "closePrice": "2"}], "nextBefore": None}
+
+        client = mock.Mock()
+        client.return_value.daily.side_effect = daily
+        fake_time = mock.Mock(time=lambda: clock[0], monotonic=lambda: clock[0], sleep=sleep)
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch("tools.download_client.DownloadClient", client),
+            mock.patch("papertrade.core.Settings"),
+            mock.patch.object(screen, "time", fake_time),
+        ):
+            manifest = screen.fetch_prices(Path(folder), Path(folder), ["AAPL"], "2026-12-01",
+                                           deadline=deadline)
+        return manifest, sleeps
+
+    def test_waits_for_rate_limit_and_cooldown_then_retries(self) -> None:
+        errors = [ApiError("429", status=429, code="rate-limit-exceeded", retry_at=1003.0),
+                  ApiError("cooldown", code="cooldown", retry_at=None)]
+        manifest, sleeps = self.fetch(errors, deadline=1600.0)
+        self.assertEqual(manifest["failed"], {})
+        self.assertEqual(manifest["done"], ["AAPL"])
+        self.assertEqual(sleeps, [3.0, 2.0, 0.3])
+
+    def test_gives_up_when_the_wait_passes_the_deadline(self) -> None:
+        errors = [ApiError("cooldown", code="cooldown", retry_at=2000.0)]
+        manifest, sleeps = self.fetch(errors, deadline=1600.0)
+        self.assertEqual(manifest["failed"], {"AAPL": "ApiError cooldown"})
+        self.assertEqual(sleeps, [])
 
 
 class FilingPickTest(unittest.TestCase):
