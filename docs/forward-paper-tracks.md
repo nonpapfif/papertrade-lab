@@ -58,6 +58,12 @@ A pass never authorizes real orders. These rules are frozen before the first for
   run stop at 600 seconds.
 - F1 keeps the last saved price files when a download fails. A run with any failed price
   download reports `prices_incomplete` and no performance figures.
+- F1 also reports `prices_incomplete` when SPY or QQQ lacks the first rebalance session or the
+  last session, and when a download returns a shorter history than the saved file.
+- F1 reports `delisting_unconfirmed` with the tickers when a `sold_delisted` event falls in the
+  last 5 sessions. Missing recent bars can still arrive, so those figures can change.
+- Track 2 stops at exactly -20%. A week with a held name that has no bid stores
+  `stale_marks` and makes no pass, fail or stop decision.
 - Data and logs: `~/Projects/finance/papertrade-lab/state/forward/` (ignored by Git).
   `filings/state.json` holds the track 2 book. `filings/weeks/<week>/` holds each prompt,
   answer and record. `f1/report.json` holds the track 1 report.

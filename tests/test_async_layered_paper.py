@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from tools.async_layered_paper import NET_TARGET_BLOCKED, AsyncLayeredPaper
-from tools.layered_paper import REBOUND_NET_TARGET, Feature
+from tools.layered_paper import REBOUND_NET_TARGET, REBOUND_SPREAD_GUARDED, Feature
 from tools.paper_market import KR, US
 
 
@@ -64,6 +64,14 @@ class AsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         for cut in (stamp(10), "2026-11-04T00:00:10+09:00", stamp(11)):
             self.assertEqual(account.summary(cut)["quote_health_as_of"], cut)
             self.assertEqual(pickle.dumps(account), before)
+
+    async def test_delayed_fill_keeps_the_signal_time(self) -> None:
+        account = await self.account(delay=3)
+        await account.submit(event())
+        await account.submit(event(at=3))
+        trade = account.book.trades[-1]
+        self.assertEqual(trade["signal_at"], stamp(0))
+        self.assertEqual(account.book.order_attempts[-1]["at"], stamp(3))
 
     async def test_release_after_partial_fill_keeps_depletion(self) -> None:
         account = await self.account()
@@ -664,6 +672,29 @@ class KRAsyncLayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(sum(summary["realized_by_strategy"].values()), account.book.realized)
         self.assertNotIn("fees_usd", krw_account)
         self.assertNotIn("observed_fx_krw_per_usd", account.book.trades[-1])
+
+    async def test_guarded_bids_only_exit_is_recorded_as_filled(self) -> None:
+        for volume, status in ((100, "filled"), (1, "partial")):
+            with self.subTest(status=status):
+                account = AsyncLayeredPaper(25_000, market=KR, policy="trend")
+                self.addAsyncCleanup(account.close)
+                await account.submit(kr_event(0))
+                await account.submit(kr_event(2))
+                held = account.book.positions[0].quantity
+                account.owners[0] = (REBOUND_SPREAD_GUARDED, account.owners[0][1])
+                decision = kr_event(3)
+                decision["feature"] = replace(decision["feature"], price=4900)
+                await account.submit(decision)
+                self.assertEqual(account.pending[0].side, "SELL")
+                confirm = kr_event(5, volume=volume)
+                confirm["book"]["asks"] = []
+                await account.submit(confirm)
+                sold = held - account.book.positions[0].quantity if 0 in account.book.positions \
+                    else held
+                self.assertEqual(sold, min(held, volume))
+                self.assertEqual(account.outcomes[-1]["status"], status)
+                self.assertTrue(account.outcomes[-1]["exit_spread_unavailable"])
+                self.assertEqual(account.book.order_attempts[-1]["status"], status)
 
     async def test_upper_limit_exit_preserves_owner_and_uses_only_bid_depth(self) -> None:
         for decision_one_sided in (False, True):

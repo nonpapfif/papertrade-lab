@@ -233,13 +233,15 @@ def run(root: Path, settings_root: Path) -> str:
         state = {"status": "active", "start": today, "cash": CAPITAL, "holdings": {},
                  "benchmarks": bench, "weeks": []}
     record["fills"] = trade(state, hold, quotes, today)
+    stale = sorted(s for s in state["holdings"] if quotes[s]["bid"] is None)
     equity = value(state, quotes)
     marks = {s: state["benchmarks"][s] * quotes[s]["bid"] * (1 - COMMISSION) for s in BENCHMARKS}
-    record.update(equity=equity, benchmarks=marks, quotes=quotes)
+    record.update(equity=equity, benchmarks=marks, quotes=quotes, stale_marks=stale)
     state["cutoff"] = last.isoformat()
     state["weeks"].append({k: v for k, v in record.items() if k != "quotes"})
-    result = equity / CAPITAL - 1
-    if result <= STOP:
+    if stale:
+        pass
+    elif equity <= CAPITAL * (1 + STOP):
         state["status"] = "failed: stop loss"
     elif len(state["weeks"]) >= WEEKS:
         beat = all(equity > m for m in marks.values())

@@ -41,6 +41,7 @@ from tools.us_13f_screen import (
 
 SEC = "https://www.sec.gov/"
 PRICE_WAIT_SECONDS = 600
+DELISTING_CONFIRM_SESSIONS = 5
 FIRST_PERIOD = date(2026, 9, 30)
 BENCHMARKS = ("SPY", "QQQ")
 MAX_TABLE_ENTRIES = 1000
@@ -237,9 +238,19 @@ def report(
         result["state"] = "waiting_for_first_list"
         return result
     last, costs = sessions[-1], Costs()
+    gaps = {s: "missing first or last session bar" for s in BENCHMARKS
+            if plan[0][0] not in bars[s] or last not in bars[s]}
+    if gaps:
+        result.update(state="prices_incomplete", failed=gaps)
+        return result
     strategy: Run = simulate(plan, bars, sessions, last, costs)
+    recent = set(sessions[-DELISTING_CONFIRM_SESSIONS:])
+    pending = sorted({e["ticker"] for e in strategy.events
+                      if e["kind"] == "sold_delisted" and e["date"] in recent})
+    if pending:
+        result["unconfirmed_delisting"] = pending
     result.update(
-        state="tracking",
+        state="delisting_unconfirmed" if pending else "tracking",
         last_mark=last.isoformat(),
         strategy=metrics(strategy),
         benchmarks={s: metrics(benchmark(bars, sessions, plan[0][0], last, costs, s))
