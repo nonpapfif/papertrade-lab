@@ -1,5 +1,9 @@
+import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta, timezone, tzinfo
+from pathlib import Path
+from typing import Any, Self
+from unittest import mock
 
 from tools import f1_forward as f1
 from tools import filing_pick_forward as fp
@@ -17,6 +21,25 @@ INFO = b"""<informationTable xmlns="http://www.sec.gov/edgar/document/thirteenf/
 <infoTable><nameOfIssuer>BETA</nameOfIssuer><titleOfClass>NOTE 2.5%</titleOfClass><cusip>000000002</cusip>
 <value>90</value><shrsOrPrnAmt><sshPrnamt>5</sshPrnamt><sshPrnamtType>PRN</sshPrnamtType></shrsOrPrnAmt>
 </infoTable></informationTable>"""
+
+KST = timezone(timedelta(hours=9))
+
+
+class SeoulClock(datetime):
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> Self:
+        return cls.fromtimestamp(datetime(2027, 2, 15, 0, 30, tzinfo=KST).timestamp(), tz)
+
+
+class SeoulDate(date):
+    @classmethod
+    def today(cls) -> Self:
+        return cls(2027, 2, 15)
+
+
+class StopUpdate(Exception):
+    pass
+
 
 COVER = b"""<edgarSubmission xmlns="http://www.sec.gov/edgar/thirteenffiler"><headerData/>
 <formData><coverPage><reportCalendarOrQuarter>09-30-2026</reportCalendarOrQuarter>
@@ -62,6 +85,60 @@ class F1ForwardTest(unittest.TestCase):
 
     def test_period_quarters(self) -> None:
         self.assertEqual(f1.period_quarters(date(2026, 12, 31)), ["2027/QTR1"])
+
+    def test_snapshot_waits_for_the_new_york_deadline_date(self) -> None:
+        filers = mock.Mock(return_value={})
+        edgar = mock.Mock()
+        edgar.return_value.get.return_value = b""
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.object(f1, "datetime", SeoulClock, create=True),
+            mock.patch.object(f1, "date", SeoulDate),
+            mock.patch.object(f1, "Edgar", edgar),
+            mock.patch.object(f1, "edgar_filers", filers),
+            mock.patch.object(f1, "fetch_figi", side_effect=StopUpdate),
+            self.assertRaises(StopUpdate),
+        ):
+            f1.update(Path(folder), Path(folder), date(2026, 12, 10), None)
+        self.assertEqual([c.args[0] for c in filers.call_args_list], [date(2026, 9, 30)])
+
+    def test_failed_price_download_keeps_old_prices_and_reports_incomplete(self) -> None:
+        days = ["2026-12-10", "2026-12-11"]
+        manifest: dict[str, Any] = {"done": [], "failed": {}}
+
+        def fetch(root: Path, settings_root: Path, tickers: list[str], floor: str) -> dict[str, Any]:
+            for ticker in tickers:
+                if ticker == "AAPL":
+                    manifest["failed"][ticker] = "ApiError cooldown"
+                else:
+                    rows = [[d, 10.0, 10.0] for d in days]
+                    f1.write_json(root / "prices" / f"{ticker}.json.gz", rows)
+                    manifest["done"].append(ticker)
+            return manifest
+
+        plan = [(date(2026, 12, 10), ["AAPL", "SPY"])]
+        old = [[d, 100.0, 50.0] for d in days]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            f1.write_json(root / "prices" / "AAPL.json.gz", old)
+            with (
+                mock.patch.object(f1, "datetime", SeoulClock, create=True),
+                mock.patch.object(f1, "date", SeoulDate),
+                mock.patch.object(f1, "Edgar"),
+                mock.patch.object(f1, "edgar_filers", return_value={}),
+                mock.patch.object(f1, "sec_list", return_value={}),
+                mock.patch.object(f1, "fetch_figi"),
+                mock.patch.object(f1, "load_mapping", return_value={}),
+                mock.patch.object(f1, "fetch_prices", fetch),
+                mock.patch.object(f1, "plan_for", return_value=plan),
+                mock.patch("papertrade.api.MarketClient"),
+                mock.patch("papertrade.core.Settings"),
+            ):
+                result = f1.update(root, root, date(2026, 12, 10), None)
+            self.assertEqual(f1.read_json(root / "prices" / "AAPL.json.gz"), old)
+        self.assertEqual(result["state"], "prices_incomplete")
+        self.assertEqual(result["failed"], {"AAPL": "ApiError cooldown"})
+        self.assertNotIn("strategy", result)
 
 
 class FilingPickTest(unittest.TestCase):

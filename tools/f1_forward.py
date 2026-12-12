@@ -6,7 +6,7 @@ import re
 import shutil
 import urllib.error
 import xml.etree.ElementTree as ET
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from tools.us_13f_screen import (
     DOLLAR_VALUES_FROM,
     MAX_FILER_POSITIONS,
     MIN_FILER_VALUE,
+    NY,
     Costs,
     Edgar,
     Positions,
@@ -193,7 +194,8 @@ def update(root: Path, settings_root: Path, start: date, seed: Path | None) -> d
             root.mkdir(parents=True, exist_ok=True)
             shutil.copy2(seed / name, root / name)
     period = FIRST_PERIOD
-    while deadline(period) < date.today():
+    today = datetime.now(NY).date()
+    while deadline(period) < today:
         target = root / "filers" / f"{period.isoformat()}.json.gz"
         if not target.exists():
             write_json(target, edgar_filers(period, edgar, root / "covers" / f"{period}.jsonl"))
@@ -205,11 +207,12 @@ def update(root: Path, settings_root: Path, start: date, seed: Path | None) -> d
         period = quarter_end(period.year + quarter // 4, quarter % 4 + 1)
     fetch_figi(root)
     mapping = load_mapping(root)
-    shutil.rmtree(root / "prices", ignore_errors=True)
     (root / "prices-manifest.json").unlink(missing_ok=True)
     MarketClient(Settings.load(settings_root)).access_token()
     probe = sorted({*BENCHMARKS})
-    fetch_prices(root, settings_root, probe, (start - timedelta(days=10)).isoformat())
+    manifest = fetch_prices(root, settings_root, probe, (start - timedelta(days=10)).isoformat())
+    if manifest["failed"]:
+        return report(root, [], start, manifest["failed"])
     sessions = sorted(d for d in load_bars(root)["SPY"] if d >= start)
     plan = plan_for(root, mapping, sessions, start)
     tickers = sorted({t for _, names in plan for t in names if ":" not in t} - set(probe))
@@ -220,9 +223,12 @@ def update(root: Path, settings_root: Path, start: date, seed: Path | None) -> d
 def report(
     root: Path, plan: list[tuple[date, list[str]]], start: date, failed: dict[str, str]
 ) -> dict[str, Any]:
+    result: dict[str, Any] = {"start": start.isoformat(), "capital_usd": CAPITAL, "failed": failed}
+    if failed:
+        result["state"] = "prices_incomplete"
+        return result
     bars = load_bars(root)
     sessions = sorted(d for d in bars["SPY"] if d >= start)
-    result: dict[str, Any] = {"start": start.isoformat(), "capital_usd": CAPITAL, "failed": failed}
     if not plan:
         result["state"] = "waiting_for_first_list"
         return result
