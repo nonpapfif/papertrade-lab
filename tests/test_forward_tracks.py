@@ -1,6 +1,7 @@
+import json
 import tempfile
 import unittest
-from datetime import date, datetime, timedelta, timezone, tzinfo
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Self
 from unittest import mock
@@ -151,7 +152,55 @@ class F1ForwardTest(unittest.TestCase):
         self.assertIsNotNone(deadlines[0])
 
 
+class F1ReportTest(unittest.TestCase):
+    def report(self, prices: dict[str, list[str]]) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for ticker, days in prices.items():
+                f1.write_json(root / "prices" / f"{ticker}.json.gz",
+                              [[d, 10.0, 10.0] for d in days])
+            return f1.report(root, [(date(2026, 12, 1), ["AAA"])], date(2026, 12, 1), {})
+
+    def days(self, count: int) -> list[str]:
+        return [f"2026-12-{n:02d}" for n in range(1, count + 1)]
+
+    def test_benchmark_without_the_first_or_last_session_is_incomplete(self) -> None:
+        days = self.days(3)
+        for qqq in (days[1:], days[:-1]):
+            result = self.report({"SPY": days, "QQQ": qqq, "AAA": days})
+            self.assertEqual(result["state"], "prices_incomplete")
+            self.assertIn("QQQ", result["failed"])
+            self.assertNotIn("strategy", result)
+
+    def test_recent_delisting_is_labelled_unconfirmed(self) -> None:
+        days = self.days(8)
+        result = self.report({"SPY": days, "QQQ": days, "AAA": days[:-1]})
+        self.assertEqual(result["state"], "delisting_unconfirmed")
+        self.assertEqual(result["unconfirmed_delisting"], ["AAA"])
+        result = self.report({"SPY": days, "QQQ": days, "AAA": days[:2]})
+        self.assertEqual(result["state"], "tracking")
+
+
 class FetchPricesTest(unittest.TestCase):
+    def test_shorter_history_than_saved_keeps_the_saved_file(self) -> None:
+        page = {"candles": [{"timestamp": "2026-12-02T09:30:00-05:00", "openPrice": "1",
+                             "closePrice": "2"}], "nextBefore": None}
+        client = mock.Mock()
+        client.return_value.daily.return_value = page
+        saved = [["2026-12-01", 100.0, 100.0], ["2026-12-02", 101.0, 101.0]]
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch("tools.download_client.DownloadClient", client),
+            mock.patch("papertrade.core.Settings"),
+            mock.patch.object(screen.time, "sleep"),
+        ):
+            root = Path(folder)
+            screen.write_json(root / "prices" / "AAA.json.gz", saved)
+            manifest = screen.fetch_prices(root, root, ["AAA"], "2026-11-29")
+            self.assertEqual(screen.read_json(root / "prices" / "AAA.json.gz"), saved)
+        self.assertIn("AAA", manifest["failed"])
+        self.assertEqual(manifest["done"], [])
+
     def fetch(self, errors: list[ApiError], deadline: float) -> tuple[dict[str, Any], list[float]]:
         clock = [1000.0]
         sleeps: list[float] = []
@@ -195,6 +244,48 @@ class FetchPricesTest(unittest.TestCase):
 
 
 class FilingPickTest(unittest.TestCase):
+    def week(
+        self, cash: float, holdings: dict[str, Any], quotes: dict[str, Any], weeks: int
+    ) -> dict[str, Any]:
+        state = {"status": "active", "start": "2026-06-01", "cash": cash, "cutoff": "2026-11-30",
+                 "holdings": holdings, "benchmarks": {"SPY": 1.0, "QQQ": 1.0},
+                 "weeks": [{"week": f"2026-W{n:02d}"} for n in range(1, weeks)]}
+        book = {s: {"symbol": s, **q} for s, q in quotes.items()}
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.object(fp, "datetime", mock.Mock(now=lambda tz=None: datetime(
+                2026, 12, 8, 16, tzinfo=UTC))),
+            mock.patch.object(fp, "US", mock.Mock(
+                trading_date=mock.Mock(return_value="2026-12-08"),
+                session=mock.Mock(return_value=(
+                    datetime(2026, 12, 8, 14, 30, tzinfo=UTC),
+                    datetime(2026, 12, 8, 21, tzinfo=UTC))))),
+            mock.patch.object(fp, "collect", return_value=[]),
+            mock.patch.object(fp, "Edgar"),
+            mock.patch.object(fp, "quote", lambda client, s: book[s]),
+            mock.patch("papertrade.api.MarketClient"),
+            mock.patch("papertrade.core.Settings"),
+        ):
+            root = Path(folder)
+            (root / "state.json").write_text(json.dumps(state))
+            fp.run(root, root)
+            result: dict[str, Any] = json.loads((root / "state.json").read_text())
+        return result
+
+    def test_exact_stop_loss_value_stops(self) -> None:
+        quotes = {"SPY": {"bid": 1.0, "ask": 1.0}, "QQQ": {"bid": 1.0, "ask": 1.0}}
+        state = self.week(560.0, {}, quotes, weeks=5)
+        self.assertEqual(state["weeks"][-1]["equity"], 560.0)
+        self.assertEqual(state["status"], "failed: stop loss")
+
+    def test_missing_bid_does_not_decide_the_final_week(self) -> None:
+        holdings = {"AAPL": {"shares": 7.0, "reason": "r", "since": "d", "mark": 100.0}}
+        quotes = {"AAPL": {"bid": None, "ask": 65.0},
+                  "SPY": {"bid": 1.0, "ask": 1.0}, "QQQ": {"bid": 1.0, "ask": 1.0}}
+        state = self.week(0.0, holdings, quotes, weeks=26)
+        self.assertEqual(state["weeks"][-1]["stale_marks"], ["AAPL"])
+        self.assertEqual(state["status"], "active")
+
     def test_feed_keeps_plain_8k(self) -> None:
         text = (
             "<entry><accession-number>A-1</accession-number><filing-date>2026-12-08"

@@ -721,14 +721,15 @@ def fetch_prices(
                 type(error).__name__ + " " + str(getattr(error, "code", ""))
             )
         else:
-            if rows:
-                write_json(
-                    root / "prices" / f"{ticker}.json.gz",
-                    [[d, o, c] for d, (o, c) in sorted(rows.items())],
-                )
-                manifest["done"].append(ticker)
-            else:
+            path = root / "prices" / f"{ticker}.json.gz"
+            saved = read_json(path)[0][0] if path.exists() else None
+            if not rows:
                 manifest["failed"][ticker] = "empty"
+            elif saved and min(rows) > max(floor, saved):
+                manifest["failed"][ticker] = "shorter history than saved"
+            else:
+                write_json(path, [[d, o, c] for d, (o, c) in sorted(rows.items())])
+                manifest["done"].append(ticker)
         write_json(manifest_path, manifest)
     return manifest
 

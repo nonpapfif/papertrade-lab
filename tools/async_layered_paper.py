@@ -548,6 +548,7 @@ class AsyncLayeredPaper(LayeredPaper):
         frame = {
             "at": at,
             "decision_at": intent.decision_at,
+            "signal_at": intent.decision_at,
             "decision_orderbooks": {symbol: intent.initial},
             "order_limits": {symbol: intent.limit},
             "orderbooks": {symbol: quote},
@@ -635,11 +636,10 @@ class AsyncLayeredPaper(LayeredPaper):
                 del self.owner_policy_versions[symbol]
         self.realized_by_strategy.setdefault(intent.strategy, 0.0)
         self.realized_by_strategy[intent.strategy] += self.book.realized - before
-        flags = {}
+        self._finish_confirmation(intent)
         if (intent.side == "SELL" and intent.strategy == REBOUND_SPREAD_GUARDED
                 and book_spread_bps(quote) is None):
-            flags["exit_spread_unavailable"] = True
-        self._finish_confirmation(intent, **flags)
+            self.outcomes[-1]["exit_spread_unavailable"] = True
         if self.book.cash < -1e-9 or self.reserved_cash > self.book.cash + 1e-9:
             raise RuntimeError("Unfunded paper execution")
 
