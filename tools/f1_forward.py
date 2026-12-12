@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import shutil
+import time
 import urllib.error
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
@@ -39,6 +40,7 @@ from tools.us_13f_screen import (
 )
 
 SEC = "https://www.sec.gov/"
+PRICE_WAIT_SECONDS = 600
 FIRST_PERIOD = date(2026, 9, 30)
 BENCHMARKS = ("SPY", "QQQ")
 MAX_TABLE_ENTRIES = 1000
@@ -210,13 +212,15 @@ def update(root: Path, settings_root: Path, start: date, seed: Path | None) -> d
     (root / "prices-manifest.json").unlink(missing_ok=True)
     MarketClient(Settings.load(settings_root)).access_token()
     probe = sorted({*BENCHMARKS})
-    manifest = fetch_prices(root, settings_root, probe, (start - timedelta(days=10)).isoformat())
+    floor = (start - timedelta(days=10)).isoformat()
+    wait_until = time.monotonic() + PRICE_WAIT_SECONDS
+    manifest = fetch_prices(root, settings_root, probe, floor, wait_until)
     if manifest["failed"]:
         return report(root, [], start, manifest["failed"])
     sessions = sorted(d for d in load_bars(root)["SPY"] if d >= start)
     plan = plan_for(root, mapping, sessions, start)
     tickers = sorted({t for _, names in plan for t in names if ":" not in t} - set(probe))
-    manifest = fetch_prices(root, settings_root, tickers, (start - timedelta(days=10)).isoformat())
+    manifest = fetch_prices(root, settings_root, tickers, floor, wait_until)
     return report(root, plan, start, manifest["failed"])
 
 

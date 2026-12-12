@@ -675,7 +675,11 @@ def fetch_figi(root: Path) -> dict[str, Any]:
 
 
 def fetch_prices(
-    root: Path, settings_root: Path, tickers: list[str], floor: str = PRICE_FLOOR
+    root: Path,
+    settings_root: Path,
+    tickers: list[str],
+    floor: str = PRICE_FLOOR,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     from papertrade.api import ApiError
     from papertrade.core import SafetyError, Settings
@@ -689,9 +693,21 @@ def fetch_prices(
             continue
         rows: dict[str, tuple[float, float]] = {}
         before = datetime.now(NY).replace(microsecond=0).isoformat()
+        tries = 0
         try:
             while before:
-                page = client.daily(ticker, before, adjusted=True)
+                try:
+                    page = client.daily(ticker, before, adjusted=True)
+                except ApiError as error:
+                    limited = error.status == 429 or error.code == "cooldown"
+                    pause = (error.retry_at - time.time()) if error.retry_at else 2.0**tries
+                    pause = max(pause, 1.0)
+                    if not limited or deadline is None or time.monotonic() + pause > deadline:
+                        raise
+                    tries += 1
+                    time.sleep(pause)
+                    continue
+                tries = 0
                 for row in page["candles"]:
                     day = datetime.fromisoformat(row["timestamp"]).astimezone(NY).date()
                     rows[day.isoformat()] = (float(row["openPrice"]), float(row["closePrice"]))
